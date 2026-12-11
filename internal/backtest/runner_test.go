@@ -535,3 +535,68 @@ func TestLoadSnapshotsFromDir_Errors(t *testing.T) {
 		t.Error("expected error for canceled context, got nil")
 	}
 }
+
+// TestRunner_WithParser_IncludeNoOp verifies that WithParser(parser.NewParser(parser.WithIncludeNoOp(true)))
+// retains no-op resources during LoadSnapshotsFromDir and evaluates them in RunBacktest.
+func TestRunner_WithParser_IncludeNoOp(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+
+	noopPlan := `{
+  "format_version": "1.2",
+  "terraform_version": "1.8.0",
+  "resource_changes": [
+    {
+      "address": "azurerm_storage_account.legacy_noop",
+      "mode": "managed",
+      "type": "azurerm_storage_account",
+      "name": "legacy_noop",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["no-op"],
+        "before": {
+          "name": "legacynoop",
+          "https_traffic_only_enabled": false
+        },
+        "after": {
+          "name": "legacynoop",
+          "https_traffic_only_enabled": false
+        }
+      }
+    }
+  ]
+}`
+
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "noop.json"), []byte(noopPlan), 0o600); err != nil {
+		t.Fatalf("failed to write noop plan: %v", err)
+	}
+
+	defaultRunner := NewRunner()
+	defaultSnaps, err := defaultRunner.LoadSnapshotsFromDir(ctx, tmpDir)
+	if err != nil {
+		t.Fatalf("default LoadSnapshotsFromDir failed: %v", err)
+	}
+	defaultReport, err := defaultRunner.RunBacktest(ctx, []string{policyPath}, defaultSnaps)
+	if err != nil {
+		t.Fatalf("default RunBacktest failed: %v", err)
+	}
+	if defaultReport.TotalResources != 0 || defaultReport.TotalViolations != 0 || defaultReport.BlockedPlansCount != 0 {
+		t.Errorf("default runner expected 0 resources/violations/blocked plans, got resources=%d violations=%d blocked=%d",
+			defaultReport.TotalResources, defaultReport.TotalViolations, defaultReport.BlockedPlansCount)
+	}
+
+	includeNoOpRunner := NewRunner(WithParser(parser.NewParser(parser.WithIncludeNoOp(true))))
+	includeSnaps, err := includeNoOpRunner.LoadSnapshotsFromDir(ctx, tmpDir)
+	if err != nil {
+		t.Fatalf("include-no-op LoadSnapshotsFromDir failed: %v", err)
+	}
+	includeReport, err := includeNoOpRunner.RunBacktest(ctx, []string{policyPath}, includeSnaps)
+	if err != nil {
+		t.Fatalf("include-no-op RunBacktest failed: %v", err)
+	}
+	if includeReport.TotalResources != 1 || includeReport.TotalViolations != 1 || includeReport.BlockedPlansCount != 1 {
+		t.Errorf("include-no-op runner expected 1 resource/violation/blocked plan, got resources=%d violations=%d blocked=%d",
+			includeReport.TotalResources, includeReport.TotalViolations, includeReport.BlockedPlansCount)
+	}
+}

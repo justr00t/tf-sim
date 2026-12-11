@@ -166,6 +166,7 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 		planPath    string
 		repoName    string
 		format      string
+		includeNoOp bool
 	)
 
 	cmd := &cobra.Command{
@@ -188,7 +189,7 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 				resolvedRepo = strings.TrimSuffix(base, filepath.Ext(base))
 			}
 
-			p := parser.NewParser()
+			p := parser.NewParser(parser.WithIncludeNoOp(includeNoOp))
 			snapshot, err := p.ParsePlanFile(ctx, planPath, resolvedRepo)
 			if err != nil {
 				return fmt.Errorf("parsing plan file: %w", err)
@@ -218,6 +219,7 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file")
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem)")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
+	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans")
 	_ = cmd.MarkFlagRequired("plan")
 
 	return cmd
@@ -230,6 +232,7 @@ func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
 		plansDir    string
 		concurrency int
 		format      string
+		includeNoOp bool
 	)
 
 	cmd := &cobra.Command{
@@ -246,7 +249,9 @@ func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("--plans-dir is required")
 			}
 
-			var opts []backtest.Option
+			opts := []backtest.Option{
+				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(includeNoOp))),
+			}
 			if concurrency > 0 {
 				opts = append(opts, backtest.WithConcurrency(concurrency))
 			}
@@ -280,6 +285,7 @@ func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&plansDir, "plans-dir", "", "Directory containing historical Terraform plan JSON files")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Worker pool concurrency (defaults to runtime.NumCPU())")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
+	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when loading historical plans")
 	_ = cmd.MarkFlagRequired("plans-dir")
 
 	return cmd
@@ -294,6 +300,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 		repoName       string
 		writeFlag      bool
 		includeSkipped bool
+		includeNoOp    bool
 		format         string
 	)
 
@@ -320,7 +327,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 				resolvedRepo = strings.TrimSuffix(base, filepath.Ext(base))
 			}
 
-			p := parser.NewParser()
+			p := parser.NewParser(parser.WithIncludeNoOp(includeNoOp))
 			snapshot, err := p.ParsePlanFile(ctx, planPath, resolvedRepo)
 			if err != nil {
 				return fmt.Errorf("parsing plan file: %w", err)
@@ -360,6 +367,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem)")
 	cmd.Flags().BoolVar(&writeFlag, "write", false, "Write patched HCL changes back to .tf files in-place")
 	cmd.Flags().BoolVar(&includeSkipped, "include-skipped", false, "Include skipped/manual-review diagnostics and summary envelope in --format json output")
+	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans for remediation")
 	cmd.Flags().StringVar(&format, "format", report.FormatMarkdown, "Output format (table|json|markdown|sarif)")
 	_ = cmd.MarkFlagRequired("plan")
 	_ = cmd.MarkFlagRequired("tf-dir")

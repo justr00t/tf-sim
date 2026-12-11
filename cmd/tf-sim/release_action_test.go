@@ -1195,3 +1195,175 @@ process.exit(0);
 		}
 	})
 }
+
+func TestGitHubAction_IncludeNoOpInputAndRunSh(t *testing.T) {
+	root := repoRoot(t)
+
+	t.Run("ActionYmlDeclaresIncludeNoOp", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join(root, "action.yml"))
+		if err != nil {
+			t.Fatalf("read action.yml: %v", err)
+		}
+		content := string(b)
+		if !strings.Contains(content, "include-no-op:") {
+			t.Errorf("action.yml missing 'include-no-op:' input")
+		}
+		if !strings.Contains(content, "INPUT_INCLUDE_NO_OP: ${{ inputs.include-no-op }}") {
+			t.Errorf("action.yml missing INPUT_INCLUDE_NO_OP env wiring")
+		}
+	})
+
+	bash := resolveBash(t)
+	_ = resolveNode(t)
+	runScript := filepath.ToSlash(filepath.Join(root, ".github", "action", "run.sh"))
+
+	t.Run("RunSh_PassesFlagWhenTrueAndOmitsWhenFalse", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			inputVal    string
+			wantPresent bool
+		}{
+			{name: "DefaultUnset", inputVal: "", wantPresent: false},
+			{name: "ExplicitFalse", inputVal: "false", wantPresent: false},
+			{name: "ExplicitTrue", inputVal: "true", wantPresent: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mockBinDir := t.TempDir()
+				invLog := filepath.Join(mockBinDir, "invocations.log")
+				mockScript := `#!/usr/bin/env node
+const fs = require("fs");
+const args = process.argv.slice(2);
+const cmd = args[0];
+fs.appendFileSync(process.env.INV_LOG, JSON.stringify(args) + "\n");
+const fmtIdx = args.indexOf("--format");
+const fmt = fmtIdx >= 0 ? args[fmtIdx + 1] : "table";
+
+if (cmd === "eval") {
+  if (fmt === "json") {
+    process.stdout.write(JSON.stringify({ passed: false, violations: [{ rule_id: "TEST-001", severity: "HIGH", resource_address: "azurerm_storage_account.legacy_noop", message: "bad" }] }));
+    process.exit(1);
+  }
+  if (fmt === "sarif") {
+    process.stdout.write(JSON.stringify({ version: "2.1.0", runs: [{ results: [{ ruleId: "TEST-001" }] }] }));
+    process.exit(1);
+  }
+  process.stdout.write("## Eval\n1 violation\n");
+  process.exit(1);
+}
+if (cmd === "remediate") {
+  if (fmt === "json") {
+    process.stdout.write(JSON.stringify({ patches: [{ file_path: "main.tf", resource_address: "azurerm_storage_account.legacy_noop", unified_diff: "+ https_traffic_only_enabled = true\n" }], skipped: [] }));
+    process.exit(0);
+  }
+  process.stdout.write("### Patch 1\n");
+  process.exit(0);
+}
+process.exit(0);
+`
+				mockPath := filepath.Join(mockBinDir, "tf-sim")
+				if err := os.WriteFile(mockPath, []byte(mockScript), 0o755); err != nil {
+					t.Fatalf("write mock tf-sim: %v", err)
+				}
+				if runtime.GOOS == "windows" {
+					cmdShim := "@echo off\r\nnode \"" + mockPath + "\" %*\r\n"
+					if err := os.WriteFile(filepath.Join(mockBinDir, "tf-sim.cmd"), []byte(cmdShim), 0o600); err != nil {
+						t.Fatalf("write tf-sim.cmd: %v", err)
+					}
+				}
+
+				tmpOut := t.TempDir()
+				ghOutput := filepath.Join(tmpOut, "github_output.txt")
+				_ = os.WriteFile(ghOutput, nil, 0o600)
+
+				cmd := exec.Command(bash, runScript)
+				env := append(os.Environ(),
+					"PATH="+mockBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+					"INPUT_MODE=audit",
+					"INPUT_PACK=aws",
+					"INPUT_PLAN=plan.json",
+					"INPUT_RUN_VERIFY=false",
+					"INPUT_REMEDIATE=true",
+					"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+					"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+					"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+					"INV_LOG="+invLog,
+				)
+				if tc.inputVal != "" {
+					env = append(env, "INPUT_INCLUDE_NO_OP="+tc.inputVal)
+				}
+				cmd.Env = env
+
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("run.sh failed: %v\n%s", err, string(out))
+				}
+
+				logBytes, err := os.ReadFile(invLog)
+				if err != nil {
+					t.Fatalf("read invocation log: %v", err)
+				}
+				lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+				var evalCalls, remCalls int
+				for _, line := range lines {
+					var args []string
+					if err := json.Unmarshal([]byte(line), &args); err != nil {
+						t.Fatalf("unmarshal logged args %q: %v", line, err)
+					}
+					if len(args) == 0 {
+						continue
+					}
+					hasFlag := false
+					for _, a := range args {
+						if a == "--include-no-op" {
+							hasFlag = true
+							break
+						}
+					}
+					switch args[0] {
+					case "eval":
+						evalCalls++
+						if hasFlag != tc.wantPresent {
+							t.Errorf("eval args %v: has --include-no-op = %v, want %v", args, hasFlag, tc.wantPresent)
+						}
+					case "remediate":
+						remCalls++
+						if hasFlag != tc.wantPresent {
+							t.Errorf("remediate args %v: has --include-no-op = %v, want %v", args, hasFlag, tc.wantPresent)
+						}
+					}
+				}
+				if evalCalls == 0 || remCalls == 0 {
+					t.Errorf("expected both eval and remediate calls, got eval=%d remediate=%d", evalCalls, remCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("RunSh_InvalidIncludeNoOpExits2", func(t *testing.T) {
+		tmpOut := t.TempDir()
+		cmd := exec.Command(bash, runScript)
+		cmd.Env = append(os.Environ(),
+			"INPUT_MODE=audit",
+			"INPUT_PACK=aws",
+			"INPUT_PLAN=plan.json",
+			"INPUT_RUN_VERIFY=false",
+			"INPUT_INCLUDE_NO_OP=maybe",
+			"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+			"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit for invalid INPUT_INCLUDE_NO_OP, got nil; output:\n%s", string(out))
+		}
+		var exitErr *exec.ExitError
+		if !strings.Contains(string(out), "include-no-op") {
+			t.Errorf("expected error output mentioning include-no-op, got:\n%s", string(out))
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitErr = ee
+			if exitErr.ExitCode() != 2 {
+				t.Errorf("expected exit code 2, got %d; output:\n%s", exitErr.ExitCode(), string(out))
+			}
+		}
+	})
+}

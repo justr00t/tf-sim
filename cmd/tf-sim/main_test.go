@@ -861,3 +861,189 @@ func TestCLI_Verify_FixtureErrorsReturnExitError(t *testing.T) {
 		}
 	})
 }
+
+const nonCompliantNoOpPlanJSON = `{
+  "format_version": "1.2",
+  "terraform_version": "1.8.0",
+  "resource_changes": [
+    {
+      "address": "azurerm_storage_account.legacy_noop",
+      "mode": "managed",
+      "type": "azurerm_storage_account",
+      "name": "legacy_noop",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["no-op"],
+        "before": {
+          "name": "legacynoop",
+          "https_traffic_only_enabled": false
+        },
+        "after": {
+          "name": "legacynoop",
+          "https_traffic_only_enabled": false
+        }
+      }
+    }
+  ]
+}`
+
+const nonCompliantNoOpTF = `resource "azurerm_storage_account" "legacy_noop" {
+  name                       = "legacynoop"
+  https_traffic_only_enabled = false
+}
+`
+
+// TestCLI_IncludeNoOp verifies --include-no-op (default false vs opt-in true) across eval, backtest, and remediate.
+func TestCLI_IncludeNoOp(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+
+	tmpDir := t.TempDir()
+	plansDir := filepath.Join(tmpDir, "plans")
+	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+		t.Fatalf("mkdir plansDir: %v", err)
+	}
+	planPath := filepath.Join(plansDir, "noop_plan.json")
+	if err := os.WriteFile(planPath, []byte(nonCompliantNoOpPlanJSON), 0o600); err != nil {
+		t.Fatalf("write noop plan: %v", err)
+	}
+
+	tfDir := filepath.Join(tmpDir, "tf")
+	if err := os.MkdirAll(tfDir, 0o755); err != nil {
+		t.Fatalf("mkdir tfDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(nonCompliantNoOpTF), 0o600); err != nil {
+		t.Fatalf("write main.tf: %v", err)
+	}
+
+	t.Run("Eval_DefaultExcludesNoOp", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s; stdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal EvalResult: %v", err)
+		}
+		if !res.Passed || len(res.Violations) != 0 {
+			t.Errorf("expected Passed=true and 0 violations, got %+v", res)
+		}
+	})
+
+	t.Run("Eval_IncludeNoOpFlagsViolation", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--include-no-op",
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s; stdout: %s", ExitViolation, code, stderr.String(), stdout.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal EvalResult: %v", err)
+		}
+		if res.Passed || len(res.Violations) != 1 {
+			t.Fatalf("expected Passed=false and 1 violation, got %+v", res)
+		}
+		if res.Violations[0].RuleID != "AZURE-STORAGE-HTTPS-001" || res.Violations[0].ResourceAddress != "azurerm_storage_account.legacy_noop" {
+			t.Errorf("unexpected violation: %+v", res.Violations[0])
+		}
+	})
+
+	t.Run("Backtest_DefaultExcludesNoOp", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"backtest",
+			"--policy", policyPath,
+			"--plans-dir", plansDir,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s; stdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var rep model.BlastRadiusReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal BlastRadiusReport: %v", err)
+		}
+		if rep.TotalResources != 0 || rep.TotalViolations != 0 || rep.BlockedPlansCount != 0 {
+			t.Errorf("expected 0 resources/violations/blocked plans, got resources=%d violations=%d blocked=%d", rep.TotalResources, rep.TotalViolations, rep.BlockedPlansCount)
+		}
+	})
+
+	t.Run("Backtest_IncludeNoOpFlagsViolation", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"backtest",
+			"--policy", policyPath,
+			"--plans-dir", plansDir,
+			"--include-no-op",
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s; stdout: %s", ExitViolation, code, stderr.String(), stdout.String())
+		}
+		var rep model.BlastRadiusReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal BlastRadiusReport: %v", err)
+		}
+		if rep.TotalResources != 1 || rep.TotalViolations != 1 || rep.BlockedPlansCount != 1 {
+			t.Errorf("expected 1 resource/violation/blocked plan, got resources=%d violations=%d blocked=%d", rep.TotalResources, rep.TotalViolations, rep.BlockedPlansCount)
+		}
+	})
+
+	t.Run("Remediate_DefaultExcludesNoOp", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--tf-dir", tfDir,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s; stdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(stdout.Bytes(), &patches); err != nil {
+			t.Fatalf("unmarshal patches: %v", err)
+		}
+		if len(patches) != 0 {
+			t.Errorf("expected 0 patches without --include-no-op, got %d", len(patches))
+		}
+	})
+
+	t.Run("Remediate_IncludeNoOpGeneratesPatch", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--tf-dir", tfDir,
+			"--include-no-op",
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s; stdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(stdout.Bytes(), &patches); err != nil {
+			t.Fatalf("unmarshal patches: %v", err)
+		}
+		if len(patches) != 1 {
+			t.Fatalf("expected 1 patch with --include-no-op, got %d (%s)", len(patches), stdout.String())
+		}
+		if patches[0].ResourceAddress != "azurerm_storage_account.legacy_noop" {
+			t.Errorf("unexpected patch resource address: %q", patches[0].ResourceAddress)
+		}
+	})
+}
