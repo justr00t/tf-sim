@@ -22,9 +22,9 @@ Platform and security engineering teams suffer from **"Audit-to-Enforce Paralysi
 | Command | Stage | What It Does |
 | :--- | :--- | :--- |
 | **`tf-sim verify`** | **Author & Prove** | Inspects the Rego v1 AST (`opa/v1/ast`) across one or more `--policy` files, cross-references every resource type, nested attribute reference, and `remediation.attribute_path` target against `terraform providers schema -json`, and verifies the policy against `--pass-fixtures` and `--fail-fixtures` plan snapshots to prevent silent fail-open bugs. |
-| **`tf-sim backtest`** | **Simulate Blast Radius** | Evaluates candidate policies concurrently across a historical corpus of `terraform plan -json` snapshots—answering in milliseconds which exact repos, plans, and cloud resources would break if enforced today. |
-| **`tf-sim eval`** | **Enforce in CI/CD** | Streams single `terraform plan -json` artifacts in $O(1)$ bounded memory (skipping massive `prior_state` / `configuration` blobs) and evaluates `resource_changes` deterministically. |
-| **`tf-sim remediate`** | **Auto-Patch HCL** | Maps policy violations back to source `.tf` files, mutates the HCL AST in-place via `hclwrite` (preserving comments and formatting), and generates unified Git diffs (`.patch`) for automated GitOps PRs. |
+| **`tf-sim backtest`** | **Simulate Blast Radius** | Evaluates candidate policies concurrently across a historical corpus of `terraform plan -json` snapshots—answering in milliseconds which exact repos, plans, and cloud resources would break if enforced today (pass `--include-no-op` to also evaluate unchanged `no-op` resources). |
+| **`tf-sim eval`** | **Enforce in CI/CD** | Streams single `terraform plan -json` artifacts in $O(1)$ bounded memory (skipping massive `prior_state` / `configuration` blobs) and evaluates `resource_changes` deterministically (pass `--include-no-op` to opt into evaluating unchanged `no-op` resources). |
+| **`tf-sim remediate`** | **Auto-Patch HCL** | Maps policy violations back to source `.tf` files, mutates the HCL AST in-place via `hclwrite` (preserving comments and formatting), and generates unified Git diffs (`.patch`) for automated GitOps PRs (pass `--include-no-op` for parity with `eval --include-no-op`). |
 | **`tf-sim scrub`** | **Client-Side Plan Sanitizer** | Streams a `terraform show -json` plan (`--plan`, `--out`, `--redact-key`, `--pretty`), stripping `prior_state`/`configuration` bloat and redacting sensitive attributes before sharing or central evaluation. |
 | **`tf-sim packs`** | **Starter Policy Packs** | Lists bundled multi-cloud starter policy packs (`aws`, `azure`, `gcp`) usable via `--pack` across `verify`, `backtest`, `eval`, and `remediate`. |
 | **`tf-sim version`** | **Build Metadata** | Prints `tf-sim` release version, Git commit, build timestamp, Go version, and OS/architecture platform (`--format table\|json`, or `--version` / `-v`). |
@@ -292,7 +292,7 @@ Adopt `tf-sim` across existing repositories without blocking engineering teams o
 
 #### Action Inputs & Outputs Reference
 
-- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
+- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `include-no-op` (`'false'`), `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
 - **Outputs**: `verify-exit-code`, `eval-exit-code`, `exit-code`, `violations-count`, `patches-count`, `skipped-count`, `sarif-file`, `markdown-file`.
 
 ---

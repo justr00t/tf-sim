@@ -250,9 +250,66 @@ if [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
   exit 2
 fi
 
+list_zip_entries() {
+  local archive_path="$1"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -Z1 "$archive_path" | tr -d '\r'
+  elif command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; then
+    local ps_cmd="powershell.exe"
+    if command -v pwsh >/dev/null 2>&1; then
+      ps_cmd="pwsh"
+    fi
+    TFSIM_ZIP_ARCHIVE="$(to_native_path "$archive_path")" \
+      "$ps_cmd" -NoProfile -NonInteractive -Command '
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [System.IO.Compression.ZipFile]::OpenRead($env:TFSIM_ZIP_ARCHIVE)
+        try {
+          foreach ($e in $z.Entries) { [Console]::Out.WriteLine($e.FullName) }
+        } finally {
+          $z.Dispose()
+        }
+      ' | tr -d '\r'
+  else
+    echo "Error: cannot inspect zip archive: neither 'unzip' nor PowerShell is available" >&2
+    return 2
+  fi
+}
+
+extract_zip_entry() {
+  local archive_path="$1"
+  local entry_name="$2"
+  local out_dir="$3"
+  local dest_name="$4"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$archive_path" "$entry_name" -d "$out_dir"
+  elif command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; then
+    local ps_cmd="powershell.exe"
+    if command -v pwsh >/dev/null 2>&1; then
+      ps_cmd="pwsh"
+    fi
+    TFSIM_ZIP_ARCHIVE="$(to_native_path "$archive_path")" \
+    TFSIM_ZIP_ENTRY="$entry_name" \
+    TFSIM_ZIP_DEST="$(to_native_path "$out_dir/$dest_name")" \
+      "$ps_cmd" -NoProfile -NonInteractive -Command '
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [System.IO.Compression.ZipFile]::OpenRead($env:TFSIM_ZIP_ARCHIVE)
+        try {
+          $e = $z.GetEntry($env:TFSIM_ZIP_ENTRY)
+          if ($null -eq $e) { exit 2 }
+          [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:TFSIM_ZIP_DEST, $true)
+        } finally {
+          $z.Dispose()
+        }
+      '
+  else
+    echo "Error: cannot extract zip archive: neither 'unzip' nor PowerShell is available" >&2
+    return 2
+  fi
+}
+
 mkdir -p "$TMP_DIR/extracted"
 if [ "$EXT" = "zip" ]; then
-  ARCHIVE_LIST="$(unzip -Z1 "$TMP_DIR/$ARCHIVE" | tr -d '\r')"
+  ARCHIVE_LIST="$(list_zip_entries "$TMP_DIR/$ARCHIVE")"
 else
   ARCHIVE_LIST="$(tar -tzf "$TMP_DIR/$ARCHIVE" | tr -d '\r')"
 fi
@@ -275,7 +332,7 @@ if [ -z "$TARGET_ENTRY" ]; then
 fi
 
 if [ "$EXT" = "zip" ]; then
-  unzip -q "$TMP_DIR/$ARCHIVE" "$TARGET_ENTRY" -d "$TMP_DIR/extracted"
+  extract_zip_entry "$TMP_DIR/$ARCHIVE" "$TARGET_ENTRY" "$TMP_DIR/extracted" "$BIN_NAME"
 else
   tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extracted" -- "$TARGET_ENTRY"
 fi

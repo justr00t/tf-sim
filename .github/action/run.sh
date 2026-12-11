@@ -52,6 +52,7 @@ RUN_VERIFY="$(normalize_bool "run-verify" "${INPUT_RUN_VERIFY:-true}" "true")" |
 REMEDIATE="$(normalize_bool "remediate" "${INPUT_REMEDIATE:-true}" "true")" || exit 2
 COMMENT_PR="$(normalize_bool "comment-pr" "${INPUT_COMMENT_PR:-true}" "true")" || exit 2
 UPLOAD_SARIF="$(normalize_bool "upload-sarif" "${INPUT_UPLOAD_SARIF:-false}" "false")" || exit 2
+INCLUDE_NO_OP="$(normalize_bool "include-no-op" "${INPUT_INCLUDE_NO_OP:-false}" "false")" || exit 2
 
 POLICY_ARGS=()
 while IFS= read -r item; do
@@ -197,6 +198,9 @@ if [ -n "$PLAN_INPUT" ]; then
   if [ -n "$REPO_INPUT" ]; then
     EVAL_ARGS+=("--repo" "$REPO_INPUT")
   fi
+  if [ "$INCLUDE_NO_OP" = "true" ]; then
+    EVAL_ARGS+=("--include-no-op")
+  fi
 
   set +e
   "$TFSIM_CMD" eval "${EVAL_ARGS[@]}" --format json > "$OUT_DIR/eval.json" 2> "$OUT_DIR/eval.err"
@@ -238,6 +242,9 @@ if [ -n "$PLAN_INPUT" ]; then
     REM_ARGS=("${COMMON_POLICY_ARGS[@]}" "--plan" "$PLAN_INPUT" "--tf-dir" "$TF_DIR_INPUT")
     if [ -n "$REPO_INPUT" ]; then
       REM_ARGS+=("--repo" "$REPO_INPUT")
+    fi
+    if [ "$INCLUDE_NO_OP" = "true" ]; then
+      REM_ARGS+=("--include-no-op")
     fi
 
     set +e

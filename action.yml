@@ -30,6 +30,10 @@ inputs:
     description: "Path to Terraform/OpenTofu plan JSON file (plan.json)"
     required: false
     default: ""
+  include-no-op:
+    description: "Include no-op resource changes during eval and remediate (true | false)"
+    required: false
+    default: "false"
   schema:
     description: "Optional path to provider schema JSON (schema.json) for verify"
     required: false
@@ -129,6 +133,7 @@ runs:
         INPUT_POLICY: ${{ inputs.policy }}
         INPUT_PACK: ${{ inputs.pack }}
         INPUT_PLAN: ${{ inputs.plan }}
+        INPUT_INCLUDE_NO_OP: ${{ inputs.include-no-op }}
         INPUT_SCHEMA: ${{ inputs.schema }}
         INPUT_RUN_VERIFY: ${{ inputs.run-verify }}
         INPUT_PASS_FIXTURES: ${{ inputs.pass-fixtures }}
