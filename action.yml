@@ -79,7 +79,7 @@ inputs:
     required: false
     default: "."
   comment-pr:
-    description: "Post or update sticky PR comment on pull_request / pull_request_target (true | false)"
+    description: "When to post or update sticky PR comment on pull_request / pull_request_target: always (alias: true, default) | on-violation | never (alias: false)"
     required: false
     default: "true"
   comment-key:
@@ -169,11 +169,12 @@ runs:
 
     - id: comment
       name: Post or update sticky PR comment
-      if: inputs.comment-pr == 'true' && steps.evaluate.outputs.has-comment == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      if: steps.evaluate.outputs.has-comment == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
       uses: actions/github-script@v9
       env:
         COMMENT_BODY_FILE: ${{ steps.evaluate.outputs.markdown-file }}
         COMMENT_MARKER: ${{ steps.evaluate.outputs.comment-marker }}
+        COMMENT_UPDATE_ONLY: ${{ steps.evaluate.outputs.comment-update-only }}
         ACTION_ROOT: ${{ github.action_path }}
       with:
         github-token: ${{ inputs.github-token }}

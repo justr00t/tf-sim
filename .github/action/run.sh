@@ -54,7 +54,26 @@ esac
 
 RUN_VERIFY="$(normalize_bool "run-verify" "${INPUT_RUN_VERIFY:-true}" "true")" || exit 2
 REMEDIATE="$(normalize_bool "remediate" "${INPUT_REMEDIATE:-true}" "true")" || exit 2
-COMMENT_PR="$(normalize_bool "comment-pr" "${INPUT_COMMENT_PR:-true}" "true")" || exit 2
+COMMENT_PR_RAW="${INPUT_COMMENT_PR:-true}"
+COMMENT_PR_VAL="$(to_lower "$(trim "$COMMENT_PR_RAW")")"
+if [ -z "$COMMENT_PR_VAL" ]; then
+  COMMENT_PR_VAL="true"
+fi
+case "$COMMENT_PR_VAL" in
+  true|always)
+    COMMENT_PR_MODE="always"
+    ;;
+  on-violation)
+    COMMENT_PR_MODE="on-violation"
+    ;;
+  false|never)
+    COMMENT_PR_MODE="never"
+    ;;
+  *)
+    echo "Error: invalid comment-pr value '$COMMENT_PR_RAW': expected 'always' (or 'true'), 'on-violation', or 'never' (or 'false')" >&2
+    exit 2
+    ;;
+esac
 UPLOAD_SARIF="$(normalize_bool "upload-sarif" "${INPUT_UPLOAD_SARIF:-false}" "false")" || exit 2
 INCLUDE_NO_OP="$(normalize_bool "include-no-op" "${INPUT_INCLUDE_NO_OP:-false}" "false")" || exit 2
 
@@ -633,6 +652,16 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   cat "$OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
 fi
 
+HAS_COMMENT="true"
+if [ "$COMMENT_PR_MODE" = "never" ]; then
+  HAS_COMMENT="false"
+fi
+
+COMMENT_UPDATE_ONLY="false"
+if [ "$COMMENT_PR_MODE" = "on-violation" ] && [ "$HAS_VIOLATION" = "false" ] && [ "$VIOLATIONS_COUNT" -eq 0 ]; then
+  COMMENT_UPDATE_ONLY="true"
+fi
+
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
     printf 'verify-exit-code=%s\n' "$VERIFY_RC"
@@ -645,7 +674,8 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'sarif-file=%s\n' "$SARIF_FILE"
     printf 'markdown-file=%s\n' "$MARKDOWN_FILE"
     printf 'comment-marker=%s\n' "$COMMENT_MARKER"
-    printf 'has-comment=true\n'
+    printf 'has-comment=%s\n' "$HAS_COMMENT"
+    printf 'comment-update-only=%s\n' "$COMMENT_UPDATE_ONLY"
     printf 'has-sarif=%s\n' "$HAS_SARIF"
   } >> "$GITHUB_OUTPUT"
 fi

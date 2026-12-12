@@ -29,6 +29,7 @@ async function postStickyComment({ github, context, core }) {
   if (!bodyFile || !marker) {
     throw new Error("COMMENT_BODY_FILE and COMMENT_MARKER environment variables are required.");
   }
+  const updateOnly = (process.env.COMMENT_UPDATE_ONLY || "").trim().toLowerCase() === "true";
 
   const body = fs.readFileSync(bodyFile, "utf8");
   if (!body || body.trim().length === 0) {
@@ -69,6 +70,13 @@ async function postStickyComment({ github, context, core }) {
         core.info(`Updated sticky PR comment ${existing.id} for marker ${marker}.`);
       }
       return { action: "updated", comment_id: existing.id };
+    }
+
+    if (updateOnly) {
+      if (core && typeof core.info === "function") {
+        core.info(`No existing sticky PR comment for marker ${marker} and COMMENT_UPDATE_ONLY is enabled; skipping comment creation.`);
+      }
+      return { action: "skipped" };
     }
 
     const created = await github.rest.issues.createComment({
