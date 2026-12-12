@@ -1077,7 +1077,7 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	return "", nil
 }
 
-// resolveRefPrefix extracts the schema prefix path for an intermediate binding source.
+// resolveRefPrefix extracts the schema prefix path for an intermediate binding source (after, before, or after_unknown).
 func resolveRefPrefix(ref ast.Ref, varTypes map[string]string, varBindings map[string]intermediateBinding) (string, []string) {
 	if len(ref) == 0 {
 		return "", nil
@@ -1147,7 +1147,7 @@ func resolveRefPath(ref ast.Ref, varTypes map[string]string, varBindings map[str
 		return binding.resourceType, segments
 	}
 
-	// Case 2: Ref rooted at resource variable (e.g. rc.change.after.foo or rc.after.foo)
+	// Case 2: Ref rooted at resource variable (e.g. rc.change.after.foo, rc.after.foo, or rc.change.after_unknown.foo)
 	resType, ok := varTypes[root]
 	if !ok && root == "input" {
 		resType = varTypes["input"]
@@ -1179,7 +1179,7 @@ func findStateIndex(ref ast.Ref) int {
 	for idx, term := range ref {
 		if str, ok := term.Value.(ast.String); ok {
 			val := string(str)
-			if val == "after" || val == "before" {
+			if val == "after" || val == "before" || val == "after_unknown" {
 				return idx
 			}
 		}

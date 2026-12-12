@@ -161,6 +161,7 @@ func (p *Parser) ParsePlanReader(ctx context.Context, r io.Reader, repoName, sou
 					Actions:       actions,
 					Before:        toMapStringAny(rc.Change.Before),
 					After:         toMapStringAny(rc.Change.After),
+					AfterUnknown:  normalizeAfterUnknown(rc.Change.AfterUnknown),
 				}
 				resourceChanges = append(resourceChanges, change)
 			}
@@ -210,6 +211,46 @@ func (p *Parser) ParsePlanReader(ctx context.Context, r io.Reader, repoName, sou
 		SourcePath:      sourcePath,
 		ResourceChanges: resourceChanges,
 	}, nil
+}
+
+const maxAfterUnknownDepth = 512
+
+func normalizeAfterUnknown(v any) any {
+	norm, ok := walkNormalizeAfterUnknown(v, 0)
+	if !ok {
+		return nil
+	}
+	return norm
+}
+
+func walkNormalizeAfterUnknown(v any, depth int) (any, bool) {
+	if depth > maxAfterUnknownDepth {
+		return nil, false
+	}
+	switch val := v.(type) {
+	case nil:
+		return nil, true
+	case bool:
+		return val, true
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, child := range val {
+			if normChild, ok := walkNormalizeAfterUnknown(child, depth+1); ok {
+				out[k] = normChild
+			}
+		}
+		return out, true
+	case []any:
+		out := make([]any, 0, len(val))
+		for _, elem := range val {
+			if normElem, ok := walkNormalizeAfterUnknown(elem, depth+1); ok {
+				out = append(out, normElem)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func toMapStringAny(v any) map[string]any {

@@ -412,3 +412,140 @@ func TestParity_StarterPolicyPackAll28Rules(t *testing.T) {
 		}
 	}
 }
+
+func TestCLI_ScrubAndEval_AfterUnknownParity(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	rawPlan := `{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "prior_state": {"format_version": "1.0", "values": {"root_module": {"resources": [{"values": {"secret": "cli-prior-secret-111"}}]}}},
+  "resource_changes": [
+    {
+      "address": "aws_s3_bucket.computed_kms",
+      "mode": "managed",
+      "type": "aws_s3_bucket",
+      "name": "computed_kms",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "bucket": "audit-logs",
+          "password": "cli-after-secret-222"
+        },
+        "after_sensitive": {"password": true},
+        "after_unknown": {
+          "id": true,
+          "server_side_encryption_configuration": [
+            {"rule": [{"apply_server_side_encryption_by_default": [{"kms_master_key_id": true}]}]}
+          ]
+        }
+      }
+    },
+    {
+      "address": "azurerm_storage_account.unknown_https",
+      "mode": "managed",
+      "type": "azurerm_storage_account",
+      "name": "unknown_https",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {"name": "stcomputed"},
+        "after_unknown": {"https_traffic_only_enabled": true}
+      }
+    }
+  ]
+}`
+
+	policy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.change.after_unknown.https_traffic_only_enabled == true
+	violation := {
+		"rule_id": "CLI-AU-AZURE-001",
+		"severity": "MEDIUM",
+		"message": "https_traffic_only_enabled is computed at apply time",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some ssec in rc.change.after_unknown.server_side_encryption_configuration
+	some r in ssec.rule
+	some d in r.apply_server_side_encryption_by_default
+	d.kms_master_key_id == true
+	violation := {
+		"rule_id": "CLI-AU-AWS-001",
+		"severity": "LOW",
+		"message": "kms_master_key_id is computed at apply time",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+
+	rawPath := filepath.Join(tmpDir, "raw_au.json")
+	scrubPath := filepath.Join(tmpDir, "scrubbed_au.json")
+	policyPath := filepath.Join(tmpDir, "au_policy.rego")
+
+	if err := os.WriteFile(rawPath, []byte(rawPlan), 0o600); err != nil {
+		t.Fatalf("write raw_au.json failed: %v", err)
+	}
+	if err := os.WriteFile(policyPath, []byte(policy), 0o600); err != nil {
+		t.Fatalf("write au_policy.rego failed: %v", err)
+	}
+
+	var scOut, scErr bytes.Buffer
+	if code := Execute(ctx, []string{"scrub", "--plan", rawPath, "--out", scrubPath}, &scOut, &scErr); code != ExitOK {
+		t.Fatalf("scrub failed (code=%d): %s", code, scErr.String())
+	}
+
+	scrubbedBytes, err := os.ReadFile(scrubPath)
+	if err != nil {
+		t.Fatalf("read scrubbed_au.json failed: %v", err)
+	}
+	for _, secret := range []string{"cli-prior-secret-111", "cli-after-secret-222"} {
+		if strings.Contains(string(scrubbedBytes), secret) {
+			t.Errorf("scrubbed plan leaked secret %q", secret)
+		}
+	}
+
+	var rawOut, rawErr, scrubOut, scrubErr bytes.Buffer
+	rawCode := Execute(ctx, []string{"eval", "--policy", policyPath, "--plan", rawPath, "--format", "json"}, &rawOut, &rawErr)
+	scrubCode := Execute(ctx, []string{"eval", "--policy", policyPath, "--plan", scrubPath, "--format", "json"}, &scrubOut, &scrubErr)
+	if rawCode != ExitViolation || scrubCode != ExitViolation {
+		t.Fatalf("expected ExitViolation (%d) for both raw (%d) and scrubbed (%d); rawErr=%s scrubErr=%s", ExitViolation, rawCode, scrubCode, rawErr.String(), scrubErr.String())
+	}
+
+	var rawRes, scrubRes model.EvalResult
+	if err := json.Unmarshal(rawOut.Bytes(), &rawRes); err != nil {
+		t.Fatalf("unmarshal raw EvalResult failed: %v", err)
+	}
+	if err := json.Unmarshal(scrubOut.Bytes(), &scrubRes); err != nil {
+		t.Fatalf("unmarshal scrubbed EvalResult failed: %v", err)
+	}
+	if rawRes.Passed != scrubRes.Passed {
+		t.Errorf("EvalResult Passed mismatch: raw=%v scrub=%v", rawRes.Passed, scrubRes.Passed)
+	}
+	if rawRes.TotalResources != scrubRes.TotalResources {
+		t.Errorf("EvalResult TotalResources mismatch: raw=%d scrub=%d", rawRes.TotalResources, scrubRes.TotalResources)
+	}
+	if !reflect.DeepEqual(rawRes.Violations, scrubRes.Violations) {
+		t.Errorf("EvalResult Violations mismatch:\nraw:   %+v\nscrub: %+v", rawRes.Violations, scrubRes.Violations)
+	}
+	if len(scrubRes.Violations) != 2 {
+		t.Errorf("expected 2 violations, got %d: %+v", len(scrubRes.Violations), scrubRes.Violations)
+	}
+}

@@ -464,3 +464,218 @@ func TestParsePlanReader_ReplaceAndDeleteActions(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePlanReader_AfterUnknown_NestedAndRootBooleans(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+
+	input := `{
+		"terraform_version": "1.9.0",
+		"resource_changes": [
+			{
+				"address": "aws_s3_bucket.empty_au",
+				"type": "aws_s3_bucket",
+				"name": "empty_au",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "b1"},
+					"after_unknown": {}
+				}
+			},
+			{
+				"address": "aws_s3_bucket.nested_au",
+				"type": "aws_s3_bucket",
+				"name": "nested_au",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "b2"},
+					"after_unknown": {
+						"id": true,
+						"server_side_encryption_configuration": [
+							{"rule": [{"bucket_key_enabled": true}]}
+						]
+					}
+				}
+			},
+			{
+				"address": "aws_s3_bucket.root_true",
+				"type": "aws_s3_bucket",
+				"name": "root_true",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": null,
+					"after_unknown": true
+				}
+			},
+			{
+				"address": "aws_s3_bucket.root_false",
+				"type": "aws_s3_bucket",
+				"name": "root_false",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["delete"],
+					"before": {"bucket": "b4"},
+					"after": null,
+					"after_unknown": false
+				}
+			},
+			{
+				"address": "aws_s3_bucket.omitted_au",
+				"type": "aws_s3_bucket",
+				"name": "omitted_au",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "b5"}
+				}
+			},
+			{
+				"address": "aws_s3_bucket.null_au",
+				"type": "aws_s3_bucket",
+				"name": "null_au",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "b6"},
+					"after_unknown": null
+				}
+			}
+		]
+	}`
+
+	snapshot, err := p.ParsePlanReader(ctx, strings.NewReader(input), "au-repo", "au.json")
+	if err != nil {
+		t.Fatalf("unexpected error parsing plan with after_unknown: %v", err)
+	}
+	if len(snapshot.ResourceChanges) != 6 {
+		t.Fatalf("expected 6 resource changes, got %d", len(snapshot.ResourceChanges))
+	}
+
+	// 0: empty {} -> non-nil map[string]any{}
+	if snapshot.ResourceChanges[0].AfterUnknown == nil {
+		t.Fatal("expected non-nil empty map for after_unknown: {}")
+	}
+	if !reflect.DeepEqual(snapshot.ResourceChanges[0].AfterUnknown, map[string]any{}) {
+		t.Errorf("expected empty map[string]any{}, got %#v", snapshot.ResourceChanges[0].AfterUnknown)
+	}
+
+	// 1: nested structure
+	expectedNested := map[string]any{
+		"id": true,
+		"server_side_encryption_configuration": []any{
+			map[string]any{
+				"rule": []any{
+					map[string]any{
+						"bucket_key_enabled": true,
+					},
+				},
+			},
+		},
+	}
+	if !reflect.DeepEqual(snapshot.ResourceChanges[1].AfterUnknown, expectedNested) {
+		t.Errorf("nested AfterUnknown mismatch:\ngot:  %#v\nwant: %#v", snapshot.ResourceChanges[1].AfterUnknown, expectedNested)
+	}
+
+	// 2: root true
+	if val, ok := snapshot.ResourceChanges[2].AfterUnknown.(bool); !ok || !val {
+		t.Errorf("expected root bool true, got %#v", snapshot.ResourceChanges[2].AfterUnknown)
+	}
+
+	// 3: root false
+	if val, ok := snapshot.ResourceChanges[3].AfterUnknown.(bool); !ok || val {
+		t.Errorf("expected root bool false, got %#v", snapshot.ResourceChanges[3].AfterUnknown)
+	}
+
+	// 4: omitted -> nil
+	if snapshot.ResourceChanges[4].AfterUnknown != nil {
+		t.Errorf("expected nil for omitted after_unknown, got %#v", snapshot.ResourceChanges[4].AfterUnknown)
+	}
+
+	// 5: null -> nil
+	if snapshot.ResourceChanges[5].AfterUnknown != nil {
+		t.Errorf("expected nil for null after_unknown, got %#v", snapshot.ResourceChanges[5].AfterUnknown)
+	}
+}
+
+func TestParsePlanReader_AfterUnknown_DefensiveNormalization(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+
+	input := `{
+		"terraform_version": "1.9.0",
+		"resource_changes": [
+			{
+				"address": "aws_s3_bucket.bad_root_str",
+				"type": "aws_s3_bucket",
+				"name": "bad_root_str",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "b1"},
+					"after_unknown": "unexpected-string"
+				}
+			},
+			{
+				"address": "aws_s3_bucket.bad_root_num",
+				"type": "aws_s3_bucket",
+				"name": "bad_root_num",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "b2"},
+					"after_unknown": 123
+				}
+			},
+			{
+				"address": "aws_s3_bucket.mixed_map",
+				"type": "aws_s3_bucket",
+				"name": "mixed_map",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "b3"},
+					"after_unknown": {
+						"id": true,
+						"bad": "secret",
+						"num": 42,
+						"arr": [true, "drop-me", false]
+					}
+				}
+			}
+		]
+	}`
+
+	snapshot, err := p.ParsePlanReader(ctx, strings.NewReader(input), "au-def-repo", "au_def.json")
+	if err != nil {
+		t.Fatalf("expected defensive normalization without error, got: %v", err)
+	}
+	if len(snapshot.ResourceChanges) != 3 {
+		t.Fatalf("expected 3 resource changes, got %d", len(snapshot.ResourceChanges))
+	}
+
+	if snapshot.ResourceChanges[0].AfterUnknown != nil {
+		t.Errorf("expected nil for root string after_unknown, got %#v", snapshot.ResourceChanges[0].AfterUnknown)
+	}
+	if snapshot.ResourceChanges[1].AfterUnknown != nil {
+		t.Errorf("expected nil for root number after_unknown, got %#v", snapshot.ResourceChanges[1].AfterUnknown)
+	}
+
+	expectedMixed := map[string]any{
+		"id":  true,
+		"arr": []any{true, false},
+	}
+	if !reflect.DeepEqual(snapshot.ResourceChanges[2].AfterUnknown, expectedMixed) {
+		t.Errorf("expected mixed map to drop non-boolean primitives:\ngot:  %#v\nwant: %#v", snapshot.ResourceChanges[2].AfterUnknown, expectedMixed)
+	}
+}

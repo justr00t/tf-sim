@@ -126,7 +126,7 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 		return nil, fmt.Errorf("at least one policy must be provided")
 	}
 
-	// 1. Dual-envelope input map construction (supporting both rc.change.after.<attr> and rc.after.<attr>)
+	// 1. Dual-envelope input map construction (supporting rc.change.{before,after,after_unknown} and rc.{before,after,after_unknown})
 	rcList := make([]map[string]any, 0, len(snapshot.ResourceChanges))
 	for _, rc := range snapshot.ResourceChanges {
 		rcMap := map[string]any{
@@ -138,10 +138,12 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 			"actions":        rc.Actions,
 			"before":         rc.Before,
 			"after":          rc.After,
+			"after_unknown":  rc.AfterUnknown,
 			"change": map[string]any{
-				"actions": rc.Actions,
-				"before":  rc.Before,
-				"after":   rc.After,
+				"actions":       rc.Actions,
+				"before":        rc.Before,
+				"after":         rc.After,
+				"after_unknown": rc.AfterUnknown,
 			},
 		}
 		rcList = append(rcList, rcMap)

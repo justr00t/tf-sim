@@ -756,3 +756,196 @@ func TestEvaluatePlan_ZeroValueEvaluator(t *testing.T) {
 		t.Errorf("expected RuleID == 'AWS-S3-ENCRYPT-001', got %q", res2.Violations[0].RuleID)
 	}
 }
+
+func TestEvaluatePlan_AfterUnknown_DualEnvelope(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	directPolicy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.after_unknown.kms_master_key_id == true
+	violation := {
+		"rule_id": "AU-DIRECT-001",
+		"severity": "MEDIUM",
+		"message": "direct after_unknown key unknown",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some ssec in rc.after_unknown.server_side_encryption_configuration
+	some r in ssec.rule
+	some d in r.apply_server_side_encryption_by_default
+	d.kms_master_key_id == true
+	violation := {
+		"rule_id": "AU-NESTED-001",
+		"severity": "MEDIUM",
+		"message": "nested after_unknown key unknown",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.after_unknown == true
+	violation := {
+		"rule_id": "AU-ROOT-001",
+		"severity": "HIGH",
+		"message": "whole resource after_unknown",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	changePolicy := strings.ReplaceAll(directPolicy, "rc.after_unknown", "rc.change.after_unknown")
+
+	directPath := filepath.Join(tmpDir, "direct_au.rego")
+	changePath := filepath.Join(tmpDir, "change_au.rego")
+	if err := os.WriteFile(directPath, []byte(directPolicy), 0644); err != nil {
+		t.Fatalf("failed to write direct_au.rego: %v", err)
+	}
+	if err := os.WriteFile(changePath, []byte(changePolicy), 0644); err != nil {
+		t.Fatalf("failed to write change_au.rego: %v", err)
+	}
+
+	snapshot := &model.PlanSnapshot{
+		SnapshotID:   "au-test",
+		RepoName:     "au-repo",
+		TerraformVer: "1.9.0",
+		ResourceChanges: []model.ResourceChange{
+			{
+				Address:      "aws_s3_bucket.computed_kms",
+				Type:         "aws_s3_bucket",
+				Name:         "computed_kms",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After:        map[string]any{"bucket": "b1"},
+				AfterUnknown: map[string]any{
+					"kms_master_key_id": true,
+					"server_side_encryption_configuration": []any{
+						map[string]any{
+							"rule": []any{
+								map[string]any{
+									"apply_server_side_encryption_by_default": []any{
+										map[string]any{"kms_master_key_id": true},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				Address:      "azurerm_storage_account.whole_unknown",
+				Type:         "azurerm_storage_account",
+				Name:         "whole_unknown",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				AfterUnknown: true,
+			},
+		},
+	}
+
+	eval := engine.NewEvaluator()
+	resDirect, err := eval.EvaluatePlan(ctx, []string{directPath}, snapshot)
+	if err != nil {
+		t.Fatalf("EvaluatePlan (direct) failed: %v", err)
+	}
+	resChange, err := eval.EvaluatePlan(ctx, []string{changePath}, snapshot)
+	if err != nil {
+		t.Fatalf("EvaluatePlan (change) failed: %v", err)
+	}
+
+	if resDirect.Passed || resChange.Passed {
+		t.Fatalf("expected both direct and change policies to report violations, got passed=(%v, %v)", resDirect.Passed, resChange.Passed)
+	}
+	if len(resDirect.Violations) != 3 {
+		t.Fatalf("expected 3 violations from direct policy, got %d: %+v", len(resDirect.Violations), resDirect.Violations)
+	}
+	if !reflect.DeepEqual(resDirect.Violations, resChange.Violations) {
+		t.Errorf("dual-envelope mismatch:\ndirect: %+v\nchange: %+v", resDirect.Violations, resChange.Violations)
+	}
+}
+
+func TestEvaluatePlan_AfterUnknown_NilAndEmptySafety(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	policy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.change.after_unknown.https_traffic_only_enabled == true
+	violation := {
+		"rule_id": "AU-NIL-001",
+		"severity": "LOW",
+		"message": "https_traffic_only_enabled is unknown",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	policyPath := filepath.Join(tmpDir, "au_nil.rego")
+	if err := os.WriteFile(policyPath, []byte(policy), 0644); err != nil {
+		t.Fatalf("failed to write au_nil.rego: %v", err)
+	}
+
+	snapshot := &model.PlanSnapshot{
+		SnapshotID:   "au-nil-test",
+		RepoName:     "au-repo",
+		TerraformVer: "1.9.0",
+		ResourceChanges: []model.ResourceChange{
+			{
+				Address:      "azurerm_storage_account.nil_au",
+				Type:         "azurerm_storage_account",
+				Name:         "nil_au",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				After:        map[string]any{"https_traffic_only_enabled": true},
+				AfterUnknown: nil,
+			},
+			{
+				Address:      "azurerm_storage_account.empty_au",
+				Type:         "azurerm_storage_account",
+				Name:         "empty_au",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				After:        map[string]any{"https_traffic_only_enabled": true},
+				AfterUnknown: map[string]any{},
+			},
+		},
+	}
+
+	eval := engine.NewEvaluator()
+	res, err := eval.EvaluatePlan(ctx, []string{policyPath}, snapshot)
+	if err != nil {
+		t.Fatalf("EvaluatePlan failed: %v", err)
+	}
+	if !res.Passed {
+		t.Errorf("expected Passed == true, got false with violations: %+v", res.Violations)
+	}
+	if len(res.Violations) != 0 {
+		t.Errorf("expected 0 violations, got %d: %+v", len(res.Violations), res.Violations)
+	}
+}
