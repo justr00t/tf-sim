@@ -100,7 +100,7 @@ tf-sim version
 Every GitHub Release publishes `tf-sim_<version>_<os>_<arch>.tar.gz` (and `.zip` for Windows) alongside a signed-format `checksums.txt` manifest:
 
 ```bash
-VERSION="0.1.0"
+VERSION="0.2.0"
 OS="linux"   # linux | darwin
 ARCH="amd64" # amd64 | arm64
 curl -fsSLO "https://github.com/justr00t/tf-sim/releases/download/v${VERSION}/tf-sim_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -305,9 +305,9 @@ jobs:
           terraform show -json tfplan > plan.json
 
       - name: Run tf-sim Policy Engine
-        uses: justr00t/tf-sim@v0.1.0
+        uses: justr00t/tf-sim@v0.2.0
         with:
-          version: "v0.1.0"
+          version: "v0.2.0"
           pack: "all"
           policy: "./policies"
           plan: "plan.json"
@@ -344,7 +344,7 @@ tf-sim-policy:
   stage: test
   image: alpine:3.20
   variables:
-    TFSIM_VERSION: "0.1.0"
+    TFSIM_VERSION: "0.2.0"
     TFSIM_MODE: "enforce" # audit | warn | enforce
   before_script:
     - apk add --no-cache curl tar coreutils
@@ -421,7 +421,7 @@ Bake the SHA256-verified `tf-sim` static binary into your Atlantis server contai
 ```dockerfile
 FROM ghcr.io/runatlantis/atlantis:latest
 
-ARG TFSIM_VERSION=0.1.0
+ARG TFSIM_VERSION=0.2.0
 ARG TARGETARCH=amd64
 
 RUN curl -fsSLO "https://github.com/justr00t/tf-sim/releases/download/v${TFSIM_VERSION}/tf-sim_${TFSIM_VERSION}_linux_${TARGETARCH}.tar.gz" \

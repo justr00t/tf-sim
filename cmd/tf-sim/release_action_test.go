@@ -1040,7 +1040,7 @@ func TestReadme_CICDIntegrationSnippets(t *testing.T) {
 		"brew install --cask justr00t/tap/tf-sim",
 		"checksums.txt",
 		"sha256sum",
-		"justr00t/tf-sim@v0.1.0",
+		"justr00t/tf-sim@v0.2.0",
 		".gitlab-ci.yml",
 		"repos.yaml",
 		"$SHOWFILE",
