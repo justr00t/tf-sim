@@ -636,6 +636,11 @@ type testSARIFLog struct {
 			Message struct {
 				Text string `json:"text"`
 			} `json:"message"`
+			Suppressions []struct {
+				Kind          string `json:"kind"`
+				Status        string `json:"status,omitempty"`
+				Justification string `json:"justification,omitempty"`
+			} `json:"suppressions,omitempty"`
 			Locations []struct {
 				PhysicalLocation *struct {
 					ArtifactLocation struct {
@@ -1266,5 +1271,260 @@ func TestFormatRemediationReport_MarkdownPipeAndBacktickInjection(t *testing.T) 
 	unescapedPipes := strings.Count(strings.ReplaceAll(dataRow, `\|`, ""), "|")
 	if unescapedPipes != 7 {
 		t.Errorf("expected 7 unescaped pipes (6 columns) in GFM row, got %d in: %s", unescapedPipes, dataRow)
+	}
+}
+
+func TestFormatEvalAndBlastRadius_WaiversAndSARIFSuppressions(t *testing.T) {
+	evalRes := &model.EvalResult{
+		SnapshotID:     "snap-waivers-1",
+		RepoName:       "payments-aws",
+		TotalResources: 3,
+		Passed:         false,
+		FailOnSeverity: model.SeverityHigh,
+		Violations: []model.PolicyViolation{
+			{
+				RuleID:          "AWS-S3-ENCRYPT-001",
+				Severity:        model.SeverityCritical,
+				Message:         "S3 bucket missing encryption",
+				ResourceAddress: "aws_s3_bucket.expired",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "expired",
+				Waiver: &model.WaiverInfo{
+					Status:          model.WaiverStatusExpired,
+					RuleID:          "AWS-S3-ENCRYPT-001",
+					ResourcePattern: "aws_s3_bucket.expired",
+					Reason:          "Legacy migration",
+					Expires:         "2026-11-01",
+					Note:            "Expired waiver (expired 2026-11-01): Legacy migration",
+				},
+			},
+		},
+		WaivedViolations: []model.PolicyViolation{
+			{
+				RuleID:          "AWS-S3-LOG-001",
+				Severity:        model.SeverityHigh,
+				Message:         "S3 bucket missing access logs",
+				ResourceAddress: "aws_s3_bucket.waived",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "waived",
+				Waiver: &model.WaiverInfo{
+					Status:          model.WaiverStatusActive,
+					RuleID:          "AWS-S3-LOG-001",
+					ResourcePattern: "aws_s3_bucket.waived",
+					Reason:          "Approved exception",
+					Expires:         "2027-06-30",
+					Note:            "Waived until 2027-06-30: Approved exception",
+				},
+			},
+		},
+	}
+
+	t.Run("Eval_SARIF_ActiveAndExpired", func(t *testing.T) {
+		out, err := report.FormatEvalResult(evalRes, report.FormatSARIF)
+		if err != nil {
+			t.Fatalf("FormatEvalResult(SARIF) failed: %v", err)
+		}
+		var sarif testSARIFLog
+		if err := json.Unmarshal([]byte(out), &sarif); err != nil {
+			t.Fatalf("unmarshal SARIF failed: %v", err)
+		}
+		run := sarif.Runs[0]
+		if len(run.Results) != 2 {
+			t.Fatalf("expected 2 SARIF results (1 expired unwaived + 1 active waived), got %d", len(run.Results))
+		}
+		if len(run.Tool.Driver.Rules) != 2 {
+			t.Errorf("expected 2 rules in driver.rules, got %d", len(run.Tool.Driver.Rules))
+		}
+		// Result 0: expired unwaived -> NO suppressions, message includes expiry note.
+		if len(run.Results[0].Suppressions) != 0 {
+			t.Errorf("expected 0 suppressions on expired violation, got %+v", run.Results[0].Suppressions)
+		}
+		if !strings.Contains(run.Results[0].Message.Text, "Expired waiver (expired 2026-11-01)") {
+			t.Errorf("expected expired waiver note in SARIF message, got %q", run.Results[0].Message.Text)
+		}
+		// Result 1: active waived -> external accepted suppression.
+		if len(run.Results[1].Suppressions) != 1 {
+			t.Fatalf("expected 1 suppression on active waived violation, got %d", len(run.Results[1].Suppressions))
+		}
+		sup := run.Results[1].Suppressions[0]
+		if sup.Kind != "external" || sup.Status != "accepted" || sup.Justification != "Approved exception (expires 2027-06-30)" {
+			t.Errorf("unexpected SARIF suppression: %+v", sup)
+		}
+	})
+
+	t.Run("Eval_TableMarkdownJSON", func(t *testing.T) {
+		tbl, err := report.FormatEvalResult(evalRes, report.FormatTable)
+		if err != nil {
+			t.Fatalf("FormatEvalResult(Table) failed: %v", err)
+		}
+		if !strings.Contains(tbl, "HIGH") || !strings.Contains(tbl, "Waived Violations:") || !strings.Contains(tbl, "2026-11-01") {
+			t.Errorf("table output missing expected threshold/waiver/expiry info:\n%s", tbl)
+		}
+
+		md, err := report.FormatEvalResult(evalRes, report.FormatMarkdown)
+		if err != nil {
+			t.Fatalf("FormatEvalResult(Markdown) failed: %v", err)
+		}
+		if !strings.Contains(md, "Fail-On Severity:") || !strings.Contains(md, "### Waived Violations") || !strings.Contains(md, "2026-11-01") {
+			t.Errorf("markdown output missing expected threshold/waiver/expiry info:\n%s", md)
+		}
+
+		js, err := report.FormatEvalResult(evalRes, report.FormatJSON)
+		if err != nil {
+			t.Fatalf("FormatEvalResult(JSON) failed: %v", err)
+		}
+		if !strings.Contains(js, `"fail_on_severity": "HIGH"`) || !strings.Contains(js, `"waived_violations"`) || !strings.Contains(js, `"status": "expired"`) {
+			t.Errorf("json output missing expected governance fields:\n%s", js)
+		}
+	})
+
+	t.Run("Eval_DefaultEmptyOmittedFromJSON", func(t *testing.T) {
+		plain := &model.EvalResult{
+			SnapshotID:     "snap-plain",
+			RepoName:       "payments-aws",
+			TotalResources: 1,
+			Passed:         true,
+			Violations:     []model.PolicyViolation{},
+		}
+		js, err := report.FormatEvalResult(plain, report.FormatJSON)
+		if err != nil {
+			t.Fatalf("FormatEvalResult(JSON) failed: %v", err)
+		}
+		if strings.Contains(js, "waived_violations") || strings.Contains(js, "fail_on_severity") {
+			t.Errorf("expected waived_violations and fail_on_severity to be omitted when empty, got:\n%s", js)
+		}
+	})
+
+	rep := &model.BlastRadiusReport{
+		PolicyPath:            "policies/test.rego",
+		FailOnSeverity:        model.SeverityCritical,
+		TotalReposAnalyzed:    1,
+		ImpactedReposCount:    1,
+		TotalPlansAnalyzed:    1,
+		BlockedPlansCount:     1,
+		TotalResources:        3,
+		TotalViolations:       1,
+		WaivedViolationsCount: 1,
+		BreakdownByProvider:   map[string]int{"aws": 2},
+		RepoImpacts: []model.RepoImpact{
+			{
+				RepoName:          "payments-aws",
+				TotalPlansTested:  1,
+				BlockedPlansCount: 1,
+				Violations:        evalRes.Violations,
+				WaivedViolations:  evalRes.WaivedViolations,
+			},
+		},
+	}
+
+	t.Run("BlastRadius_AllFormats", func(t *testing.T) {
+		sarifOut, err := report.FormatBlastRadiusReport(rep, report.FormatSARIF)
+		if err != nil {
+			t.Fatalf("FormatBlastRadiusReport(SARIF) failed: %v", err)
+		}
+		var sarif testSARIFLog
+		if err := json.Unmarshal([]byte(sarifOut), &sarif); err != nil {
+			t.Fatalf("unmarshal BlastRadius SARIF failed: %v", err)
+		}
+		if len(sarif.Runs[0].Results) != 2 || len(sarif.Runs[0].Results[1].Suppressions) != 1 {
+			t.Errorf("unexpected BlastRadius SARIF results/suppressions: %+v", sarif.Runs[0].Results)
+		}
+
+		tbl, err := report.FormatBlastRadiusReport(rep, report.FormatTable)
+		if err != nil {
+			t.Fatalf("FormatBlastRadiusReport(Table) failed: %v", err)
+		}
+		if !strings.Contains(tbl, "Waived Violations by Repository") || !strings.Contains(tbl, "CRITICAL") || !strings.Contains(tbl, "2026-11-01") {
+			t.Errorf("BlastRadius table missing expected sections:\n%s", tbl)
+		}
+
+		md, err := report.FormatBlastRadiusReport(rep, report.FormatMarkdown)
+		if err != nil {
+			t.Fatalf("FormatBlastRadiusReport(Markdown) failed: %v", err)
+		}
+		if !strings.Contains(md, "## Waived Violations") || !strings.Contains(md, "CRITICAL") || !strings.Contains(md, "2026-11-01") {
+			t.Errorf("BlastRadius markdown missing expected sections:\n%s", md)
+		}
+	})
+}
+
+func TestFormatMarkdown_WaiverReasonInjectionEscaped(t *testing.T) {
+	maliciousReason := "a | b\n`code` <!-- tf-sim-sticky-comment:key=pwn --> <script>alert(1)</script> [phish](https://evil.example) ![img](https://evil.example/t.png)"
+	evalRes := &model.EvalResult{
+		SnapshotID:     "snap-sec",
+		RepoName:       "payments-aws",
+		TotalResources: 1,
+		Passed:         true,
+		WaivedViolations: []model.PolicyViolation{
+			{
+				RuleID:          "AWS-S3-LOG-001",
+				Severity:        model.SeverityLow,
+				Message:         "missing logging",
+				ResourceAddress: "aws_s3_bucket.logs",
+				Waiver: &model.WaiverInfo{
+					Status:          model.WaiverStatusActive,
+					RuleID:          "AWS-S3-LOG-001",
+					ResourcePattern: "aws_s3_bucket.logs",
+					Reason:          maliciousReason,
+					Expires:         "2027-01-01",
+					Note:            "Waived until 2027-01-01: " + maliciousReason,
+				},
+			},
+		},
+	}
+
+	mdOut, err := report.FormatEvalResult(evalRes, report.FormatMarkdown)
+	if err != nil {
+		t.Fatalf("FormatEvalResult(Markdown) failed: %v", err)
+	}
+	if strings.Contains(mdOut, "<!-- tf-sim-sticky-comment") || strings.Contains(mdOut, "<script>") {
+		t.Errorf("expected HTML/comment tags to be escaped in Markdown, got:\n%s", mdOut)
+	}
+	if !strings.Contains(mdOut, `\|`) {
+		t.Errorf("expected pipe in waiver reason to be escaped in Markdown, got:\n%s", mdOut)
+	}
+	if strings.Contains(mdOut, "[phish](") || strings.Contains(mdOut, "![img](") {
+		t.Errorf("expected Markdown link/image brackets to be escaped in Eval Markdown, got:\n%s", mdOut)
+	}
+	if !strings.Contains(mdOut, `\[phish\]`) || !strings.Contains(mdOut, `!\[img\]`) {
+		t.Errorf("expected escaped \\[phish\\] and !\\[img\\] in Eval Markdown, got:\n%s", mdOut)
+	}
+
+	tblOut, err := report.FormatEvalResult(evalRes, report.FormatTable)
+	if err != nil {
+		t.Fatalf("FormatEvalResult(Table) failed: %v", err)
+	}
+	var waivedRow string
+	for _, line := range strings.Split(tblOut, "\n") {
+		if strings.Contains(line, "AWS-S3-LOG-001") {
+			waivedRow = line
+			break
+		}
+	}
+	if waivedRow == "" || !strings.Contains(waivedRow, "alert(1)") {
+		t.Errorf("expected sanitized single-line row in table output, got:\n%s", tblOut)
+	}
+
+	rep := &model.BlastRadiusReport{
+		PolicyPath:            "policies/test.rego",
+		TotalReposAnalyzed:    1,
+		TotalPlansAnalyzed:    1,
+		TotalResources:        1,
+		WaivedViolationsCount: 1,
+		BreakdownByProvider:   map[string]int{"aws": 1},
+		RepoImpacts: []model.RepoImpact{
+			{
+				RepoName:         "payments-aws",
+				TotalPlansTested: 1,
+				WaivedViolations: evalRes.WaivedViolations,
+			},
+		},
+	}
+	repMd, err := report.FormatBlastRadiusReport(rep, report.FormatMarkdown)
+	if err != nil {
+		t.Fatalf("FormatBlastRadiusReport(Markdown) failed: %v", err)
+	}
+	if strings.Contains(repMd, "<!-- tf-sim-sticky-comment") || strings.Contains(repMd, "<script>") {
+		t.Errorf("expected HTML/comment tags to be escaped in BlastRadius Markdown, got:\n%s", repMd)
 	}
 }

@@ -1604,3 +1604,201 @@ process.exit(0);
 		}
 	})
 }
+
+func TestGitHubAction_SeverityAndExceptions(t *testing.T) {
+	root := repoRoot(t)
+
+	t.Run("ActionYmlDeclaresInputsOutputsAndEnv", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join(root, "action.yml"))
+		if err != nil {
+			t.Fatalf("read action.yml: %v", err)
+		}
+		content := string(b)
+		for _, want := range []string{
+			"fail-on-severity:",
+			"exceptions:",
+			"waived-count:",
+			"INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}",
+			"INPUT_EXCEPTIONS: ${{ inputs.exceptions }}",
+			"${{ steps.evaluate.outputs.waived-count }}",
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("action.yml missing %q", want)
+			}
+		}
+	})
+
+	bash := resolveBash(t)
+	_ = resolveNode(t)
+	runScript := filepath.ToSlash(filepath.Join(root, ".github", "action", "run.sh"))
+
+	binDir := t.TempDir()
+	buildTestBinary(t, binDir)
+
+	policyPath := filepath.ToSlash(filepath.Join(root, "testdata", "policies", "storage_encryption.rego"))
+	planPath := filepath.ToSlash(filepath.Join(root, "testdata", "plans", "repo_payments_aws.json"))
+
+	t.Run("FailOnSeverityCritical_EnforcePassesOnHighPlan", func(t *testing.T) {
+		repoWork := t.TempDir()
+		copyDir(t, filepath.Join(root, "testdata", "repos", "payments-aws"), repoWork)
+
+		tmpOut := t.TempDir()
+		ghOutput := filepath.Join(tmpOut, "github_output.txt")
+		ghSummary := filepath.Join(tmpOut, "step_summary.md")
+		_ = os.WriteFile(ghOutput, nil, 0o600)
+		_ = os.WriteFile(ghSummary, nil, 0o600)
+
+		cmd := exec.Command(bash, runScript)
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"INPUT_MODE=enforce",
+			"INPUT_POLICY="+policyPath,
+			"INPUT_PLAN="+planPath,
+			"INPUT_RUN_VERIFY=false",
+			"INPUT_REMEDIATE=true",
+			"INPUT_FAIL_ON_SEVERITY=CRITICAL",
+			"INPUT_TF_DIR="+filepath.ToSlash(repoWork),
+			"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+			"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+			"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+			"GITHUB_STEP_SUMMARY="+filepath.ToSlash(ghSummary),
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("run.sh failed: %v\n%s", err, string(out))
+		}
+
+		outputs := parseGitHubOutput(t, ghOutput)
+		if outputs["exit-code"] != "0" {
+			t.Errorf("expected exit-code=0, got %q", outputs["exit-code"])
+		}
+		if outputs["violations-count"] != "1" {
+			t.Errorf("expected violations-count=1, got %q", outputs["violations-count"])
+		}
+		if outputs["waived-count"] != "0" {
+			t.Errorf("expected waived-count=0, got %q", outputs["waived-count"])
+		}
+
+		mdBytes, err := os.ReadFile(outputs["markdown-file"])
+		if err != nil {
+			t.Fatalf("read markdown-file: %v", err)
+		}
+		md := string(mdBytes)
+		if !strings.Contains(md, "below `CRITICAL` threshold") || !strings.Contains(md, "| **Fail-On Severity** | `CRITICAL` |") {
+			t.Errorf("unexpected PR comment markdown for threshold pass:\n%s", md)
+		}
+	})
+
+	t.Run("ActiveExceptionsYaml_EnforcePassesWithWaivedCountAndSARIFSuppression", func(t *testing.T) {
+		repoWork := t.TempDir()
+		copyDir(t, filepath.Join(root, "testdata", "repos", "payments-aws"), repoWork)
+
+		excPath := filepath.Join(t.TempDir(), "exceptions.yaml")
+		if err := os.WriteFile(excPath, []byte(`exceptions:
+  - rule_id: AWS-S3-ENCRYPT-001
+    resource_address: aws_s3_bucket.unencrypted_reports
+    reason: Approved temporary exception
+    expires: "2099-01-01"
+`), 0o600); err != nil {
+			t.Fatalf("write exceptions.yaml: %v", err)
+		}
+
+		tmpOut := t.TempDir()
+		ghOutput := filepath.Join(tmpOut, "github_output.txt")
+		ghSummary := filepath.Join(tmpOut, "step_summary.md")
+		_ = os.WriteFile(ghOutput, nil, 0o600)
+		_ = os.WriteFile(ghSummary, nil, 0o600)
+
+		cmd := exec.Command(bash, runScript)
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"INPUT_MODE=enforce",
+			"INPUT_POLICY="+policyPath,
+			"INPUT_PLAN="+planPath,
+			"INPUT_RUN_VERIFY=false",
+			"INPUT_REMEDIATE=true",
+			"INPUT_EXCEPTIONS="+filepath.ToSlash(excPath),
+			"INPUT_TF_DIR="+filepath.ToSlash(repoWork),
+			"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+			"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+			"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+			"GITHUB_STEP_SUMMARY="+filepath.ToSlash(ghSummary),
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("run.sh failed: %v\n%s", err, string(out))
+		}
+
+		outputs := parseGitHubOutput(t, ghOutput)
+		if outputs["exit-code"] != "0" {
+			t.Errorf("expected exit-code=0, got %q", outputs["exit-code"])
+		}
+		if outputs["violations-count"] != "0" {
+			t.Errorf("expected violations-count=0, got %q", outputs["violations-count"])
+		}
+		if outputs["waived-count"] != "1" {
+			t.Errorf("expected waived-count=1, got %q", outputs["waived-count"])
+		}
+		if outputs["patches-count"] != "0" {
+			t.Errorf("expected patches-count=0, got %q", outputs["patches-count"])
+		}
+
+		sarifBytes, err := os.ReadFile(outputs["sarif-file"])
+		if err != nil {
+			t.Fatalf("read sarif-file: %v", err)
+		}
+		var sarif struct {
+			Runs []struct {
+				Results []struct {
+					Suppressions []struct {
+						Kind   string `json:"kind"`
+						Status string `json:"status"`
+					} `json:"suppressions"`
+				} `json:"results"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(sarifBytes, &sarif); err != nil {
+			t.Fatalf("unmarshal sarif: %v", err)
+		}
+		if len(sarif.Runs) != 1 || len(sarif.Runs[0].Results) != 1 || len(sarif.Runs[0].Results[0].Suppressions) != 1 {
+			t.Fatalf("expected 1 SARIF result with 1 suppression, got: %s", string(sarifBytes))
+		}
+		if sarif.Runs[0].Results[0].Suppressions[0].Kind != "external" || sarif.Runs[0].Results[0].Suppressions[0].Status != "accepted" {
+			t.Errorf("unexpected SARIF suppression: %+v", sarif.Runs[0].Results[0].Suppressions[0])
+		}
+
+		mdBytes, err := os.ReadFile(outputs["markdown-file"])
+		if err != nil {
+			t.Fatalf("read markdown-file: %v", err)
+		}
+		md := string(mdBytes)
+		if !strings.Contains(md, "1 waived") || !strings.Contains(md, "| **Waived Violations (`exceptions`)** | 1 |") {
+			t.Errorf("unexpected PR comment markdown for waived pass:\n%s", md)
+		}
+	})
+
+	t.Run("InvalidFailOnSeverity_Exits2", func(t *testing.T) {
+		tmpOut := t.TempDir()
+		ghOutput := filepath.Join(tmpOut, "github_output.txt")
+		_ = os.WriteFile(ghOutput, nil, 0o600)
+
+		cmd := exec.Command(bash, runScript)
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"INPUT_MODE=audit",
+			"INPUT_POLICY="+policyPath,
+			"INPUT_PLAN="+planPath,
+			"INPUT_RUN_VERIFY=false",
+			"INPUT_FAIL_ON_SEVERITY=bogus",
+			"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+			"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+			"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+		)
+		err := cmd.Run()
+		if err == nil {
+			t.Fatal("expected run.sh to exit 2 on invalid INPUT_FAIL_ON_SEVERITY, got exit 0")
+		}
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 2 {
+			t.Errorf("expected exit code 2, got %v", err)
+		}
+	})
+}
