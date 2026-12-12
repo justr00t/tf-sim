@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: "Pinned tf-sim release tag (e.g. v0.1.0) or 'latest'"
+    description: "Pinned tf-sim release tag (e.g. v0.2.0) or 'latest'"
     required: false
     default: "latest"
   binary-path:
