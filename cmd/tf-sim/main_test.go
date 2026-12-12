@@ -1047,3 +1047,175 @@ func TestCLI_IncludeNoOp(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_Remediate_RepoRootMonorepo(t *testing.T) {
+	ctx := context.Background()
+	repoRoot := t.TempDir()
+	layersProd := filepath.Join(repoRoot, "layers", "prod")
+	modStorage := filepath.Join(repoRoot, "modules", "storage")
+	for _, dir := range []string{layersProd, modStorage} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	rootTF := `resource "azurerm_storage_account" "root_acct" {
+  name                       = "prodrootacct"
+  https_traffic_only_enabled = false
+}
+
+module "storage" {
+  source = "../../modules/storage"
+}
+`
+	modTF := `resource "azurerm_storage_account" "this" {
+  name                       = "prodstorageacct"
+  https_traffic_only_enabled = false
+}
+`
+	if err := os.WriteFile(filepath.Join(layersProd, "main.tf"), []byte(rootTF), 0o600); err != nil {
+		t.Fatalf("write layers/prod/main.tf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modStorage, "main.tf"), []byte(modTF), 0o600); err != nil {
+		t.Fatalf("write modules/storage/main.tf: %v", err)
+	}
+
+	planJSON := `{
+  "format_version": "1.2",
+  "terraform_version": "1.8.0",
+  "resource_changes": [
+    {
+      "address": "azurerm_storage_account.root_acct",
+      "mode": "managed",
+      "type": "azurerm_storage_account",
+      "name": "root_acct",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "prodrootacct",
+          "https_traffic_only_enabled": false
+        }
+      }
+    },
+    {
+      "address": "module.storage.azurerm_storage_account.this",
+      "mode": "managed",
+      "type": "azurerm_storage_account",
+      "name": "this",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "prodstorageacct",
+          "https_traffic_only_enabled": false
+        }
+      }
+    }
+  ]
+}`
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, []byte(planJSON), 0o600); err != nil {
+		t.Fatalf("write plan.json: %v", err)
+	}
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(ctx, []string{
+		"remediate",
+		"--policy", policyPath,
+		"--plan", planPath,
+		"--tf-dir", layersProd,
+		"--repo-root", repoRoot,
+		"--write",
+		"--format", "json",
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("expected ExitOK (%d), got %d; stderr: %s; stdout: %s", ExitOK, code, stderr.String(), stdout.String())
+	}
+
+	var patches []model.RemediationPatch
+	if err := json.Unmarshal(stdout.Bytes(), &patches); err != nil {
+		t.Fatalf("unmarshal patches JSON: %v\noutput: %s", err, stdout.String())
+	}
+	if len(patches) != 2 {
+		t.Fatalf("expected 2 patches, got %d (%s)", len(patches), stdout.String())
+	}
+
+	gotPaths := map[string]bool{}
+	for _, p := range patches {
+		gotPaths[p.FilePath] = true
+	}
+	for _, want := range []string{"layers/prod/main.tf", "modules/storage/main.tf"} {
+		if !gotPaths[want] {
+			t.Errorf("expected patch FilePath %q in %+v", want, patches)
+		}
+	}
+
+	for _, rel := range []string{"layers/prod/main.tf", "modules/storage/main.tf"} {
+		b, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if !strings.Contains(string(b), "https_traffic_only_enabled = true") {
+			t.Errorf("expected %s to be updated on disk, got:\n%s", rel, string(b))
+		}
+	}
+}
+
+func TestCLI_Remediate_InvalidRepoRootReturnsExitError(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	planPath := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+
+	t.Run("TFDirOutsideRepoRoot", func(t *testing.T) {
+		parent := t.TempDir()
+		repoRoot := filepath.Join(parent, "repo")
+		outsideTFDir := filepath.Join(parent, "outside")
+		if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+			t.Fatalf("mkdir repoRoot: %v", err)
+		}
+		if err := os.MkdirAll(outsideTFDir, 0o755); err != nil {
+			t.Fatalf("mkdir outsideTFDir: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--tf-dir", outsideTFDir,
+			"--repo-root", repoRoot,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitError {
+			t.Fatalf("expected ExitError (%d), got %d; stderr: %s", ExitError, code, stderr.String())
+		}
+		if stderr.Len() == 0 {
+			t.Errorf("expected descriptive error on stderr, got empty")
+		}
+	})
+
+	t.Run("MissingRepoRoot", func(t *testing.T) {
+		tfDir := t.TempDir()
+		missingRepoRoot := filepath.Join(t.TempDir(), "does-not-exist")
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--tf-dir", tfDir,
+			"--repo-root", missingRepoRoot,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitError {
+			t.Fatalf("expected ExitError (%d), got %d; stderr: %s", ExitError, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "repoRoot") {
+			t.Errorf("expected stderr to mention repoRoot, got: %s", stderr.String())
+		}
+	})
+}

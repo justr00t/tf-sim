@@ -93,6 +93,7 @@ TF_DIR_INPUT="$(trim "${INPUT_TF_DIR:-.}")"
 if [ -z "$TF_DIR_INPUT" ]; then
   TF_DIR_INPUT="."
 fi
+REPO_ROOT_INPUT="$(trim "${INPUT_REPO_ROOT:-}")"
 REPO_INPUT="$(trim "${INPUT_REPO_NAME:-}")"
 if [ -z "$REPO_INPUT" ]; then
   REPO_INPUT="$(trim "${GITHUB_REPOSITORY:-}")"
@@ -240,6 +241,9 @@ if [ -n "$PLAN_INPUT" ]; then
 
   if [ "$EVAL_RC" = "1" ] && [ "$REMEDIATE" = "true" ]; then
     REM_ARGS=("${COMMON_POLICY_ARGS[@]}" "--plan" "$PLAN_INPUT" "--tf-dir" "$TF_DIR_INPUT")
+    if [ -n "$REPO_ROOT_INPUT" ]; then
+      REM_ARGS+=("--repo-root" "$REPO_ROOT_INPUT")
+    fi
     if [ -n "$REPO_INPUT" ]; then
       REM_ARGS+=("--repo" "$REPO_INPUT")
     fi

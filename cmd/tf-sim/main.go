@@ -297,6 +297,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 		packNames      []string
 		planPath       string
 		tfDir          string
+		repoRoot       string
 		repoName       string
 		writeFlag      bool
 		includeSkipped bool
@@ -339,7 +340,11 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("evaluating plan: %w", err)
 			}
 
-			patcher := remediate.NewPatcher(remediate.WithWriteChanges(writeFlag))
+			patcherOpts := []remediate.Option{remediate.WithWriteChanges(writeFlag)}
+			if strings.TrimSpace(repoRoot) != "" {
+				patcherOpts = append(patcherOpts, remediate.WithRepoRoot(repoRoot))
+			}
+			patcher := remediate.NewPatcher(patcherOpts...)
 			rep, err := patcher.GenerateRemediationReport(ctx, tfDir, evalRes.Violations)
 			if err != nil {
 				return fmt.Errorf("generating remediation report: %w", err)
@@ -364,6 +369,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file")
 	cmd.Flags().StringVar(&tfDir, "tf-dir", "", "Directory containing Terraform (.tf) source files")
+	cmd.Flags().StringVar(&repoRoot, "repo-root", "", "Optional repository root boundary for resolving sibling local modules and emitting repo-relative diff paths (defaults to --tf-dir)")
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem)")
 	cmd.Flags().BoolVar(&writeFlag, "write", false, "Write patched HCL changes back to .tf files in-place")
 	cmd.Flags().BoolVar(&includeSkipped, "include-skipped", false, "Include skipped/manual-review diagnostics and summary envelope in --format json output")
