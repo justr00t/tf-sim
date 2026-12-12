@@ -52,11 +52,18 @@ type sarifReportingDescriptor struct {
 	ShortDescription *sarifMessage `json:"shortDescription,omitempty"`
 }
 
+type sarifSuppression struct {
+	Kind          string `json:"kind"`
+	Status        string `json:"status,omitempty"`
+	Justification string `json:"justification,omitempty"`
+}
+
 type sarifResult struct {
-	RuleID    string          `json:"ruleId"`
-	Level     string          `json:"level"`
-	Message   sarifMessage    `json:"message"`
-	Locations []sarifLocation `json:"locations,omitempty"`
+	RuleID       string             `json:"ruleId"`
+	Level        string             `json:"level"`
+	Message      sarifMessage       `json:"message"`
+	Locations    []sarifLocation    `json:"locations,omitempty"`
+	Suppressions []sarifSuppression `json:"suppressions,omitempty"`
 }
 
 type sarifMessage struct {
@@ -323,14 +330,42 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 		b.WriteString(fmt.Sprintf("Snapshot ID:     %s\n", res.SnapshotID))
 		b.WriteString(fmt.Sprintf("Total Resources: %d\n", res.TotalResources))
 		b.WriteString(fmt.Sprintf("Status:          %s\n", status))
+		if res.FailOnSeverity != "" && res.FailOnSeverity != model.SeverityLow {
+			b.WriteString(fmt.Sprintf("Fail-On:         %s\n", res.FailOnSeverity))
+		}
 		b.WriteString(fmt.Sprintf("Violations:      %d\n", len(res.Violations)))
+		if len(res.WaivedViolations) > 0 {
+			b.WriteString(fmt.Sprintf("Waived:          %d\n", len(res.WaivedViolations)))
+		}
 
 		if len(res.Violations) > 0 {
 			b.WriteString("\n")
 			w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(w, "RULE ID\tSEVERITY\tRESOURCE ADDRESS\tMESSAGE")
 			for _, v := range res.Violations {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", v.RuleID, v.Severity, v.ResourceAddress, v.Message)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
+					normalizeTableCell(v.RuleID),
+					normalizeTableCell(v.Severity),
+					normalizeTableCell(v.ResourceAddress),
+					normalizeTableCell(formatViolationDisplayMessage(v)),
+				)
+			}
+			w.Flush()
+		}
+
+		if len(res.WaivedViolations) > 0 {
+			b.WriteString("\nWaived Violations:\n")
+			w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(w, "RULE ID\tSEVERITY\tRESOURCE ADDRESS\tEXPIRES\tREASON")
+			for _, v := range res.WaivedViolations {
+				expires, reason := waiverExpiresAndReason(v.Waiver)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
+					normalizeTableCell(v.RuleID),
+					normalizeTableCell(v.Severity),
+					normalizeTableCell(v.ResourceAddress),
+					normalizeTableCell(expires),
+					normalizeTableCell(reason),
+				)
 			}
 			w.Flush()
 		}
@@ -345,11 +380,23 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 		b.WriteString(fmt.Sprintf("# Evaluation Result: %s\n\n", res.RepoName))
 		b.WriteString(fmt.Sprintf("- **Snapshot ID:** `%s`\n", res.SnapshotID))
 		b.WriteString(fmt.Sprintf("- **Status:** %s\n", statusBadge))
+		if res.FailOnSeverity != "" && res.FailOnSeverity != model.SeverityLow {
+			b.WriteString(fmt.Sprintf("- **Fail-On Severity:** `%s`\n", res.FailOnSeverity))
+		}
 		b.WriteString(fmt.Sprintf("- **Total Resources:** %d\n", res.TotalResources))
-		b.WriteString(fmt.Sprintf("- **Total Violations:** %d\n\n", len(res.Violations)))
+		if len(res.WaivedViolations) > 0 {
+			b.WriteString(fmt.Sprintf("- **Total Violations:** %d\n", len(res.Violations)))
+			b.WriteString(fmt.Sprintf("- **Waived Violations:** %d\n\n", len(res.WaivedViolations)))
+		} else {
+			b.WriteString(fmt.Sprintf("- **Total Violations:** %d\n\n", len(res.Violations)))
+		}
 
 		if len(res.Violations) == 0 {
-			b.WriteString("No policy violations found. Plan passed evaluation.\n")
+			if len(res.WaivedViolations) > 0 {
+				b.WriteString("No unwaived policy violations found. Plan passed evaluation.\n")
+			} else {
+				b.WriteString("No policy violations found. Plan passed evaluation.\n")
+			}
 		} else {
 			b.WriteString("### Violations\n\n")
 			b.WriteString("| Rule ID | Severity | Resource Address | Message | Remediation |\n")
@@ -359,7 +406,30 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 				if v.Remediation != nil && v.Remediation.Description != "" {
 					remDesc = v.Remediation.Description
 				}
-				b.WriteString(fmt.Sprintf("| %s | %s | `%s` | %s | %s |\n", v.RuleID, v.Severity, v.ResourceAddress, v.Message, remDesc))
+				addr := fmt.Sprintf("`%s`", v.ResourceAddress)
+				msg := formatViolationDisplayMessage(v)
+				if v.Waiver != nil {
+					addr = escapeMarkdownTableCell(v.ResourceAddress)
+					msg = escapeMarkdownTableCell(msg)
+					remDesc = escapeMarkdownTableCell(remDesc)
+				}
+				b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", v.RuleID, v.Severity, addr, msg, remDesc))
+			}
+		}
+
+		if len(res.WaivedViolations) > 0 {
+			b.WriteString("\n### Waived Violations\n\n")
+			b.WriteString("| Rule ID | Severity | Resource Address | Expires | Reason |\n")
+			b.WriteString("| --- | --- | --- | --- | --- |\n")
+			for _, v := range res.WaivedViolations {
+				expires, reason := waiverExpiresAndReason(v.Waiver)
+				b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n",
+					escapeMarkdownTableCell(v.RuleID),
+					escapeMarkdownTableCell(v.Severity),
+					escapeMarkdownTableCell(v.ResourceAddress),
+					escapeMarkdownTableCell(expires),
+					escapeMarkdownTableCell(reason),
+				))
 			}
 		}
 		return b.String(), nil
@@ -372,7 +442,7 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 func formatEvalSARIF(res *model.EvalResult) (string, error) {
 	rules := make([]sarifReportingDescriptor, 0)
 	seenRules := make(map[string]bool)
-	results := make([]sarifResult, 0, len(res.Violations))
+	results := make([]sarifResult, 0, len(res.Violations)+len(res.WaivedViolations))
 
 	uri := normalizeSARIFURI(res.RepoName)
 	if uri == "" {
@@ -383,45 +453,10 @@ func formatEvalSARIF(res *model.EvalResult) (string, error) {
 	}
 
 	for _, v := range res.Violations {
-		ruleID := strings.TrimSpace(v.RuleID)
-		if ruleID == "" {
-			ruleID = "TFSIM-POLICY"
-		}
-		if !seenRules[ruleID] {
-			seenRules[ruleID] = true
-			rules = append(rules, sarifReportingDescriptor{
-				ID:               ruleID,
-				ShortDescription: &sarifMessage{Text: v.Message},
-			})
-		}
-
-		msgText := v.Message
-		if v.Remediation != nil && strings.TrimSpace(v.Remediation.Description) != "" {
-			msgText = fmt.Sprintf("%s (Remediation: %s)", v.Message, v.Remediation.Description)
-		}
-
-		loc := sarifLocation{
-			PhysicalLocation: &sarifPhysicalLocation{
-				ArtifactLocation: sarifArtifactLocation{URI: uri},
-				Region:           &sarifRegion{StartLine: 1},
-			},
-		}
-		if v.ResourceAddress != "" || v.ResourceType != "" || v.ResourceName != "" {
-			loc.LogicalLocations = []sarifLogicalLocation{
-				{
-					Name:               v.ResourceName,
-					FullyQualifiedName: v.ResourceAddress,
-					Kind:               v.ResourceType,
-				},
-			}
-		}
-
-		results = append(results, sarifResult{
-			RuleID:    ruleID,
-			Level:     mapSARIFLevel(v.Severity),
-			Message:   sarifMessage{Text: msgText},
-			Locations: []sarifLocation{loc},
-		})
+		results = append(results, buildPolicyViolationSARIFResult(uri, v, false, true, &rules, seenRules))
+	}
+	for _, v := range res.WaivedViolations {
+		results = append(results, buildPolicyViolationSARIFResult(uri, v, true, true, &rules, seenRules))
 	}
 
 	return newSARIFLog(rules, results)
@@ -454,10 +489,18 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 		b.WriteString("               BLAST-RADIUS SIMULATION REPORT               \n")
 		b.WriteString("============================================================\n")
 		b.WriteString(fmt.Sprintf("Policy:             %s\n", rep.PolicyPath))
+		if rep.FailOnSeverity != "" && rep.FailOnSeverity != model.SeverityLow {
+			b.WriteString(fmt.Sprintf("Fail-On Severity:   %s\n", rep.FailOnSeverity))
+		}
 		b.WriteString(fmt.Sprintf("Repos Analyzed:     %d (Impacted: %d)\n", rep.TotalReposAnalyzed, rep.ImpactedReposCount))
 		b.WriteString(fmt.Sprintf("Plans Analyzed:     %d (Blocked: %d)\n", rep.TotalPlansAnalyzed, rep.BlockedPlansCount))
 		b.WriteString(fmt.Sprintf("Total Resources:    %d\n", rep.TotalResources))
-		b.WriteString(fmt.Sprintf("Total Violations:   %d\n\n", rep.TotalViolations))
+		if rep.WaivedViolationsCount > 0 {
+			b.WriteString(fmt.Sprintf("Total Violations:   %d\n", rep.TotalViolations))
+			b.WriteString(fmt.Sprintf("Waived Violations:  %d\n\n", rep.WaivedViolationsCount))
+		} else {
+			b.WriteString(fmt.Sprintf("Total Violations:   %d\n\n", rep.TotalViolations))
+		}
 
 		// Deterministic provider breakdown
 		providerKeys := make([]string, 0, len(rep.BreakdownByProvider))
@@ -506,7 +549,35 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 				w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 				fmt.Fprintln(w, "  RULE ID\tSEVERITY\tRESOURCE ADDRESS\tMESSAGE")
 				for _, v := range imp.Violations {
-					fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", v.RuleID, v.Severity, v.ResourceAddress, v.Message)
+					fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n",
+						normalizeTableCell(v.RuleID),
+						normalizeTableCell(v.Severity),
+						normalizeTableCell(v.ResourceAddress),
+						normalizeTableCell(formatViolationDisplayMessage(v)),
+					)
+				}
+				w.Flush()
+			}
+		}
+
+		if rep.WaivedViolationsCount > 0 || hasWaivedRepoViolations(rep) {
+			b.WriteString("\n--- Waived Violations by Repository ---\n")
+			for _, imp := range rep.RepoImpacts {
+				if len(imp.WaivedViolations) == 0 {
+					continue
+				}
+				b.WriteString(fmt.Sprintf("\nRepository: %s (%d waived)\n", imp.RepoName, len(imp.WaivedViolations)))
+				w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(w, "  RULE ID\tSEVERITY\tRESOURCE ADDRESS\tEXPIRES\tREASON")
+				for _, v := range imp.WaivedViolations {
+					expires, reason := waiverExpiresAndReason(v.Waiver)
+					fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n",
+						normalizeTableCell(v.RuleID),
+						normalizeTableCell(v.Severity),
+						normalizeTableCell(v.ResourceAddress),
+						normalizeTableCell(expires),
+						normalizeTableCell(reason),
+					)
 				}
 				w.Flush()
 			}
@@ -527,7 +598,14 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 		b.WriteString(fmt.Sprintf("| Total Plans Analyzed | %d |\n", rep.TotalPlansAnalyzed))
 		b.WriteString(fmt.Sprintf("| Blocked Plans | %d |\n", rep.BlockedPlansCount))
 		b.WriteString(fmt.Sprintf("| Total Resources Evaluated | %d |\n", rep.TotalResources))
-		b.WriteString(fmt.Sprintf("| Total Policy Violations | %d |\n\n", rep.TotalViolations))
+		b.WriteString(fmt.Sprintf("| Total Policy Violations | %d |\n", rep.TotalViolations))
+		if rep.FailOnSeverity != "" && rep.FailOnSeverity != model.SeverityLow {
+			b.WriteString(fmt.Sprintf("| Fail-On Severity | `%s` |\n", rep.FailOnSeverity))
+		}
+		if rep.WaivedViolationsCount > 0 {
+			b.WriteString(fmt.Sprintf("| Waived Policy Violations | %d |\n", rep.WaivedViolationsCount))
+		}
+		b.WriteString("\n")
 
 		// Deterministic provider breakdown
 		providerKeys := make([]string, 0, len(rep.BreakdownByProvider))
@@ -584,7 +662,36 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 				b.WriteString("| Rule ID | Severity | Resource Address | Message |\n")
 				b.WriteString("| --- | --- | --- | --- | --- |\n")
 				for _, v := range imp.Violations {
-					b.WriteString(fmt.Sprintf("| %s | %s | `%s` | %s |\n", v.RuleID, v.Severity, v.ResourceAddress, v.Message))
+					addr := fmt.Sprintf("`%s`", v.ResourceAddress)
+					msg := formatViolationDisplayMessage(v)
+					if v.Waiver != nil {
+						addr = escapeMarkdownTableCell(v.ResourceAddress)
+						msg = escapeMarkdownTableCell(msg)
+					}
+					b.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n", v.RuleID, v.Severity, addr, msg))
+				}
+				b.WriteString("\n</details>\n\n")
+			}
+		}
+
+		if rep.WaivedViolationsCount > 0 || hasWaivedRepoViolations(rep) {
+			b.WriteString("## Waived Violations\n\n")
+			for _, imp := range rep.RepoImpacts {
+				if len(imp.WaivedViolations) == 0 {
+					continue
+				}
+				b.WriteString(fmt.Sprintf("<details>\n<summary><b>%s</b> — %d waived violation(s)</summary>\n\n", escapeMarkdownTableCell(imp.RepoName), len(imp.WaivedViolations)))
+				b.WriteString("| Rule ID | Severity | Resource Address | Expires | Reason |\n")
+				b.WriteString("| --- | --- | --- | --- | --- |\n")
+				for _, v := range imp.WaivedViolations {
+					expires, reason := waiverExpiresAndReason(v.Waiver)
+					b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n",
+						escapeMarkdownTableCell(v.RuleID),
+						escapeMarkdownTableCell(v.Severity),
+						escapeMarkdownTableCell(v.ResourceAddress),
+						escapeMarkdownTableCell(expires),
+						escapeMarkdownTableCell(reason),
+					))
 				}
 				b.WriteString("\n</details>\n\n")
 			}
@@ -600,7 +707,7 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 func formatBlastRadiusSARIF(rep *model.BlastRadiusReport) (string, error) {
 	rules := make([]sarifReportingDescriptor, 0)
 	seenRules := make(map[string]bool)
-	results := make([]sarifResult, 0, rep.TotalViolations)
+	results := make([]sarifResult, 0, rep.TotalViolations+rep.WaivedViolationsCount)
 
 	for _, imp := range rep.RepoImpacts {
 		uri := normalizeSARIFURI(imp.RepoName)
@@ -608,44 +715,149 @@ func formatBlastRadiusSARIF(rep *model.BlastRadiusReport) (string, error) {
 			uri = "plan.json"
 		}
 		for _, v := range imp.Violations {
-			ruleID := strings.TrimSpace(v.RuleID)
-			if ruleID == "" {
-				ruleID = "TFSIM-POLICY"
-			}
-			if !seenRules[ruleID] {
-				seenRules[ruleID] = true
-				rules = append(rules, sarifReportingDescriptor{
-					ID:               ruleID,
-					ShortDescription: &sarifMessage{Text: v.Message},
-				})
-			}
-
-			loc := sarifLocation{
-				PhysicalLocation: &sarifPhysicalLocation{
-					ArtifactLocation: sarifArtifactLocation{URI: uri},
-					Region:           &sarifRegion{StartLine: 1},
-				},
-			}
-			if v.ResourceAddress != "" || v.ResourceType != "" || v.ResourceName != "" {
-				loc.LogicalLocations = []sarifLogicalLocation{
-					{
-						Name:               v.ResourceName,
-						FullyQualifiedName: v.ResourceAddress,
-						Kind:               v.ResourceType,
-					},
-				}
-			}
-
-			results = append(results, sarifResult{
-				RuleID:    ruleID,
-				Level:     mapSARIFLevel(v.Severity),
-				Message:   sarifMessage{Text: v.Message},
-				Locations: []sarifLocation{loc},
-			})
+			results = append(results, buildPolicyViolationSARIFResult(uri, v, false, false, &rules, seenRules))
+		}
+		for _, v := range imp.WaivedViolations {
+			results = append(results, buildPolicyViolationSARIFResult(uri, v, true, false, &rules, seenRules))
 		}
 	}
 
 	return newSARIFLog(rules, results)
+}
+
+func buildPolicyViolationSARIFResult(
+	uri string,
+	v model.PolicyViolation,
+	waived bool,
+	includeRemediation bool,
+	rules *[]sarifReportingDescriptor,
+	seenRules map[string]bool,
+) sarifResult {
+	ruleID := strings.TrimSpace(v.RuleID)
+	if ruleID == "" {
+		ruleID = "TFSIM-POLICY"
+	}
+	if !seenRules[ruleID] {
+		seenRules[ruleID] = true
+		*rules = append(*rules, sarifReportingDescriptor{
+			ID:               ruleID,
+			ShortDescription: &sarifMessage{Text: v.Message},
+		})
+	}
+
+	msgText := v.Message
+	if !waived {
+		msgText = formatViolationDisplayMessage(v)
+	}
+	if includeRemediation && v.Remediation != nil && strings.TrimSpace(v.Remediation.Description) != "" {
+		msgText = fmt.Sprintf("%s (Remediation: %s)", msgText, v.Remediation.Description)
+	}
+
+	loc := sarifLocation{
+		PhysicalLocation: &sarifPhysicalLocation{
+			ArtifactLocation: sarifArtifactLocation{URI: uri},
+			Region:           &sarifRegion{StartLine: 1},
+		},
+	}
+	if v.ResourceAddress != "" || v.ResourceType != "" || v.ResourceName != "" {
+		loc.LogicalLocations = []sarifLogicalLocation{
+			{
+				Name:               v.ResourceName,
+				FullyQualifiedName: v.ResourceAddress,
+				Kind:               v.ResourceType,
+			},
+		}
+	}
+
+	var suppressions []sarifSuppression
+	if waived {
+		suppressions = buildSARIFWaiverSuppression(v.Waiver)
+	}
+
+	return sarifResult{
+		RuleID:       ruleID,
+		Level:        mapSARIFLevel(v.Severity),
+		Message:      sarifMessage{Text: msgText},
+		Locations:    []sarifLocation{loc},
+		Suppressions: suppressions,
+	}
+}
+
+func expiredWaiverNote(w *model.WaiverInfo) string {
+	if w == nil {
+		return "Expired waiver"
+	}
+	if note := strings.TrimSpace(w.Note); note != "" {
+		return note
+	}
+	expires := strings.TrimSpace(w.Expires)
+	reason := strings.TrimSpace(w.Reason)
+	switch {
+	case expires != "" && reason != "":
+		return fmt.Sprintf("Expired waiver (expired %s): %s", expires, reason)
+	case expires != "":
+		return fmt.Sprintf("Expired waiver (expired %s)", expires)
+	case reason != "":
+		return fmt.Sprintf("Expired waiver: %s", reason)
+	default:
+		return "Expired waiver"
+	}
+}
+
+func formatViolationDisplayMessage(v model.PolicyViolation) string {
+	if v.Waiver != nil && v.Waiver.Status == model.WaiverStatusExpired {
+		return fmt.Sprintf("%s [%s]", v.Message, expiredWaiverNote(v.Waiver))
+	}
+	return v.Message
+}
+
+func waiverExpiresAndReason(w *model.WaiverInfo) (string, string) {
+	expires := "never"
+	reason := "-"
+	if w != nil {
+		if e := strings.TrimSpace(w.Expires); e != "" {
+			expires = e
+		}
+		if r := strings.TrimSpace(w.Reason); r != "" {
+			reason = r
+		}
+	}
+	return expires, reason
+}
+
+func hasWaivedRepoViolations(rep *model.BlastRadiusReport) bool {
+	if rep == nil {
+		return false
+	}
+	for _, imp := range rep.RepoImpacts {
+		if len(imp.WaivedViolations) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func buildSARIFWaiverSuppression(w *model.WaiverInfo) []sarifSuppression {
+	justification := "Waived by policy exception"
+	if w != nil {
+		reason := strings.TrimSpace(w.Reason)
+		expires := strings.TrimSpace(w.Expires)
+		switch {
+		case reason != "" && expires != "":
+			justification = fmt.Sprintf("%s (expires %s)", reason, expires)
+		case reason != "":
+			justification = reason
+		case expires != "":
+			justification = fmt.Sprintf("Waived by policy exception (expires %s)", expires)
+		}
+	}
+	return []sarifSuppression{
+		{
+			Kind:          "external",
+			Status:        "accepted",
+			Justification: justification,
+		},
+	}
 }
 
 // FormatRemediationPatches formats a slice of remediation patches across table, json, markdown, or sarif formats.
@@ -858,6 +1070,8 @@ var markdownTableCellReplacer = strings.NewReplacer(
 	"\\", `\\`,
 	"|", `\|`,
 	"`", "\\`",
+	"[", `\[`,
+	"]", `\]`,
 	"<", "&lt;",
 	">", "&gt;",
 )

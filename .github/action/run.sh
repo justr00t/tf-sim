@@ -9,6 +9,10 @@ to_lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
+to_upper() {
+  printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
+
 to_native_path() {
   if command -v cygpath >/dev/null 2>&1; then
     cygpath -w "$1"
@@ -53,6 +57,21 @@ REMEDIATE="$(normalize_bool "remediate" "${INPUT_REMEDIATE:-true}" "true")" || e
 COMMENT_PR="$(normalize_bool "comment-pr" "${INPUT_COMMENT_PR:-true}" "true")" || exit 2
 UPLOAD_SARIF="$(normalize_bool "upload-sarif" "${INPUT_UPLOAD_SARIF:-false}" "false")" || exit 2
 INCLUDE_NO_OP="$(normalize_bool "include-no-op" "${INPUT_INCLUDE_NO_OP:-false}" "false")" || exit 2
+
+FAIL_ON_SEVERITY_RAW="${INPUT_FAIL_ON_SEVERITY:-LOW}"
+FAIL_ON_SEVERITY="$(to_upper "$(trim "$FAIL_ON_SEVERITY_RAW")")"
+if [ -z "$FAIL_ON_SEVERITY" ]; then
+  FAIL_ON_SEVERITY="LOW"
+fi
+case "$FAIL_ON_SEVERITY" in
+  LOW|MEDIUM|HIGH|CRITICAL)
+    ;;
+  *)
+    echo "Error: invalid fail-on-severity '$FAIL_ON_SEVERITY_RAW': expected 'LOW', 'MEDIUM', 'HIGH', or 'CRITICAL'" >&2
+    exit 2
+    ;;
+esac
+EXCEPTIONS_INPUT="$(trim "${INPUT_EXCEPTIONS:-}")"
 
 POLICY_ARGS=()
 while IFS= read -r item; do
@@ -135,6 +154,7 @@ OUT_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tf-sim-run.XXXXXX")"
 VERIFY_RC="skipped"
 EVAL_RC="skipped"
 VIOLATIONS_COUNT="0"
+WAIVED_COUNT="0"
 PATCHES_COUNT="0"
 SKIPPED_COUNT="0"
 HAS_SARIF="false"
@@ -195,7 +215,10 @@ if [ "$RUN_VERIFY" = "true" ]; then
 fi
 
 if [ -n "$PLAN_INPUT" ]; then
-  EVAL_ARGS=("${COMMON_POLICY_ARGS[@]}" "--plan" "$PLAN_INPUT")
+  EVAL_ARGS=("${COMMON_POLICY_ARGS[@]}" "--plan" "$PLAN_INPUT" "--fail-on-severity" "$FAIL_ON_SEVERITY")
+  if [ -n "$EXCEPTIONS_INPUT" ]; then
+    EVAL_ARGS+=("--exceptions" "$EXCEPTIONS_INPUT")
+  fi
   if [ -n "$REPO_INPUT" ]; then
     EVAL_ARGS+=("--repo" "$REPO_INPUT")
   fi
@@ -213,11 +236,17 @@ if [ -n "$PLAN_INPUT" ]; then
   fi
   EVAL_RC="$rc"
 
-  VIOLATIONS_COUNT="$(node -e '
+  EVAL_COUNTS="$(node -e '
     const fs = require("fs");
     const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    process.stdout.write(String(Array.isArray(d.violations) ? d.violations.length : 0));
+    const v = Array.isArray(d.violations) ? d.violations.length : 0;
+    const w = Array.isArray(d.waived_violations) ? d.waived_violations.length : 0;
+    process.stdout.write(`${v}\n${w}`);
   ' "$(to_native_path "$OUT_DIR/eval.json")")"
+  VIOLATIONS_COUNT="$(printf '%s\n' "$EVAL_COUNTS" | sed -n '1p' | tr -d '\r')"
+  WAIVED_COUNT="$(printf '%s\n' "$EVAL_COUNTS" | sed -n '2p' | tr -d '\r')"
+  if [ -z "$VIOLATIONS_COUNT" ]; then VIOLATIONS_COUNT="0"; fi
+  if [ -z "$WAIVED_COUNT" ]; then WAIVED_COUNT="0"; fi
 
   set +e
   "$TFSIM_CMD" eval "${EVAL_ARGS[@]}" --format markdown > "$OUT_DIR/eval.md" 2> "$OUT_DIR/eval.md.err"
@@ -239,8 +268,11 @@ if [ -n "$PLAN_INPUT" ]; then
   HAS_SARIF="true"
   SARIF_FILE="$(to_native_path "$OUT_DIR/tf-sim.sarif")"
 
-  if [ "$EVAL_RC" = "1" ] && [ "$REMEDIATE" = "true" ]; then
+  if { [ "$EVAL_RC" = "1" ] || [ "$VIOLATIONS_COUNT" -gt 0 ]; } && [ "$REMEDIATE" = "true" ]; then
     REM_ARGS=("${COMMON_POLICY_ARGS[@]}" "--plan" "$PLAN_INPUT" "--tf-dir" "$TF_DIR_INPUT")
+    if [ -n "$EXCEPTIONS_INPUT" ]; then
+      REM_ARGS+=("--exceptions" "$EXCEPTIONS_INPUT")
+    fi
     if [ -n "$REPO_ROOT_INPUT" ]; then
       REM_ARGS+=("--repo-root" "$REPO_ROOT_INPUT")
     fi
@@ -292,16 +324,19 @@ fi
 
 if [ "$HAS_VIOLATION" = "false" ]; then
   FINAL_EXIT_CODE=0
-elif [ "$MODE" = "audit" ]; then
+elif [ "$MODE" = "audit" ] || [ "$MODE" = "warn" ]; then
   FINAL_EXIT_CODE=0
-elif [ "$MODE" = "warn" ]; then
-  FINAL_EXIT_CODE=0
+else
+  FINAL_EXIT_CODE=1
+fi
+
+if [ "$MODE" = "warn" ] && { [ "$VERIFY_RC" = "1" ] || [ "$EVAL_RC" = "1" ] || [ "$VIOLATIONS_COUNT" -gt 0 ]; }; then
   WARN_VERIFY_FILE=""
   WARN_EVAL_FILE=""
   if [ "$VERIFY_RC" = "1" ]; then
     WARN_VERIFY_FILE="$(to_native_path "$OUT_DIR/verify.json")"
   fi
-  if [ "$EVAL_RC" = "1" ]; then
+  if [ "$EVAL_RC" = "1" ] || [ "$VIOLATIONS_COUNT" -gt 0 ]; then
     WARN_EVAL_FILE="$(to_native_path "$OUT_DIR/eval.json")"
   fi
   node -e '
@@ -335,8 +370,6 @@ elif [ "$MODE" = "warn" ]; then
       }
     }
   ' "$WARN_VERIFY_FILE" "$WARN_EVAL_FILE"
-else
-  FINAL_EXIT_CODE=1
 fi
 
 RAW_KEY="$(trim "${INPUT_COMMENT_KEY:-default}")"
@@ -348,9 +381,11 @@ COMMENT_MARKER="<!-- tf-sim-sticky-comment:key=${SAFE_KEY} -->"
 
 TFSIM_COMMENT_MARKER="$COMMENT_MARKER" \
 TFSIM_MODE="$MODE" \
+TFSIM_FAIL_ON_SEVERITY="$FAIL_ON_SEVERITY" \
 TFSIM_VERIFY_RC="$VERIFY_RC" \
 TFSIM_EVAL_RC="$EVAL_RC" \
 TFSIM_VIOLATIONS_COUNT="$VIOLATIONS_COUNT" \
+TFSIM_WAIVED_COUNT="$WAIVED_COUNT" \
 TFSIM_PATCHES_COUNT="$PATCHES_COUNT" \
 TFSIM_SKIPPED_COUNT="$SKIPPED_COUNT" \
 TFSIM_HAS_VIOLATION="$HAS_VIOLATION" \
@@ -365,9 +400,11 @@ node -e '
 
   const marker = process.env.TFSIM_COMMENT_MARKER;
   const mode = process.env.TFSIM_MODE;
+  const failOnSeverity = process.env.TFSIM_FAIL_ON_SEVERITY || "LOW";
   const verifyRC = process.env.TFSIM_VERIFY_RC;
   const evalRC = process.env.TFSIM_EVAL_RC;
   const violationsCount = Number(process.env.TFSIM_VIOLATIONS_COUNT || "0");
+  const waivedCount = Number(process.env.TFSIM_WAIVED_COUNT || "0");
   const patchesCount = Number(process.env.TFSIM_PATCHES_COUNT || "0");
   const skippedCount = Number(process.env.TFSIM_SKIPPED_COUNT || "0");
   const hasViolation = process.env.TFSIM_HAS_VIOLATION === "true";
@@ -414,6 +451,10 @@ node -e '
     if (mode === "audit") verdict = "⚠️ Violations Detected (Audit Mode)";
     else if (mode === "warn") verdict = "⚠️ Violations Detected (Warn Mode)";
     else verdict = "❌ Failed (Enforce Mode)";
+  } else if (violationsCount > 0) {
+    verdict = `✅ Passed (${violationsCount} below \`${failOnSeverity}\` threshold)`;
+  } else if (waivedCount > 0) {
+    verdict = `✅ Passed (${waivedCount} waived)`;
   }
 
   let verifyStatus = "skipped";
@@ -429,8 +470,14 @@ node -e '
   parts.push("| --- | --- |");
   parts.push(`| **Verdict** | ${verdict} |`);
   parts.push(`| **Mode** | \`${mode}\` |`);
+  if (failOnSeverity !== "LOW") {
+    parts.push(`| **Fail-On Severity** | \`${failOnSeverity}\` |`);
+  }
   parts.push(`| **Policy Verification (\`verify\`)** | ${verifyStatus} |`);
   parts.push(`| **Plan Violations (\`eval\`)** | ${evalRC === "skipped" ? "skipped" : violationsCount} |`);
+  if (waivedCount > 0) {
+    parts.push(`| **Waived Violations (\`exceptions\`)** | ${waivedCount} |`);
+  }
   parts.push(`| **HCL Patches (\`remediate\`)** | ${patchesCount} |`);
   if (skippedCount > 0) {
     parts.push(`| **Manual Review (\`remediate\`)** | ${skippedCount} |`);
@@ -592,6 +639,7 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'eval-exit-code=%s\n' "$EVAL_RC"
     printf 'exit-code=%s\n' "$FINAL_EXIT_CODE"
     printf 'violations-count=%s\n' "$VIOLATIONS_COUNT"
+    printf 'waived-count=%s\n' "$WAIVED_COUNT"
     printf 'patches-count=%s\n' "$PATCHES_COUNT"
     printf 'skipped-count=%s\n' "$SKIPPED_COUNT"
     printf 'sarif-file=%s\n' "$SARIF_FILE"

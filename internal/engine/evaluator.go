@@ -10,8 +10,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/justr00t/tf-sim/internal/model"
+	"github.com/justr00t/tf-sim/internal/policy"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
 )
@@ -31,18 +33,58 @@ type rawPolicyFile struct {
 
 // Evaluator implements in-memory Rego policy evaluation against PlanSnapshot models.
 type Evaluator struct {
-	mu         sync.RWMutex
-	maxEntries int
-	cache      map[string][]preparedEntrypoint
-	order      []string
+	mu             sync.RWMutex
+	maxEntries     int
+	cache          map[string][]preparedEntrypoint
+	order          []string
+	failOnSeverity string
+	exceptions     *policy.ExceptionSet
+	nowFn          func() time.Time
 }
 
-// NewEvaluator creates a new PolicyEvaluator instance.
-func NewEvaluator() *Evaluator {
-	return &Evaluator{
+// Option configures Evaluator instances.
+type Option func(*Evaluator)
+
+// WithFailOnSeverity configures the minimum violation severity that sets EvalResult.Passed = false.
+// Empty string defaults to "LOW". Invalid values surface an error on EvaluatePlan / EvaluatePlanContents.
+func WithFailOnSeverity(threshold string) Option {
+	return func(e *Evaluator) {
+		e.failOnSeverity = threshold
+	}
+}
+
+// WithExceptions configures scoped policy waivers applied during plan evaluation.
+func WithExceptions(exceptions *policy.ExceptionSet) Option {
+	return func(e *Evaluator) {
+		e.exceptions = exceptions
+	}
+}
+
+// WithNowFunc overrides the UTC clock used for waiver expiration checks (defaults to time.Now).
+func WithNowFunc(nowFn func() time.Time) Option {
+	return func(e *Evaluator) {
+		if nowFn != nil {
+			e.nowFn = nowFn
+		}
+	}
+}
+
+// NewEvaluator creates a new PolicyEvaluator instance with optional governance settings.
+func NewEvaluator(opts ...Option) *Evaluator {
+	e := &Evaluator{
 		cache:      make(map[string][]preparedEntrypoint),
 		maxEntries: maxCacheEntries,
+		nowFn:      time.Now,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
+	if e.nowFn == nil {
+		e.nowFn = time.Now
+	}
+	return e
 }
 
 // SetMaxCacheEntries sets the maximum number of cached query plans.
@@ -95,6 +137,11 @@ func (e *Evaluator) EvaluatePlan(ctx context.Context, policyPaths []string, snap
 	if len(policyPaths) == 0 {
 		return nil, fmt.Errorf("at least one policy path must be provided")
 	}
+	if strings.TrimSpace(e.failOnSeverity) != "" {
+		if _, err := policy.ParseSeverityThreshold(e.failOnSeverity); err != nil {
+			return nil, err
+		}
+	}
 
 	policies := make([]model.PolicyContent, 0, len(policyPaths))
 	for _, p := range policyPaths {
@@ -124,6 +171,11 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 	}
 	if len(policies) == 0 {
 		return nil, fmt.Errorf("at least one policy must be provided")
+	}
+	if strings.TrimSpace(e.failOnSeverity) != "" {
+		if _, err := policy.ParseSeverityThreshold(e.failOnSeverity); err != nil {
+			return nil, err
+		}
 	}
 
 	// 1. Dual-envelope input map construction (supporting rc.change.{before,after,after_unknown} and rc.{before,after,after_unknown})
@@ -204,13 +256,18 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 		return violations[i].RuleID < violations[j].RuleID
 	})
 
-	return &model.EvalResult{
+	nowFn := e.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	rawRes := &model.EvalResult{
 		SnapshotID:     snapshot.SnapshotID,
 		RepoName:       snapshot.RepoName,
 		TotalResources: len(snapshot.ResourceChanges),
 		Passed:         len(violations) == 0,
 		Violations:     violations,
-	}, nil
+	}
+	return policy.ApplyEvalGovernance(rawRes, e.failOnSeverity, e.exceptions, nowFn().UTC())
 }
 
 func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.PolicyContent) ([]preparedEntrypoint, error) {
@@ -354,5 +411,6 @@ func unmarshalViolation(item any) (model.PolicyViolation, bool) {
 	if v.RuleID == "" && v.ResourceAddress == "" {
 		return model.PolicyViolation{}, false
 	}
+	v.Waiver = nil
 	return v, true
 }

@@ -22,9 +22,9 @@ Platform and security engineering teams suffer from **"Audit-to-Enforce Paralysi
 | Command | Stage | What It Does |
 | :--- | :--- | :--- |
 | **`tf-sim verify`** | **Author & Prove** | Inspects the Rego v1 AST (`opa/v1/ast`) across one or more `--policy` files, cross-references every resource type, nested attribute reference, and `remediation.attribute_path` target against `terraform providers schema -json`, and verifies the policy against `--pass-fixtures` and `--fail-fixtures` plan snapshots to prevent silent fail-open bugs. |
-| **`tf-sim backtest`** | **Simulate Blast Radius** | Evaluates candidate policies concurrently across a historical corpus of `terraform plan -json` snapshots—answering in milliseconds which exact repos, plans, and cloud resources would break if enforced today (pass `--include-no-op` to also evaluate unchanged `no-op` resources). |
-| **`tf-sim eval`** | **Enforce in CI/CD** | Streams single `terraform plan -json` artifacts in $O(1)$ bounded memory (skipping massive `prior_state` / `configuration` blobs) and evaluates `resource_changes` deterministically (pass `--include-no-op` to opt into evaluating unchanged `no-op` resources). |
-| **`tf-sim remediate`** | **Auto-Patch HCL** | Maps policy violations back to source `.tf` files, mutates the HCL AST in-place via `hclwrite` (preserving comments and formatting), and generates unified Git diffs (`.patch`) for automated GitOps PRs (pass `--include-no-op` for parity with `eval --include-no-op`). |
+| **`tf-sim backtest`** | **Simulate Blast Radius** | Evaluates candidate policies concurrently across a historical corpus of `terraform plan -json` snapshots—answering in milliseconds which exact repos, plans, and cloud resources would break if enforced today (supports `--include-no-op`, `--fail-on-severity`, and `--exceptions`). |
+| **`tf-sim eval`** | **Enforce in CI/CD** | Streams single `terraform plan -json` artifacts in $O(1)$ bounded memory (skipping massive `prior_state` / `configuration` blobs) and evaluates `resource_changes` deterministically (supports `--include-no-op`, `--fail-on-severity`, and `--exceptions`). |
+| **`tf-sim remediate`** | **Auto-Patch HCL** | Maps policy violations back to source `.tf` files, mutates the HCL AST in-place via `hclwrite` (preserving comments and formatting), and generates unified Git diffs (`.patch`) for automated GitOps PRs (supports `--include-no-op` and `--exceptions` to exclude active-waived violations). |
 | **`tf-sim scrub`** | **Client-Side Plan Sanitizer** | Streams a `terraform show -json` plan (`--plan`, `--out`, `--redact-key`, `--pretty`), stripping `prior_state`/`configuration` bloat and redacting sensitive attributes while preserving structural `change.after_unknown` boolean masks alongside scrubbed `before`/`after` attributes before sharing or central evaluation. |
 | **`tf-sim packs`** | **Starter Policy Packs** | Lists bundled multi-cloud starter policy packs (`aws`, `azure`, `gcp`) usable via `--pack` across `verify`, `backtest`, `eval`, and `remediate`. |
 | **`tf-sim version`** | **Build Metadata** | Prints `tf-sim` release version, Git commit, build timestamp, Go version, and OS/architecture platform (`--format table\|json`, or `--version` / `-v`). |
@@ -217,6 +217,35 @@ Start the embedded web workbench on `http://127.0.0.1:8080` to inspect the multi
 ./tf-sim serve --addr 127.0.0.1:8080 --allow-write
 ```
 
+### Severity Thresholds & Scoped Policy Exceptions (`--fail-on-severity` & `--exceptions`)
+
+Gate CI/CD pipelines by minimum severity (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`; default `LOW`) while keeping lower-severity findings visible in `table`, `json`, `markdown`, and `sarif` reports, and grant auditable, time-bounded waivers via a YAML or JSON exceptions file:
+
+```yaml
+# .tf-sim-exceptions.yaml
+exceptions:
+  - rule_id: "AWS-S3-ENCRYPTION-001"
+    resource_address: 'module.storage[*].aws_s3_bucket.logs[0]'
+    repo: "payments-aws" # optional repo scope
+    reason: "Legacy log bucket migration tracked in INFRA-412"
+    expires: "2027-06-30" # optional UTC YYYY-MM-DD (valid through 23:59:59Z)
+  - rule_id: "AZURE-STORAGE-HTTPS-001"
+    resource_address: "module.legacy.*"
+    reason: "Decommissioning Q3"
+```
+
+```bash
+# Fail only on HIGH/CRITICAL unwaived findings and apply scoped exceptions:
+tf-sim eval --policy ./policies --plan plan.json --fail-on-severity HIGH --exceptions .tf-sim-exceptions.yaml
+tf-sim backtest --policy ./policies --plans-dir testdata/plans --fail-on-severity HIGH --exceptions .tf-sim-exceptions.yaml
+
+# Exclude active-waived violations from auto-remediation patches:
+tf-sim remediate --policy ./policies --plan plan.json --tf-dir . --exceptions .tf-sim-exceptions.yaml
+```
+
+- **Fail-Closed Validation & Expiration**: Unknown YAML/JSON keys (strict schema decoding), unrecognized/empty Rego severities (ranked as `CRITICAL`), and expired waivers (`todayUTC > expires`) fail closed—expired violations remain unwaived with an expiration note and stay eligible for `tf-sim remediate`.
+- **SARIF v2.1.0 Suppressions**: In `--format sarif`, active-waived violations are emitted with `suppressions: [{ "kind": "external", "status": "accepted", "justification": "..." }]` for GitHub Code Scanning auditability.
+
 ---
 
 ## Using `tf-sim` with Real Terraform / OpenTofu Projects
@@ -301,8 +330,8 @@ Adopt `tf-sim` across existing repositories without blocking engineering teams o
 
 #### Action Inputs & Outputs Reference
 
-- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `include-no-op` (`'false'`), `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-root` (`''`, optional `--repo-root` boundary; relative values resolve from `working-directory`, or pass `${{ github.workspace }}`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
-- **Outputs**: `verify-exit-code`, `eval-exit-code`, `exit-code`, `violations-count`, `patches-count`, `skipped-count`, `sarif-file`, `markdown-file`.
+- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `include-no-op` (`'false'`), `fail-on-severity` (`'LOW'`), `exceptions` (`''`), `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-root` (`''`, optional `--repo-root` boundary; relative values resolve from `working-directory`, or pass `${{ github.workspace }}`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
+- **Outputs**: `verify-exit-code`, `eval-exit-code`, `exit-code`, `violations-count`, `waived-count`, `patches-count`, `skipped-count`, `sarif-file`, `markdown-file`.
 
 ---
 

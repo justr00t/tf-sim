@@ -8,10 +8,12 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/justr00t/tf-sim/internal/engine"
 	"github.com/justr00t/tf-sim/internal/model"
 	"github.com/justr00t/tf-sim/internal/parser"
+	"github.com/justr00t/tf-sim/internal/policy"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -21,9 +23,12 @@ var _ model.ContentBacktestRunner = (*Runner)(nil)
 
 // Runner coordinates concurrent evaluation of historical plan snapshots against candidate policies.
 type Runner struct {
-	evaluator   model.PolicyEvaluator
-	parser      model.PlanParser
-	concurrency int
+	evaluator      model.PolicyEvaluator
+	parser         model.PlanParser
+	concurrency    int
+	failOnSeverity string
+	exceptions     *policy.ExceptionSet
+	nowFn          func() time.Time
 }
 
 // Option configures Runner instances.
@@ -57,6 +62,29 @@ func WithConcurrency(workers int) Option {
 	}
 }
 
+// WithFailOnSeverity configures the minimum violation severity that marks a plan as blocked in BlastRadiusReport.
+func WithFailOnSeverity(threshold string) Option {
+	return func(r *Runner) {
+		r.failOnSeverity = threshold
+	}
+}
+
+// WithExceptions configures scoped policy waivers applied across all backtested snapshots.
+func WithExceptions(exceptions *policy.ExceptionSet) Option {
+	return func(r *Runner) {
+		r.exceptions = exceptions
+	}
+}
+
+// WithNowFunc overrides the UTC clock used for waiver expiration checks during backtesting (defaults to time.Now).
+func WithNowFunc(nowFn func() time.Time) Option {
+	return func(r *Runner) {
+		if nowFn != nil {
+			r.nowFn = nowFn
+		}
+	}
+}
+
 // NewRunner creates a new BacktestRunner instance with configured or default options.
 func NewRunner(opts ...Option) *Runner {
 	workers := runtime.NumCPU()
@@ -64,18 +92,26 @@ func NewRunner(opts ...Option) *Runner {
 		workers = 1
 	}
 	r := &Runner{
-		evaluator:   engine.NewEvaluator(),
-		parser:      parser.NewParser(),
 		concurrency: workers,
+		nowFn:       time.Now,
 	}
 	for _, opt := range opts {
-		opt(r)
+		if opt != nil {
+			opt(r)
+		}
 	}
 	if r.concurrency < 1 {
 		r.concurrency = 1
 	}
+	if r.nowFn == nil {
+		r.nowFn = time.Now
+	}
 	if r.evaluator == nil {
-		r.evaluator = engine.NewEvaluator()
+		r.evaluator = engine.NewEvaluator(
+			engine.WithFailOnSeverity(r.failOnSeverity),
+			engine.WithExceptions(r.exceptions),
+			engine.WithNowFunc(r.nowFn),
+		)
 	}
 	if r.parser == nil {
 		r.parser = parser.NewParser()
@@ -184,6 +220,15 @@ func (r *Runner) runBacktestWithEvalFn(
 	snapshots []*model.PlanSnapshot,
 	evalFn func(ctx context.Context, s *model.PlanSnapshot) (*model.EvalResult, error),
 ) (*model.BlastRadiusReport, error) {
+	canonicalThreshold := model.SeverityLow
+	if strings.TrimSpace(r.failOnSeverity) != "" {
+		var err error
+		canonicalThreshold, err = policy.ParseSeverityThreshold(r.failOnSeverity)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	report := &model.BlastRadiusReport{
 		PolicyPath:          policyLabel,
 		TotalReposAnalyzed:  0,
@@ -195,6 +240,9 @@ func (r *Runner) runBacktestWithEvalFn(
 		BreakdownByProvider: make(map[string]int),
 		RepoImpacts:         make([]model.RepoImpact, 0),
 	}
+	if canonicalThreshold != model.SeverityLow {
+		report.FailOnSeverity = canonicalThreshold
+	}
 
 	if len(snapshots) == 0 {
 		return report, nil
@@ -205,6 +253,12 @@ func (r *Runner) runBacktestWithEvalFn(
 			return nil, fmt.Errorf("plan snapshot at index %d cannot be nil", i)
 		}
 	}
+
+	nowFn := r.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	evalNow := nowFn().UTC()
 
 	results := make([]*model.EvalResult, len(snapshots))
 	g, gctx := errgroup.WithContext(ctx)
@@ -222,6 +276,10 @@ func (r *Runner) runBacktestWithEvalFn(
 			if err != nil {
 				return fmt.Errorf("evaluating plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
 			}
+			res, err = policy.ApplyEvalGovernance(res, canonicalThreshold, r.exceptions, evalNow)
+			if err != nil {
+				return fmt.Errorf("applying governance to plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
+			}
 			results[idx] = res
 			return nil
 		})
@@ -237,6 +295,7 @@ func (r *Runner) runBacktestWithEvalFn(
 		totalPlansTested  int
 		blockedPlansCount int
 		violations        []model.PolicyViolation
+		waivedViolations  []model.PolicyViolation
 	}
 
 	repoMap := make(map[string]*repoAccumulator)
@@ -244,12 +303,14 @@ func (r *Runner) runBacktestWithEvalFn(
 
 	totalResources := 0
 	totalViolations := 0
+	waivedViolationsCount := 0
 	blockedPlansCount := 0
 
 	for i, snap := range snapshots {
 		res := results[i]
 		totalResources += len(snap.ResourceChanges)
 		totalViolations += len(res.Violations)
+		waivedViolationsCount += len(res.WaivedViolations)
 		if !res.Passed {
 			blockedPlansCount++
 		}
@@ -279,6 +340,7 @@ func (r *Runner) runBacktestWithEvalFn(
 			acc.blockedPlansCount++
 		}
 		acc.violations = append(acc.violations, res.Violations...)
+		acc.waivedViolations = append(acc.waivedViolations, res.WaivedViolations...)
 	}
 
 	// Deterministic sorting of violations and repo impacts
@@ -290,25 +352,23 @@ func (r *Runner) runBacktestWithEvalFn(
 			impactedReposCount++
 		}
 		// Sort Violations: ResourceAddress ASC, RuleID ASC, Message ASC
-		sort.Slice(acc.violations, func(i, j int) bool {
-			if acc.violations[i].ResourceAddress != acc.violations[j].ResourceAddress {
-				return acc.violations[i].ResourceAddress < acc.violations[j].ResourceAddress
-			}
-			if acc.violations[i].RuleID != acc.violations[j].RuleID {
-				return acc.violations[i].RuleID < acc.violations[j].RuleID
-			}
-			return acc.violations[i].Message < acc.violations[j].Message
-		})
+		sortViolationsDeterministic(acc.violations)
+		sortViolationsDeterministic(acc.waivedViolations)
 
 		vList := acc.violations
 		if vList == nil {
 			vList = make([]model.PolicyViolation, 0)
+		}
+		var waivedList []model.PolicyViolation
+		if len(acc.waivedViolations) > 0 {
+			waivedList = acc.waivedViolations
 		}
 		repoImpacts = append(repoImpacts, model.RepoImpact{
 			RepoName:          acc.repoName,
 			TotalPlansTested:  acc.totalPlansTested,
 			BlockedPlansCount: acc.blockedPlansCount,
 			Violations:        vList,
+			WaivedViolations:  waivedList,
 		})
 	}
 
@@ -323,10 +383,23 @@ func (r *Runner) runBacktestWithEvalFn(
 	report.BlockedPlansCount = blockedPlansCount
 	report.TotalResources = totalResources
 	report.TotalViolations = totalViolations
+	report.WaivedViolationsCount = waivedViolationsCount
 	report.BreakdownByProvider = breakdownByProvider
 	report.RepoImpacts = repoImpacts
 
 	return report, nil
+}
+
+func sortViolationsDeterministic(violations []model.PolicyViolation) {
+	sort.Slice(violations, func(i, j int) bool {
+		if violations[i].ResourceAddress != violations[j].ResourceAddress {
+			return violations[i].ResourceAddress < violations[j].ResourceAddress
+		}
+		if violations[i].RuleID != violations[j].RuleID {
+			return violations[i].RuleID < violations[j].RuleID
+		}
+		return violations[i].Message < violations[j].Message
+	})
 }
 
 // LoadSnapshotsFromDir recursively walks dirPath, discovers all .json files in alphabetical order,

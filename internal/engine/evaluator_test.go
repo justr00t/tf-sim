@@ -8,10 +8,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/justr00t/tf-sim/internal/engine"
 	"github.com/justr00t/tf-sim/internal/model"
 	"github.com/justr00t/tf-sim/internal/parser"
+	"github.com/justr00t/tf-sim/internal/policy"
 )
 
 func TestEvaluatePlan_AWS_S3Encryption(t *testing.T) {
@@ -947,5 +949,167 @@ deny contains violation if {
 	}
 	if len(res.Violations) != 0 {
 		t.Errorf("expected 0 violations, got %d: %+v", len(res.Violations), res.Violations)
+	}
+}
+
+func TestEvaluator_FailOnSeverityAndExceptions(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	regoPolicy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.name == "low_bucket"
+	violation := {
+		"rule_id": "TEST-LOW-001",
+		"severity": "LOW",
+		"message": "low severity finding",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.name == "high_waived"
+	violation := {
+		"rule_id": "TEST-HIGH-001",
+		"severity": "HIGH",
+		"message": "high severity waived finding",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.name == "crit_expired"
+	violation := {
+		"rule_id": "TEST-CRIT-001",
+		"severity": "CRITICAL",
+		"message": "critical severity expired waiver finding",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	policyPath := filepath.Join(tmpDir, "governance.rego")
+	if err := os.WriteFile(policyPath, []byte(regoPolicy), 0o600); err != nil {
+		t.Fatalf("write regoPolicy: %v", err)
+	}
+
+	exceptionsYAML := `exceptions:
+  - rule_id: TEST-HIGH-001
+    resource_address: aws_s3_bucket.high_waived
+    reason: Approved temporary exception
+    expires: "2027-01-15"
+  - rule_id: TEST-CRIT-001
+    resource_address: aws_s3_bucket.crit_expired
+    reason: Old waiver that lapsed
+    expires: "2026-12-01"
+`
+	excSet, err := policy.ParseExceptionsBytes([]byte(exceptionsYAML), "exceptions.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptionsBytes failed: %v", err)
+	}
+
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	}
+
+	makeBucket := func(name string) model.ResourceChange {
+		return model.ResourceChange{
+			Address:      "aws_s3_bucket." + name,
+			Type:         "aws_s3_bucket",
+			Name:         name,
+			ProviderName: "registry.terraform.io/hashicorp/aws",
+			Actions:      []string{"create"},
+			After:        map[string]any{"bucket": name},
+		}
+	}
+
+	// 1. LOW (unwaived) + HIGH (active waived) with FailOnSeverity=HIGH -> Passed=true.
+	ev := engine.NewEvaluator(
+		engine.WithFailOnSeverity("HIGH"),
+		engine.WithExceptions(excSet),
+		engine.WithNowFunc(fixedNow),
+	)
+	snapBelowAndWaived := &model.PlanSnapshot{
+		SnapshotID:      "snap-below-waived",
+		RepoName:        "payments-aws",
+		TerraformVer:    "1.9.0",
+		ResourceChanges: []model.ResourceChange{makeBucket("low_bucket"), makeBucket("high_waived")},
+	}
+	resPass, err := ev.EvaluatePlan(ctx, []string{policyPath}, snapBelowAndWaived)
+	if err != nil {
+		t.Fatalf("EvaluatePlan(below+waived) failed: %v", err)
+	}
+	if !resPass.Passed {
+		t.Errorf("expected Passed=true when only LOW unwaived + HIGH waived exist at threshold HIGH, got false: %+v", resPass)
+	}
+	if resPass.FailOnSeverity != "HIGH" {
+		t.Errorf("expected FailOnSeverity='HIGH', got %q", resPass.FailOnSeverity)
+	}
+	if len(resPass.Violations) != 1 || resPass.Violations[0].RuleID != "TEST-LOW-001" {
+		t.Errorf("expected 1 unwaived LOW violation, got %+v", resPass.Violations)
+	}
+	if len(resPass.WaivedViolations) != 1 || resPass.WaivedViolations[0].RuleID != "TEST-HIGH-001" {
+		t.Fatalf("expected 1 waived HIGH violation, got %+v", resPass.WaivedViolations)
+	}
+	if resPass.WaivedViolations[0].Waiver == nil || resPass.WaivedViolations[0].Waiver.Status != model.WaiverStatusActive {
+		t.Errorf("expected active WaiverInfo on WaivedViolations[0], got %+v", resPass.WaivedViolations[0].Waiver)
+	}
+
+	// 2. Adding CRITICAL (expired waiver) -> stays in Violations, Passed=false, Waiver.Status == "expired".
+	snapWithExpired := &model.PlanSnapshot{
+		SnapshotID:   "snap-with-expired",
+		RepoName:     "payments-aws",
+		TerraformVer: "1.9.0",
+		ResourceChanges: []model.ResourceChange{
+			makeBucket("low_bucket"),
+			makeBucket("high_waived"),
+			makeBucket("crit_expired"),
+		},
+	}
+	resFail, err := ev.EvaluatePlan(ctx, []string{policyPath}, snapWithExpired)
+	if err != nil {
+		t.Fatalf("EvaluatePlan(with expired) failed: %v", err)
+	}
+	if resFail.Passed {
+		t.Errorf("expected Passed=false with expired CRITICAL violation, got true")
+	}
+	if len(resFail.Violations) != 2 {
+		t.Fatalf("expected 2 unwaived violations (LOW + expired CRITICAL), got %d: %+v", len(resFail.Violations), resFail.Violations)
+	}
+	var foundExpired bool
+	for _, v := range resFail.Violations {
+		if v.RuleID == "TEST-CRIT-001" {
+			foundExpired = true
+			if v.Waiver == nil || v.Waiver.Status != model.WaiverStatusExpired {
+				t.Errorf("expected expired WaiverInfo on TEST-CRIT-001, got %+v", v.Waiver)
+			} else if !strings.Contains(v.Waiver.Note, "2026-12-01") {
+				t.Errorf("expected expired Note to contain 2026-12-01, got %q", v.Waiver.Note)
+			}
+		}
+	}
+	if !foundExpired {
+		t.Error("did not find TEST-CRIT-001 in Violations")
+	}
+
+	// 3. Invalid threshold on Evaluator fails fast with error.
+	badEv := engine.NewEvaluator(engine.WithFailOnSeverity("BOGUS"))
+	if _, err := badEv.EvaluatePlan(ctx, []string{policyPath}, snapBelowAndWaived); err == nil {
+		t.Error("expected error for invalid WithFailOnSeverity('BOGUS'), got nil")
 	}
 }

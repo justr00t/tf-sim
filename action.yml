@@ -34,6 +34,14 @@ inputs:
     description: "Include no-op resource changes during eval and remediate (true | false)"
     required: false
     default: "false"
+  fail-on-severity:
+    description: "Minimum violation severity to fail enforcement: LOW | MEDIUM | HIGH | CRITICAL"
+    required: false
+    default: "LOW"
+  exceptions:
+    description: "Optional path to YAML or JSON policy exceptions/waivers file"
+    required: false
+    default: ""
   schema:
     description: "Optional path to provider schema JSON (schema.json) for verify"
     required: false
@@ -104,6 +112,9 @@ outputs:
   violations-count:
     description: "Number of plan policy violations detected"
     value: ${{ steps.evaluate.outputs.violations-count }}
+  waived-count:
+    description: "Number of plan policy violations suppressed by active exceptions/waivers"
+    value: ${{ steps.evaluate.outputs.waived-count }}
   patches-count:
     description: "Number of surgical HCL remediation patches generated"
     value: ${{ steps.evaluate.outputs.patches-count }}
@@ -138,6 +149,8 @@ runs:
         INPUT_PACK: ${{ inputs.pack }}
         INPUT_PLAN: ${{ inputs.plan }}
         INPUT_INCLUDE_NO_OP: ${{ inputs.include-no-op }}
+        INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+        INPUT_EXCEPTIONS: ${{ inputs.exceptions }}
         INPUT_SCHEMA: ${{ inputs.schema }}
         INPUT_RUN_VERIFY: ${{ inputs.run-verify }}
         INPUT_PASS_FIXTURES: ${{ inputs.pass-fixtures }}

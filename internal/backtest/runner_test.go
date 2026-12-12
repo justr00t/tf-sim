@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/justr00t/tf-sim/internal/engine"
 	"github.com/justr00t/tf-sim/internal/model"
 	"github.com/justr00t/tf-sim/internal/parser"
+	"github.com/justr00t/tf-sim/internal/policy"
 )
 
 // TestNewRunner_Defaults verifies that NewRunner initializes with production defaults.
@@ -598,5 +600,143 @@ func TestRunner_WithParser_IncludeNoOp(t *testing.T) {
 	if includeReport.TotalResources != 1 || includeReport.TotalViolations != 1 || includeReport.BlockedPlansCount != 1 {
 		t.Errorf("include-no-op runner expected 1 resource/violation/blocked plan, got resources=%d violations=%d blocked=%d",
 			includeReport.TotalResources, includeReport.TotalViolations, includeReport.BlockedPlansCount)
+	}
+}
+
+func TestRunner_FailOnSeverityAndExceptions(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	regoPolicy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	violation := {
+		"rule_id": "BT-HIGH-001",
+		"severity": "HIGH",
+		"message": "high severity advisory finding",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	violation := {
+		"rule_id": "BT-CRIT-001",
+		"severity": "CRITICAL",
+		"message": "critical severity finding",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	policyPath := filepath.Join(tmpDir, "bt_gov.rego")
+	if err := os.WriteFile(policyPath, []byte(regoPolicy), 0o600); err != nil {
+		t.Fatalf("write bt_gov.rego: %v", err)
+	}
+
+	exceptionsYAML := `exceptions:
+  - rule_id: BT-CRIT-001
+    resource_address: azurerm_storage_account.waived
+    repo: repo-azure
+    reason: Approved migration waiver
+    expires: "2027-06-30"
+`
+	excSet, err := policy.ParseExceptionsBytes([]byte(exceptionsYAML), "exceptions.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptionsBytes failed: %v", err)
+	}
+
+	snapAWS := &model.PlanSnapshot{
+		SnapshotID:   "snap-aws",
+		RepoName:     "repo-aws",
+		TerraformVer: "1.9.0",
+		ResourceChanges: []model.ResourceChange{
+			{
+				Address:      "aws_s3_bucket.advisory",
+				Type:         "aws_s3_bucket",
+				Name:         "advisory",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+			},
+		},
+	}
+	snapAzure := &model.PlanSnapshot{
+		SnapshotID:   "snap-azure",
+		RepoName:     "repo-azure",
+		TerraformVer: "1.9.0",
+		ResourceChanges: []model.ResourceChange{
+			{
+				Address:      "azurerm_storage_account.waived",
+				Type:         "azurerm_storage_account",
+				Name:         "waived",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+			},
+		},
+	}
+
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	}
+
+	runner := NewRunner(
+		WithFailOnSeverity("CRITICAL"),
+		WithExceptions(excSet),
+		WithNowFunc(fixedNow),
+	)
+
+	rep, err := runner.RunBacktest(ctx, []string{policyPath}, []*model.PlanSnapshot{snapAWS, snapAzure})
+	if err != nil {
+		t.Fatalf("RunBacktest failed: %v", err)
+	}
+
+	if rep.FailOnSeverity != "CRITICAL" {
+		t.Errorf("expected FailOnSeverity='CRITICAL', got %q", rep.FailOnSeverity)
+	}
+	if rep.BlockedPlansCount != 0 {
+		t.Errorf("expected BlockedPlansCount=0 (below-threshold + active-waived), got %d", rep.BlockedPlansCount)
+	}
+	if rep.ImpactedReposCount != 0 {
+		t.Errorf("expected ImpactedReposCount=0, got %d", rep.ImpactedReposCount)
+	}
+	if rep.TotalViolations != 1 {
+		t.Errorf("expected TotalViolations=1 (unwaived HIGH advisory), got %d", rep.TotalViolations)
+	}
+	if rep.WaivedViolationsCount != 1 {
+		t.Errorf("expected WaivedViolationsCount=1, got %d", rep.WaivedViolationsCount)
+	}
+	if len(rep.RepoImpacts) != 2 {
+		t.Fatalf("expected 2 RepoImpacts, got %d", len(rep.RepoImpacts))
+	}
+	// Sorted alphabetically: repo-aws, repo-azure.
+	if rep.RepoImpacts[0].RepoName != "repo-aws" || len(rep.RepoImpacts[0].Violations) != 1 || len(rep.RepoImpacts[0].WaivedViolations) != 0 {
+		t.Errorf("unexpected repo-aws impact: %+v", rep.RepoImpacts[0])
+	}
+	if rep.RepoImpacts[1].RepoName != "repo-azure" || len(rep.RepoImpacts[1].Violations) != 0 || len(rep.RepoImpacts[1].WaivedViolations) != 1 {
+		t.Errorf("unexpected repo-azure impact: %+v", rep.RepoImpacts[1])
+	}
+
+	// Invalid WithFailOnSeverity must fail fast even with empty snapshots.
+	badRunner := NewRunner(WithFailOnSeverity("INVALID"))
+	if _, err := badRunner.RunBacktest(ctx, []string{policyPath}, nil); err == nil {
+		t.Error("expected error for invalid WithFailOnSeverity even on empty snapshots, got nil")
+	}
+
+	// Default LOW threshold must omit FailOnSeverity on report.
+	defaultRunner := NewRunner(WithFailOnSeverity("low"))
+	defaultRep, err := defaultRunner.RunBacktest(ctx, []string{policyPath}, []*model.PlanSnapshot{snapAWS})
+	if err != nil {
+		t.Fatalf("RunBacktest(default LOW) failed: %v", err)
+	}
+	if defaultRep.FailOnSeverity != "" {
+		t.Errorf("expected empty FailOnSeverity for LOW threshold, got %q", defaultRep.FailOnSeverity)
 	}
 }

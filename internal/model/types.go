@@ -73,6 +73,33 @@ type RemediationSpec struct {
 	Description   string   `json:"description"`
 }
 
+// Canonical policy violation severity constants.
+const (
+	SeverityLow      = "LOW"
+	SeverityMedium   = "MEDIUM"
+	SeverityHigh     = "HIGH"
+	SeverityCritical = "CRITICAL"
+)
+
+// WaiverStatus indicates whether a matched policy exception is active or expired.
+type WaiverStatus string
+
+const (
+	WaiverStatusActive  WaiverStatus = "active"
+	WaiverStatusExpired WaiverStatus = "expired"
+)
+
+// WaiverInfo records metadata from a matched policy exception/waiver entry.
+type WaiverInfo struct {
+	Status          WaiverStatus `json:"status"`                     // "active" or "expired"
+	RuleID          string       `json:"rule_id"`                    // Matched exception rule_id
+	ResourcePattern string       `json:"resource_address"`           // Matched exception resource_address pattern
+	Repo            string       `json:"repo,omitempty"`             // Optional repo scope from exception
+	Reason          string       `json:"reason,omitempty"`           // Optional human justification
+	Expires         string       `json:"expires,omitempty"`          // Optional YYYY-MM-DD UTC expiration date
+	Note            string       `json:"note,omitempty"`             // Formatted status note (always populated on expired waivers)
+}
+
 // PolicyViolation represents a single non-compliant resource flagged during policy evaluation.
 type PolicyViolation struct {
 	RuleID          string           `json:"rule_id"`
@@ -82,15 +109,18 @@ type PolicyViolation struct {
 	ResourceType    string           `json:"resource_type"`    // e.g., "azurerm_storage_account"
 	ResourceName    string           `json:"resource_name"`    // e.g., "main"
 	Remediation     *RemediationSpec `json:"remediation,omitempty"`
+	Waiver          *WaiverInfo      `json:"waiver,omitempty"`
 }
 
 // EvalResult summarizes policy evaluation against a single PlanSnapshot.
 type EvalResult struct {
-	SnapshotID     string            `json:"snapshot_id"`
-	RepoName       string            `json:"repo_name"`
-	TotalResources int               `json:"total_resources"`
-	Passed         bool              `json:"passed"`
-	Violations     []PolicyViolation `json:"violations"`
+	SnapshotID       string            `json:"snapshot_id"`
+	RepoName         string            `json:"repo_name"`
+	TotalResources   int               `json:"total_resources"`
+	Passed           bool              `json:"passed"`
+	FailOnSeverity   string            `json:"fail_on_severity,omitempty"`
+	Violations       []PolicyViolation `json:"violations"`
+	WaivedViolations []PolicyViolation `json:"waived_violations,omitempty"`
 }
 
 // RepoImpact summarizes how a proposed policy affects a specific repository's historical plans.
@@ -99,19 +129,22 @@ type RepoImpact struct {
 	TotalPlansTested  int               `json:"total_plans_tested"`
 	BlockedPlansCount int               `json:"blocked_plans_count"`
 	Violations        []PolicyViolation `json:"violations"`
+	WaivedViolations  []PolicyViolation `json:"waived_violations,omitempty"`
 }
 
 // BlastRadiusReport aggregates the cross-repo impact of flipping a policy to "deny" mode.
 type BlastRadiusReport struct {
-	PolicyPath          string         `json:"policy_path"`
-	TotalReposAnalyzed  int            `json:"total_repos_analyzed"`
-	ImpactedReposCount  int            `json:"impacted_repos_count"`
-	TotalPlansAnalyzed  int            `json:"total_plans_analyzed"`
-	BlockedPlansCount   int            `json:"blocked_plans_count"`
-	TotalResources      int            `json:"total_resources"`
-	TotalViolations     int            `json:"total_violations"`
-	BreakdownByProvider map[string]int `json:"breakdown_by_provider"`
-	RepoImpacts         []RepoImpact   `json:"repo_impacts"`
+	PolicyPath            string         `json:"policy_path"`
+	FailOnSeverity        string         `json:"fail_on_severity,omitempty"`
+	TotalReposAnalyzed    int            `json:"total_repos_analyzed"`
+	ImpactedReposCount    int            `json:"impacted_repos_count"`
+	TotalPlansAnalyzed    int            `json:"total_plans_analyzed"`
+	BlockedPlansCount     int            `json:"blocked_plans_count"`
+	TotalResources        int            `json:"total_resources"`
+	TotalViolations       int            `json:"total_violations"`
+	WaivedViolationsCount int            `json:"waived_violations_count,omitempty"`
+	BreakdownByProvider   map[string]int `json:"breakdown_by_provider"`
+	RepoImpacts           []RepoImpact   `json:"repo_impacts"`
 }
 
 // RemediationPatch contains the surgical HCL mutation and unified diff for a violated resource.

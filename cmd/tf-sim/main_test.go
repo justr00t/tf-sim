@@ -1219,3 +1219,281 @@ func TestCLI_Remediate_InvalidRepoRootReturnsExitError(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_SeverityThresholdAndExceptions_EvalBacktestRemediate(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	planPath := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+	tfDir := filepath.Join("..", "..", "testdata", "repos", "payments-aws")
+
+	t.Run("Eval_FailOnSeverityCritical_PassesOnHighViolation", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--fail-on-severity", "CRITICAL",
+			"--format", "table",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "AWS-S3-ENCRYPT-001") {
+			t.Errorf("expected advisory HIGH violation to still be printed, got:\n%s", stdout.String())
+		}
+	})
+
+	tmpDir := t.TempDir()
+	activeExcPath := filepath.Join(tmpDir, "active.yaml")
+	if err := os.WriteFile(activeExcPath, []byte(`exceptions:
+  - rule_id: AWS-S3-ENCRYPT-001
+    resource_address: aws_s3_bucket.unencrypted_reports
+    reason: Approved temporary exception
+    expires: "2099-01-01"
+`), 0o600); err != nil {
+		t.Fatalf("write active.yaml: %v", err)
+	}
+
+	expiredExcPath := filepath.Join(tmpDir, "expired.yaml")
+	if err := os.WriteFile(expiredExcPath, []byte(`exceptions:
+  - rule_id: AWS-S3-ENCRYPT-001
+    resource_address: aws_s3_bucket.unencrypted_reports
+    reason: Lapsed exception
+    expires: "2020-01-01"
+`), 0o600); err != nil {
+		t.Fatalf("write expired.yaml: %v", err)
+	}
+
+	plansDir := filepath.Join(tmpDir, "plans")
+	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+		t.Fatalf("mkdir plansDir: %v", err)
+	}
+	planBytes, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatalf("read planPath: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(plansDir, "payments-aws.json"), planBytes, 0o600); err != nil {
+		t.Fatalf("write copied plan: %v", err)
+	}
+
+	t.Run("ActiveWaiver_EvalBacktestPass_RemediateProducesZeroPatches", func(t *testing.T) {
+		// eval
+		var evalOut, evalErr bytes.Buffer
+		if code := Execute(ctx, []string{
+			"eval", "--policy", policyPath, "--plan", planPath, "--exceptions", activeExcPath, "--format", "json",
+		}, &evalOut, &evalErr); code != ExitOK {
+			t.Fatalf("eval expected ExitOK, got %d; stderr: %s", code, evalErr.String())
+		}
+		var er model.EvalResult
+		if err := json.Unmarshal(evalOut.Bytes(), &er); err != nil {
+			t.Fatalf("unmarshal eval json: %v", err)
+		}
+		if !er.Passed || len(er.Violations) != 0 || len(er.WaivedViolations) != 1 {
+			t.Errorf("unexpected eval result with active waiver: %+v", er)
+		}
+
+		// backtest
+		var btOut, btErr bytes.Buffer
+		if code := Execute(ctx, []string{
+			"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--exceptions", activeExcPath, "--format", "json",
+		}, &btOut, &btErr); code != ExitOK {
+			t.Fatalf("backtest expected ExitOK, got %d; stderr: %s", code, btErr.String())
+		}
+		var br model.BlastRadiusReport
+		if err := json.Unmarshal(btOut.Bytes(), &br); err != nil {
+			t.Fatalf("unmarshal backtest json: %v", err)
+		}
+		if br.BlockedPlansCount != 0 || br.WaivedViolationsCount != 1 {
+			t.Errorf("unexpected backtest report with active waiver: %+v", br)
+		}
+
+		// remediate
+		var remOut, remErr bytes.Buffer
+		if code := Execute(ctx, []string{
+			"remediate", "--policy", policyPath, "--plan", planPath, "--tf-dir", tfDir, "--exceptions", activeExcPath, "--format", "json",
+		}, &remOut, &remErr); code != ExitOK {
+			t.Fatalf("remediate expected ExitOK, got %d; stderr: %s", code, remErr.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(remOut.Bytes(), &patches); err != nil {
+			t.Fatalf("unmarshal remediate json: %v\nout: %s", err, remOut.String())
+		}
+		if len(patches) != 0 {
+			t.Errorf("expected 0 patches when violation is actively waived, got %d", len(patches))
+		}
+	})
+
+	t.Run("ExpiredWaiver_EvalBacktestFail_RemediateGeneratesPatch", func(t *testing.T) {
+		// eval
+		var evalOut, evalErr bytes.Buffer
+		if code := Execute(ctx, []string{
+			"eval", "--policy", policyPath, "--plan", planPath, "--exceptions", expiredExcPath, "--format", "json",
+		}, &evalOut, &evalErr); code != ExitViolation {
+			t.Fatalf("eval expected ExitViolation (1), got %d; stderr: %s", code, evalErr.String())
+		}
+		var er model.EvalResult
+		if err := json.Unmarshal(evalOut.Bytes(), &er); err != nil {
+			t.Fatalf("unmarshal eval json: %v", err)
+		}
+		if er.Passed || len(er.Violations) != 1 || er.Violations[0].Waiver == nil || er.Violations[0].Waiver.Status != model.WaiverStatusExpired {
+			t.Errorf("unexpected eval result with expired waiver: %+v", er)
+		}
+
+		// backtest
+		var btOut, btErr bytes.Buffer
+		if code := Execute(ctx, []string{
+			"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--exceptions", expiredExcPath, "--format", "json",
+		}, &btOut, &btErr); code != ExitViolation {
+			t.Fatalf("backtest expected ExitViolation (1), got %d; stderr: %s", code, btErr.String())
+		}
+		var br model.BlastRadiusReport
+		if err := json.Unmarshal(btOut.Bytes(), &br); err != nil {
+			t.Fatalf("unmarshal backtest json: %v", err)
+		}
+		if br.BlockedPlansCount != 1 {
+			t.Errorf("expected BlockedPlansCount=1 with expired waiver, got %d", br.BlockedPlansCount)
+		}
+
+		// remediate
+		var remOut, remErr bytes.Buffer
+		if code := Execute(ctx, []string{
+			"remediate", "--policy", policyPath, "--plan", planPath, "--tf-dir", tfDir, "--exceptions", expiredExcPath, "--format", "json",
+		}, &remOut, &remErr); code != ExitOK {
+			t.Fatalf("remediate expected ExitOK, got %d; stderr: %s", code, remErr.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(remOut.Bytes(), &patches); err != nil {
+			t.Fatalf("unmarshal remediate json: %v", err)
+		}
+		if len(patches) != 1 {
+			t.Errorf("expected 1 patch for expired waiver, got %d", len(patches))
+		}
+	})
+}
+
+func TestCLI_SeverityRank_FailClosedUnknownOrEmpty(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	regoPolicy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.name == "empty_sev"
+	violation := {
+		"rule_id": "CUSTOM-EMPTY-001",
+		"severity": "",
+		"message": "empty severity must fail closed",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.name == "typo_sev"
+	violation := {
+		"rule_id": "CUSTOM-TYPO-001",
+		"severity": "CRITCAL",
+		"message": "typo severity must fail closed",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	policyPath := filepath.Join(tmpDir, "fail_closed.rego")
+	if err := os.WriteFile(policyPath, []byte(regoPolicy), 0o600); err != nil {
+		t.Fatalf("write fail_closed.rego: %v", err)
+	}
+
+	planJSON := `{
+  "format_version": "1.2",
+  "terraform_version": "1.8.0",
+  "resource_changes": [
+    {
+      "address": "aws_s3_bucket.empty_sev",
+      "mode": "managed",
+      "type": "aws_s3_bucket",
+      "name": "empty_sev",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {"actions": ["create"], "before": null, "after": {"bucket": "a"}}
+    },
+    {
+      "address": "aws_s3_bucket.typo_sev",
+      "mode": "managed",
+      "type": "aws_s3_bucket",
+      "name": "typo_sev",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {"actions": ["create"], "before": null, "after": {"bucket": "b"}}
+    }
+  ]
+}`
+	planPath := filepath.Join(tmpDir, "plan.json")
+	if err := os.WriteFile(planPath, []byte(planJSON), 0o600); err != nil {
+		t.Fatalf("write plan.json: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(ctx, []string{
+		"eval",
+		"--policy", policyPath,
+		"--plan", planPath,
+		"--fail-on-severity", "CRITICAL",
+		"--format", "json",
+	}, &stdout, &stderr)
+	if code != ExitViolation {
+		t.Fatalf("expected ExitViolation (%d) for unknown/empty Rego severity at CRITICAL threshold, got %d; stderr: %s; stdout: %s",
+			ExitViolation, code, stderr.String(), stdout.String())
+	}
+}
+
+func TestCLI_InvalidSeverityAndExceptionsFlags_ReturnExitError2(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	planPath := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+	plansDir := filepath.Join("..", "..", "testdata", "plans")
+	tfDir := filepath.Join("..", "..", "testdata", "repos", "payments-aws")
+
+	tmpDir := t.TempDir()
+	badYAML := filepath.Join(tmpDir, "bad.yaml")
+	if err := os.WriteFile(badYAML, []byte("exceptions:\n  - rule_id: R1\n    resource_address: aws_s3_bucket.a\n    expire: \"2027-01-01\"\n"), 0o600); err != nil {
+		t.Fatalf("write bad.yaml: %v", err)
+	}
+	missingYAML := filepath.Join(tmpDir, "nonexistent.yaml")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "Eval_InvalidSeverity", args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--fail-on-severity", "INVALID"}},
+		{name: "Eval_EmptySeverity", args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--fail-on-severity", ""}},
+		{name: "Eval_EmptyExceptions", args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--exceptions", ""}},
+		{name: "Eval_MissingExceptions", args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--exceptions", missingYAML}},
+		{name: "Eval_UnknownKeyExceptions", args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--exceptions", badYAML}},
+		{name: "Backtest_InvalidSeverity", args: []string{"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--fail-on-severity", "INVALID"}},
+		{name: "Backtest_EmptySeverity", args: []string{"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--fail-on-severity", ""}},
+		{name: "Backtest_EmptyExceptions", args: []string{"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--exceptions", ""}},
+		{name: "Backtest_MissingExceptions", args: []string{"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--exceptions", missingYAML}},
+		{name: "Backtest_UnknownKeyExceptions", args: []string{"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--exceptions", badYAML}},
+		{name: "Remediate_EmptyExceptions", args: []string{"remediate", "--policy", policyPath, "--plan", planPath, "--tf-dir", tfDir, "--exceptions", ""}},
+		{name: "Remediate_MissingExceptions", args: []string{"remediate", "--policy", policyPath, "--plan", planPath, "--tf-dir", tfDir, "--exceptions", missingYAML}},
+		{name: "Remediate_UnknownKeyExceptions", args: []string{"remediate", "--policy", policyPath, "--plan", planPath, "--tf-dir", tfDir, "--exceptions", badYAML}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, tc.args, &stdout, &stderr)
+			if code != ExitError {
+				t.Errorf("%s: expected ExitError (%d), got %d; stderr: %s", tc.name, ExitError, code, stderr.String())
+			}
+			if stderr.Len() == 0 {
+				t.Errorf("%s: expected non-empty stderr", tc.name)
+			}
+		})
+	}
+}

@@ -161,12 +161,14 @@ func newVerifyCmd(stdout, stderr io.Writer) *cobra.Command {
 
 func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 	var (
-		policyPaths []string
-		packNames   []string
-		planPath    string
-		repoName    string
-		format      string
-		includeNoOp bool
+		policyPaths    []string
+		packNames      []string
+		planPath       string
+		repoName       string
+		format         string
+		includeNoOp    bool
+		failOnSeverity string
+		exceptionsPath string
 	)
 
 	cmd := &cobra.Command{
@@ -178,6 +180,14 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
+			}
+			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
+			if err != nil {
+				return err
+			}
+			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
+			if err != nil {
+				return err
 			}
 			if strings.TrimSpace(planPath) == "" {
 				return fmt.Errorf("--plan is required")
@@ -195,7 +205,10 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("parsing plan file: %w", err)
 			}
 
-			ev := engine.NewEvaluator()
+			ev := engine.NewEvaluator(
+				engine.WithFailOnSeverity(threshold),
+				engine.WithExceptions(excSet),
+			)
 			res, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
 			if err != nil {
 				return fmt.Errorf("evaluating plan: %w", err)
@@ -220,6 +233,8 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem)")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans")
+	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
+	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
 	_ = cmd.MarkFlagRequired("plan")
 
 	return cmd
@@ -227,12 +242,14 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 
 func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
 	var (
-		policyPaths []string
-		packNames   []string
-		plansDir    string
-		concurrency int
-		format      string
-		includeNoOp bool
+		policyPaths    []string
+		packNames      []string
+		plansDir       string
+		concurrency    int
+		format         string
+		includeNoOp    bool
+		failOnSeverity string
+		exceptionsPath string
 	)
 
 	cmd := &cobra.Command{
@@ -245,12 +262,22 @@ func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
 			}
+			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
+			if err != nil {
+				return err
+			}
+			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
+			if err != nil {
+				return err
+			}
 			if strings.TrimSpace(plansDir) == "" {
 				return fmt.Errorf("--plans-dir is required")
 			}
 
 			opts := []backtest.Option{
 				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(includeNoOp))),
+				backtest.WithFailOnSeverity(threshold),
+				backtest.WithExceptions(excSet),
 			}
 			if concurrency > 0 {
 				opts = append(opts, backtest.WithConcurrency(concurrency))
@@ -286,6 +313,8 @@ func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Worker pool concurrency (defaults to runtime.NumCPU())")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when loading historical plans")
+	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to count a plan as blocked and fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
+	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
 	_ = cmd.MarkFlagRequired("plans-dir")
 
 	return cmd
@@ -302,6 +331,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 		writeFlag      bool
 		includeSkipped bool
 		includeNoOp    bool
+		exceptionsPath string
 		format         string
 	)
 
@@ -314,6 +344,10 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
+			}
+			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
+			if err != nil {
+				return err
 			}
 			if strings.TrimSpace(planPath) == "" {
 				return fmt.Errorf("--plan is required")
@@ -334,7 +368,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("parsing plan file: %w", err)
 			}
 
-			ev := engine.NewEvaluator()
+			ev := engine.NewEvaluator(engine.WithExceptions(excSet))
 			evalRes, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
 			if err != nil {
 				return fmt.Errorf("evaluating plan: %w", err)
@@ -374,6 +408,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().BoolVar(&writeFlag, "write", false, "Write patched HCL changes back to .tf files in-place")
 	cmd.Flags().BoolVar(&includeSkipped, "include-skipped", false, "Include skipped/manual-review diagnostics and summary envelope in --format json output")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans for remediation")
+	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file (excludes active-waived violations from patching)")
 	cmd.Flags().StringVar(&format, "format", report.FormatMarkdown, "Output format (table|json|markdown|sarif)")
 	_ = cmd.MarkFlagRequired("plan")
 	_ = cmd.MarkFlagRequired("tf-dir")
@@ -576,6 +611,20 @@ func newServeCmd(stdout, _ io.Writer) *cobra.Command {
 	cmd.Flags().BoolVar(&allowWrite, "allow-write", false, "Allow POST /api/apply with write=true to mutate .tf files on disk")
 
 	return cmd
+}
+
+func loadOptionalExceptions(cmd *cobra.Command, exceptionsPath string) (*policy.ExceptionSet, error) {
+	if !cmd.Flags().Changed("exceptions") && strings.TrimSpace(exceptionsPath) == "" {
+		return nil, nil
+	}
+	if strings.TrimSpace(exceptionsPath) == "" {
+		return nil, fmt.Errorf("--exceptions path cannot be empty")
+	}
+	excSet, err := policy.LoadExceptionsFile(exceptionsPath)
+	if err != nil {
+		return nil, fmt.Errorf("loading exceptions: %w", err)
+	}
+	return excSet, nil
 }
 
 func writeOutput(w io.Writer, out string) {
