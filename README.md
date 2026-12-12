@@ -25,7 +25,7 @@ Platform and security engineering teams suffer from **"Audit-to-Enforce Paralysi
 | **`tf-sim backtest`** | **Simulate Blast Radius** | Evaluates candidate policies concurrently across a historical corpus of `terraform plan -json` snapshots—answering in milliseconds which exact repos, plans, and cloud resources would break if enforced today (pass `--include-no-op` to also evaluate unchanged `no-op` resources). |
 | **`tf-sim eval`** | **Enforce in CI/CD** | Streams single `terraform plan -json` artifacts in $O(1)$ bounded memory (skipping massive `prior_state` / `configuration` blobs) and evaluates `resource_changes` deterministically (pass `--include-no-op` to opt into evaluating unchanged `no-op` resources). |
 | **`tf-sim remediate`** | **Auto-Patch HCL** | Maps policy violations back to source `.tf` files, mutates the HCL AST in-place via `hclwrite` (preserving comments and formatting), and generates unified Git diffs (`.patch`) for automated GitOps PRs (pass `--include-no-op` for parity with `eval --include-no-op`). |
-| **`tf-sim scrub`** | **Client-Side Plan Sanitizer** | Streams a `terraform show -json` plan (`--plan`, `--out`, `--redact-key`, `--pretty`), stripping `prior_state`/`configuration` bloat and redacting sensitive attributes before sharing or central evaluation. |
+| **`tf-sim scrub`** | **Client-Side Plan Sanitizer** | Streams a `terraform show -json` plan (`--plan`, `--out`, `--redact-key`, `--pretty`), stripping `prior_state`/`configuration` bloat and redacting sensitive attributes while preserving structural `change.after_unknown` boolean masks alongside scrubbed `before`/`after` attributes before sharing or central evaluation. |
 | **`tf-sim packs`** | **Starter Policy Packs** | Lists bundled multi-cloud starter policy packs (`aws`, `azure`, `gcp`) usable via `--pack` across `verify`, `backtest`, `eval`, and `remediate`. |
 | **`tf-sim version`** | **Build Metadata** | Prints `tf-sim` release version, Git commit, build timestamp, Go version, and OS/architecture platform (`--format table\|json`, or `--version` / `-v`). |
 | **`tf-sim serve` / `ui`** | **Interactive Web Workbench** | Launches a zero-dependency (`//go:embed`) local-first web control plane (`http://127.0.0.1:8080`) for interactive multi-repo blast-radius inspection, browser file uploads (`plan.json`, `.rego`, `schema.json`, `.tf`), live Rego AST & schema verification, and surgical HCL patch review. |
@@ -442,7 +442,18 @@ workflows:
 
 ## Policy Contract & Remediation Metadata
 
-Policies evaluated by `tf-sim` use standard Rego v1 syntax (`import rego.v1`) and emit structured `deny` or `violation` objects. Including an optional `remediation` block unlocks automatic HCL AST patching via `tf-sim remediate`:
+Policies evaluated by `tf-sim` use standard Rego v1 syntax (`import rego.v1`) and emit structured `deny` or `violation` objects. Including an optional `remediation` block unlocks automatic HCL AST patching via `tf-sim remediate`.
+
+### Dual-Envelope Resource Change Contract (`input.resource_changes`)
+
+For full interoperability between raw Terraform/OpenTofu plan JSON policies and `model.ResourceChange` shorthand, `tf-sim` exposes each resource change under both top-level fields and a nested `change` envelope:
+
+- **Identity & metadata:** `rc.address`, `rc.module_address`, `rc.type`, `rc.name`, `rc.provider_name`
+- **Actions:** `rc.actions` / `rc.change.actions`
+- **Resolved state:** `rc.before` / `rc.change.before`, `rc.after` / `rc.change.after`
+- **Computed-at-apply mask:** `rc.after_unknown` / `rc.change.after_unknown` (structural boolean/container mask preserved by `tf-sim scrub` and statically schema-checked under both envelopes by `tf-sim verify`)
+
+When Terraform/OpenTofu defers a computed attribute (such as a newly created KMS key ARN or provider-generated ID) until apply time, it omits the attribute from `after` and marks it `true` in `after_unknown`. Policies can inspect `rc.change.after_unknown.<attr> == true` (or `rc.after_unknown.<attr> == true`), and `tf-sim verify` validates every referenced path against the provider schema to prevent silent fail-open typos:
 
 ```rego
 package tfsim
@@ -468,6 +479,15 @@ deny contains violation if {
             "description": "Set https_traffic_only_enabled = true"
         }
     }
+}
+
+# Example: exempting or handling attributes computed at apply time via after_unknown
+has_computed_kms_key(rc) if {
+    rc.type == "aws_s3_bucket"
+    some ssec in rc.change.after_unknown.server_side_encryption_configuration
+    some rule in ssec.rule
+    some def in rule.apply_server_side_encryption_by_default
+    def.kms_master_key_id == true
 }
 ```
 

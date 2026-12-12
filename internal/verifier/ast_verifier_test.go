@@ -1669,3 +1669,180 @@ func TestVerifyPoliciesWithFixtures_ErrorCases(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyPolicy_AfterUnknown_ValidSchemaPaths(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	content := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.after_unknown.bucket == true
+	some ssec in rc.change.after_unknown.server_side_encryption_configuration
+	some r in ssec.rule
+	r.bucket_key_enabled == true
+	rc.change.after_unknown.tags.Environment == true
+	au := rc.change.after_unknown
+	au.bucket_prefix == true
+	violation := {
+		"rule_id": "AU-VALID-AWS",
+		"severity": "LOW",
+		"message": "valid aws after_unknown refs",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.change.after_unknown.https_traffic_only_enabled == true
+	violation := {
+		"rule_id": "AU-VALID-AZURE",
+		"severity": "LOW",
+		"message": "valid azure after_unknown attr",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.change.after_unknown == true
+	violation := {
+		"rule_id": "AU-VALID-ROOT",
+		"severity": "LOW",
+		"message": "valid root after_unknown bool",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	policyPath := filepath.Join(t.TempDir(), "valid_after_unknown.rego")
+	if err := os.WriteFile(policyPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("failed to write temp policy: %v", err)
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicy(ctx, policyPath, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicy returned unexpected error: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Errorf("expected Valid == true with 0 diagnostics, got Valid=%v diagnostics=%+v", res.Valid, res.Diagnostics)
+	}
+}
+
+func TestVerifyPolicy_AfterUnknown_CatchesFailOpenTypos(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	content := `package tfsim
+
+import rego.v1
+
+check_unknown(rc) if {
+	rc.change.after_unknown.helper_typo == true
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.change.after_unknown.https_only_enabled == true
+	violation := {
+		"rule_id": "AU-TYPO-AZURE",
+		"severity": "HIGH",
+		"message": "typo on azure",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.after_unknown.invalid_attr == true
+	some ssec in rc.change.after_unknown.server_side_encryption_configuration
+	ssec.invalid_rule
+	au := rc.change.after_unknown
+	au.typo == true
+	rc.change.after_unknown.bucket.sub == true
+	check_unknown(rc)
+	violation := {
+		"rule_id": "AU-TYPO-AWS",
+		"severity": "HIGH",
+		"message": "typos on aws",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	policyPath := filepath.Join(t.TempDir(), "typo_after_unknown.rego")
+	if err := os.WriteFile(policyPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("failed to write temp policy: %v", err)
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicy(ctx, policyPath, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicy returned unexpected error: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for typos under after_unknown, got true")
+	}
+
+	expectedTypos := []struct {
+		resourceType string
+		invalidPath  string
+		line         int
+	}{
+		{resourceType: "azurerm_storage_account", invalidPath: "https_only_enabled", line: 12},
+		{resourceType: "aws_s3_bucket", invalidPath: "invalid_attr", line: 26},
+		{resourceType: "aws_s3_bucket", invalidPath: "invalid_rule", line: 28},
+		{resourceType: "aws_s3_bucket", invalidPath: "typo", line: 30},
+		{resourceType: "aws_s3_bucket", invalidPath: "bucket", line: 31},
+		{resourceType: "aws_s3_bucket", invalidPath: "helper_typo", line: 6},
+	}
+
+	for _, exp := range expectedTypos {
+		var matched bool
+		for _, diag := range res.Diagnostics {
+			if diag.ResourceType == exp.resourceType && diag.InvalidPath == exp.invalidPath {
+				matched = true
+				if diag.Severity != "ERROR" {
+					t.Errorf("expected Severity == ERROR for %s.%s, got %q", exp.resourceType, exp.invalidPath, diag.Severity)
+				}
+				if diag.Line != exp.line {
+					t.Errorf("expected Line == %d for %s.%s, got %d", exp.line, exp.resourceType, exp.invalidPath, diag.Line)
+				}
+			}
+		}
+		if !matched {
+			t.Errorf("missing expected diagnostic for %s invalidPath=%q (line %d); diagnostics: %+v", exp.resourceType, exp.invalidPath, exp.line, res.Diagnostics)
+		}
+	}
+}

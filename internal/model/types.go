@@ -7,14 +7,15 @@ import (
 
 // ResourceChange represents a single cloud-agnostic resource mutation extracted from a Terraform plan.
 type ResourceChange struct {
-	Address       string         `json:"address"`        // e.g., "module.db.aws_s3_bucket.logs"
-	ModuleAddress string         `json:"module_address"` // e.g., "module.db"
-	Type          string         `json:"type"`           // e.g., "aws_s3_bucket", "azurerm_storage_account", "google_storage_bucket"
-	Name          string         `json:"name"`           // e.g., "logs"
-	ProviderName  string         `json:"provider_name"`  // e.g., "registry.terraform.io/hashicorp/aws"
-	Actions       []string       `json:"actions"`        // e.g., ["create"], ["update"], ["delete"]
-	Before        map[string]any `json:"before"`         // Resolved attributes prior to change
-	After         map[string]any `json:"after"`          // Resolved attributes after change
+	Address       string         `json:"address"`                 // e.g., "module.db.aws_s3_bucket.logs"
+	ModuleAddress string         `json:"module_address"`          // e.g., "module.db"
+	Type          string         `json:"type"`                    // e.g., "aws_s3_bucket", "azurerm_storage_account", "google_storage_bucket"
+	Name          string         `json:"name"`                    // e.g., "logs"
+	ProviderName  string         `json:"provider_name"`           // e.g., "registry.terraform.io/hashicorp/aws"
+	Actions       []string       `json:"actions"`                 // e.g., ["create"], ["update"], ["delete"]
+	Before        map[string]any `json:"before"`                  // Resolved attributes prior to change
+	After         map[string]any `json:"after"`                   // Resolved attributes after change
+	AfterUnknown  any            `json:"after_unknown,omitempty"` // Structural unknown-value mask (map[string]any, []any, bool, or nil)
 }
 
 // PlanSnapshot represents metadata + extracted resource changes for a single Terraform plan execution.

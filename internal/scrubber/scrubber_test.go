@@ -131,7 +131,6 @@ func TestScrubStream_StripsChangeSideChannels(t *testing.T) {
 		"identity-before-secret",
 		"identity-after-secret",
 		"generated_config",
-		"after_unknown",
 		"before_sensitive",
 		"after_sensitive",
 		"replace_paths",
@@ -153,13 +152,16 @@ func TestScrubStream_StripsChangeSideChannels(t *testing.T) {
 		t.Fatalf("expected 1 resource change, got %d", len(root.ResourceChanges))
 	}
 	ch := root.ResourceChanges[0].Change
-	if len(ch) != 3 {
-		t.Fatalf("expected change to have exactly 3 keys (actions, before, after), got %d: %v", len(ch), ch)
+	if len(ch) != 4 {
+		t.Fatalf("expected change to have exactly 4 keys (actions, before, after, after_unknown), got %d: %v", len(ch), ch)
 	}
-	for _, k := range []string{"actions", "before", "after"} {
+	for _, k := range []string{"actions", "before", "after", "after_unknown"} {
 		if _, ok := ch[k]; !ok {
 			t.Errorf("expected change key %q", k)
 		}
+	}
+	if !reflect.DeepEqual(ch["after_unknown"], map[string]any{"id": true}) {
+		t.Errorf("expected after_unknown == map[id:true], got %#v", ch["after_unknown"])
 	}
 }
 
@@ -1238,5 +1240,269 @@ func TestScrubStream_M4_CamelCaseKeysAndHardening(t *testing.T) {
 	}
 	if after["enableKeyRotation"] != true || after["httpTokens"] != "required" || after["manageMasterUserPassword"] != true {
 		t.Errorf("expected camelCase structural attributes preserved, got %v", after)
+	}
+}
+
+func TestScrubStream_AfterUnknown_PreservesBooleansUnderSensitiveAndCustomKeys(t *testing.T) {
+	ctx := context.Background()
+	input := `{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [
+    {
+      "address": "example_resource.au_sensitive",
+      "mode": "managed",
+      "type": "example_resource",
+      "name": "au_sensitive",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {"name": "public-name"},
+        "after_sensitive": {"password": true},
+        "after_unknown": {
+          "id": true,
+          "password": true,
+          "client_secret": false,
+          "custom_flag": true,
+          "nested": [{"api_token": true}]
+        }
+      }
+    }
+  ]
+}`
+
+	s := scrubber.NewScrubber(scrubber.WithRedactKeys("custom_flag"))
+	var out1 bytes.Buffer
+	summary, err := s.ScrubStream(ctx, strings.NewReader(input), &out1)
+	if err != nil {
+		t.Fatalf("ScrubStream failed: %v", err)
+	}
+
+	if summary.RedactedByMaskCount != 0 || summary.RedactedByKeyCount != 0 || summary.RedactedByValueCount != 0 || summary.TotalRedactedLeaves != 0 {
+		t.Errorf("expected 0 redactions when only after_unknown has sensitive key names, got %+v", summary)
+	}
+
+	if strings.Contains(out1.String(), scrubber.RedactedPlaceholder) {
+		t.Errorf("after_unknown booleans must never be replaced with [REDACTED]: %s", out1.String())
+	}
+
+	var root struct {
+		ResourceChanges []struct {
+			Change struct {
+				AfterUnknown any `json:"after_unknown"`
+			} `json:"change"`
+		} `json:"resource_changes"`
+	}
+	if err := json.Unmarshal(out1.Bytes(), &root); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	expected := map[string]any{
+		"id":            true,
+		"password":      true,
+		"client_secret": false,
+		"custom_flag":   true,
+		"nested": []any{
+			map[string]any{"api_token": true},
+		},
+	}
+	if !reflect.DeepEqual(root.ResourceChanges[0].Change.AfterUnknown, expected) {
+		t.Errorf("after_unknown mismatch:\ngot:  %#v\nwant: %#v", root.ResourceChanges[0].Change.AfterUnknown, expected)
+	}
+
+	// Idempotency: scrubbing the scrubbed output again produces identical JSON bytes.
+	var out2 bytes.Buffer
+	if _, err := s.ScrubStream(ctx, bytes.NewReader(out1.Bytes()), &out2); err != nil {
+		t.Fatalf("second ScrubStream failed: %v", err)
+	}
+	if out1.String() != out2.String() {
+		t.Errorf("expected idempotent scrub output:\nfirst:  %s\nsecond: %s", out1.String(), out2.String())
+	}
+}
+
+func TestScrubStream_AfterUnknown_RootBoolEmptyMapAndOmitNil(t *testing.T) {
+	ctx := context.Background()
+	input := `{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [
+    {
+      "address": "ex.true",
+      "mode": "managed",
+      "type": "ex",
+      "name": "true",
+      "change": {"actions": ["create"], "before": null, "after": null, "after_unknown": true}
+    },
+    {
+      "address": "ex.false",
+      "mode": "managed",
+      "type": "ex",
+      "name": "false",
+      "change": {"actions": ["delete"], "before": {"a": "b"}, "after": null, "after_unknown": false}
+    },
+    {
+      "address": "ex.empty",
+      "mode": "managed",
+      "type": "ex",
+      "name": "empty",
+      "change": {"actions": ["update"], "before": {"a": "b"}, "after": {"a": "c"}, "after_unknown": {}}
+    },
+    {
+      "address": "ex.null",
+      "mode": "managed",
+      "type": "ex",
+      "name": "null",
+      "change": {"actions": ["create"], "before": null, "after": {"a": "b"}, "after_unknown": null}
+    },
+    {
+      "address": "ex.omitted",
+      "mode": "managed",
+      "type": "ex",
+      "name": "omitted",
+      "change": {"actions": ["create"], "before": null, "after": {"a": "b"}}
+    }
+  ]
+}`
+
+	s := scrubber.NewScrubber()
+	var out bytes.Buffer
+	if _, err := s.ScrubStream(ctx, strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ScrubStream failed: %v", err)
+	}
+
+	var root struct {
+		ResourceChanges []struct {
+			Address string         `json:"address"`
+			Change  map[string]any `json:"change"`
+		} `json:"resource_changes"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &root); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if len(root.ResourceChanges) != 5 {
+		t.Fatalf("expected 5 resource changes, got %d", len(root.ResourceChanges))
+	}
+
+	if v, ok := root.ResourceChanges[0].Change["after_unknown"].(bool); !ok || !v {
+		t.Errorf("ex.true: expected after_unknown == true, got %#v", root.ResourceChanges[0].Change["after_unknown"])
+	}
+	if v, ok := root.ResourceChanges[1].Change["after_unknown"].(bool); !ok || v {
+		t.Errorf("ex.false: expected after_unknown == false, got %#v", root.ResourceChanges[1].Change["after_unknown"])
+	}
+	if !reflect.DeepEqual(root.ResourceChanges[2].Change["after_unknown"], map[string]any{}) {
+		t.Errorf("ex.empty: expected after_unknown == {}, got %#v", root.ResourceChanges[2].Change["after_unknown"])
+	}
+	if _, exists := root.ResourceChanges[3].Change["after_unknown"]; exists {
+		t.Errorf("ex.null: expected after_unknown key to be omitted, got %#v", root.ResourceChanges[3].Change["after_unknown"])
+	}
+	if _, exists := root.ResourceChanges[4].Change["after_unknown"]; exists {
+		t.Errorf("ex.omitted: expected after_unknown key to be omitted, got %#v", root.ResourceChanges[4].Change["after_unknown"])
+	}
+}
+
+func TestScrubStream_And_ScrubFile_AfterUnknown_RejectsNonBooleanWithoutLeaking(t *testing.T) {
+	ctx := context.Background()
+	s := scrubber.NewScrubber()
+
+	cases := []struct {
+		name         string
+		afterUnknown string
+		secret       string
+	}{
+		{
+			name:         "RootString",
+			afterUnknown: `"sk_live_secret_token_12345"`,
+			secret:       "sk_live_secret_token_12345",
+		},
+		{
+			name:         "MapString",
+			afterUnknown: `{"password":"super-secret-pw-999"}`,
+			secret:       "super-secret-pw-999",
+		},
+		{
+			name:         "NestedArrayString",
+			afterUnknown: `{"nested":["ghp_secret_abc_123"]}`,
+			secret:       "ghp_secret_abc_123",
+		},
+		{
+			name:         "MapNumber",
+			afterUnknown: `{"pin":9876}`,
+			secret:       "9876",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			planJSON := `{"format_version":"1.2","terraform_version":"1.9.0","resource_changes":[{"address":"ex.bad","mode":"managed","type":"ex","name":"bad","change":{"actions":["create"],"before":null,"after":{},"after_unknown":` + tc.afterUnknown + `}}]}`
+
+			var out bytes.Buffer
+			_, err := s.ScrubStream(ctx, strings.NewReader(planJSON), &out)
+			if err == nil {
+				t.Fatalf("ScrubStream expected error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), "invalid non-boolean value type") {
+				t.Errorf("expected error containing 'invalid non-boolean value type', got: %v", err)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("error message leaked secret %q: %v", tc.secret, err)
+			}
+			if strings.Contains(out.String(), tc.secret) {
+				t.Errorf("output buffer leaked secret %q: %s", tc.secret, out.String())
+			}
+
+			// Also verify ScrubFile fails closed and leaves no output/temp files.
+			tmpDir := t.TempDir()
+			inPath := filepath.Join(tmpDir, "in.json")
+			outPath := filepath.Join(tmpDir, "out.json")
+			if wErr := os.WriteFile(inPath, []byte(planJSON), 0o600); wErr != nil {
+				t.Fatalf("write in.json failed: %v", wErr)
+			}
+
+			_, fErr := s.ScrubFile(ctx, inPath, outPath)
+			if fErr == nil {
+				t.Fatalf("ScrubFile expected error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(fErr.Error(), "invalid non-boolean value type") {
+				t.Errorf("ScrubFile expected error containing 'invalid non-boolean value type', got: %v", fErr)
+			}
+			if strings.Contains(fErr.Error(), tc.secret) {
+				t.Errorf("ScrubFile error message leaked secret %q: %v", tc.secret, fErr)
+			}
+
+			entries, rdErr := os.ReadDir(tmpDir)
+			if rdErr != nil {
+				t.Fatalf("ReadDir failed: %v", rdErr)
+			}
+			for _, e := range entries {
+				if e.Name() != "in.json" {
+					t.Errorf("ScrubFile left unexpected file %q on disk after failure", e.Name())
+				}
+			}
+		})
+	}
+}
+
+func TestScrubStream_AfterUnknown_MaxRecursionDepth(t *testing.T) {
+	ctx := context.Background()
+	s := scrubber.NewScrubber()
+
+	const depth = 600
+	var b strings.Builder
+	b.WriteString(`{"format_version":"1.2","resource_changes":[{"address":"ex.deep","mode":"managed","type":"ex","name":"deep","change":{"actions":["create"],"before":null,"after":{},"after_unknown":`)
+	for i := 0; i < depth; i++ {
+		b.WriteString(`{"a":`)
+	}
+	b.WriteString(`true`)
+	for i := 0; i < depth; i++ {
+		b.WriteString(`}`)
+	}
+	b.WriteString(`}}]}`)
+
+	var out bytes.Buffer
+	_, err := s.ScrubStream(ctx, strings.NewReader(b.String()), &out)
+	if err == nil {
+		t.Fatal("expected error for after_unknown exceeding max recursion depth, got nil")
+	}
+	if !strings.Contains(err.Error(), "maximum JSON nesting depth") {
+		t.Errorf("expected error containing 'maximum JSON nesting depth', got: %v", err)
 	}
 }

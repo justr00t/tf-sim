@@ -77,6 +77,7 @@ type rawChange struct {
 	Actions         []string `json:"actions"`
 	Before          any      `json:"before"`
 	After           any      `json:"after"`
+	AfterUnknown    any      `json:"after_unknown"`
 	BeforeSensitive any      `json:"before_sensitive"`
 	AfterSensitive  any      `json:"after_sensitive"`
 }
@@ -96,9 +97,10 @@ type scrubbedResourceChange struct {
 }
 
 type scrubbedChange struct {
-	Actions []string `json:"actions,omitempty"`
-	Before  any      `json:"before"`
-	After   any      `json:"after"`
+	Actions      []string `json:"actions,omitempty"`
+	Before       any      `json:"before"`
+	After        any      `json:"after"`
+	AfterUnknown any      `json:"after_unknown,omitempty"`
 }
 
 // ScrubStream reads a raw Terraform/OpenTofu plan JSON stream from r and writes the
@@ -339,10 +341,15 @@ func (s *Scrubber) ScrubStream(ctx context.Context, r io.Reader, w io.Writer) (*
 					if err != nil {
 						return nil, fmt.Errorf("scrub change.after for %q: %w", rawRC.Address, err)
 					}
+					scrubbedAfterUnknown, err := scrubAfterUnknown(rawRC.Change.AfterUnknown)
+					if err != nil {
+						return nil, fmt.Errorf("scrub change.after_unknown for %q: %w", rawRC.Address, err)
+					}
 					scrubbedRC.Change = &scrubbedChange{
-						Actions: rawRC.Change.Actions,
-						Before:  scrubbedBefore,
-						After:   scrubbedAfter,
+						Actions:      rawRC.Change.Actions,
+						Before:       scrubbedBefore,
+						After:        scrubbedAfter,
+						AfterUnknown: scrubbedAfterUnknown,
 					}
 				}
 

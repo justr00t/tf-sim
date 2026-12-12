@@ -117,3 +117,49 @@ func walkValue(
 		return v, nil
 	}
 }
+
+func scrubAfterUnknown(val any) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	return walkAfterUnknown(val, 0)
+}
+
+func walkAfterUnknown(val any, depth int) (any, error) {
+	if depth > maxRecursionDepth {
+		return nil, fmt.Errorf("maximum JSON nesting depth (%d) exceeded", maxRecursionDepth)
+	}
+
+	switch v := val.(type) {
+	case nil:
+		return nil, nil
+
+	case bool:
+		return v, nil
+
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, child := range v {
+			sanitized, err := walkAfterUnknown(child, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = sanitized
+		}
+		return out, nil
+
+	case []any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			sanitized, err := walkAfterUnknown(elem, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = sanitized
+		}
+		return out, nil
+
+	default:
+		return nil, fmt.Errorf("invalid non-boolean value type %T in change.after_unknown", val)
+	}
+}

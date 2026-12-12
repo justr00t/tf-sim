@@ -34,6 +34,7 @@ Enterprise security and platform engineering teams suffer from **"Audit-to-Enfor
    - `provider_name` (e.g., `registry.terraform.io/hashicorp/aws`)
    - `change.actions` (`["create"]`, `["update"]`, `["delete"]`, `["no-op"]`)
    - `change.before` / `change.after` (`map[string]any` representing resolved resource state)
+   - `change.after_unknown` (`map[string]any`, `[]any`, `bool`, or `nil` structural mask indicating attributes whose values are computed at apply time)
 2. **Universal Provider Schema Validation (`terraform providers schema -json`):**
    Terraform providers export machine-readable JSON schemas defining every valid resource type, attribute name, nested block, and data type. `tf-sim` loads these schema files dynamically to validate Rego AST attribute references across any provider.
 3. **Universal HCL AST Mutation (`hashicorp/hcl/v2/hclwrite`):**
@@ -170,14 +171,15 @@ import "context"
 
 // ResourceChange represents a single cloud-agnostic resource mutation extracted from a Terraform plan.
 type ResourceChange struct {
-	Address       string         `json:"address"`        // e.g., "module.db.aws_s3_bucket.logs"
-	ModuleAddress string         `json:"module_address"` // e.g., "module.db"
-	Type          string         `json:"type"`           // e.g., "aws_s3_bucket", "azurerm_storage_account", "google_storage_bucket"
-	Name          string         `json:"name"`           // e.g., "logs"
-	ProviderName  string         `json:"provider_name"`  // e.g., "registry.terraform.io/hashicorp/aws"
-	Actions       []string       `json:"actions"`        // e.g., ["create"], ["update"]
-	Before        map[string]any `json:"before"`         // Resolved attributes prior to change
-	After         map[string]any `json:"after"`          // Resolved attributes after change
+	Address       string         `json:"address"`                 // e.g., "module.db.aws_s3_bucket.logs"
+	ModuleAddress string         `json:"module_address"`          // e.g., "module.db"
+	Type          string         `json:"type"`                    // e.g., "aws_s3_bucket", "azurerm_storage_account", "google_storage_bucket"
+	Name          string         `json:"name"`                    // e.g., "logs"
+	ProviderName  string         `json:"provider_name"`           // e.g., "registry.terraform.io/hashicorp/aws"
+	Actions       []string       `json:"actions"`                 // e.g., ["create"], ["update"], ["delete"]
+	Before        map[string]any `json:"before"`                  // Resolved attributes prior to change
+	After         map[string]any `json:"after"`                   // Resolved attributes after change
+	AfterUnknown  any            `json:"after_unknown,omitempty"` // Structural unknown-value mask (map[string]any, []any, bool, or nil)
 }
 
 // PlanSnapshot represents metadata + extracted resource changes for a single Terraform plan execution.
@@ -454,7 +456,7 @@ To guarantee a Rego policy will not silently "fail-open" due to hallucinated or 
 3. **AST Reference & Variable Binding Extraction (`ast.WalkRules`, `ast.WalkRefs`):**
    - Identify resource type constraints inside rules (e.g., `rc.type == "<resource_type>"` or `input.resource_changes[_].type == "<resource_type>"`).
    - Track intermediate local variable bindings (e.g. `some ssec in rc.change.after.server_side_encryption_configuration`, `some rule in ssec.rule`) to resolve composite nested block paths.
-   - Walk all `ast.Ref` expressions referencing attribute paths under `after` or `before` — supporting BOTH `rc.change.after.<attr>...` (standard Terraform plan JSON convention) AND `rc.after.<attr>...` (direct `model.ResourceChange` convention), as well as direct indexing `rc.change.after.server_side_encryption_configuration[_].rule[_].apply_server_side_encryption_by_default[_].sse_algorithm`.
+   - Walk all `ast.Ref` expressions referencing attribute paths under `after`, `before`, or `after_unknown` — supporting BOTH `rc.change.<state>.<attr>...` (standard Terraform plan JSON convention, e.g. `rc.change.after.<attr>` and `rc.change.after_unknown.<attr>`) AND `rc.<state>.<attr>...` (direct `model.ResourceChange` convention, e.g. `rc.after.<attr>` and `rc.after_unknown.<attr>`), intermediate bindings (`au := rc.change.after_unknown`), whole-resource checks (`rc.change.after_unknown == true`), as well as direct indexing `rc.change.after.server_side_encryption_configuration[_].rule[_].apply_server_side_encryption_by_default[_].sse_algorithm`.
 4. **Provider Schema Cross-Reference (`model.ProviderSchemaMap`):**
    - When `schemas` is supplied:
      - If the referenced `resource_type` does not exist in `schemas`, emit an `ERROR` diagnostic (`Unknown resource type in schema`).
@@ -465,9 +467,9 @@ To guarantee a Rego policy will not silently "fail-open" due to hallucinated or 
 ### 6.3 `internal/engine`: In-Memory Evaluator & Rego Rule Contract
 `PolicyEvaluator` executes candidate policies against `PlanSnapshot` structures in memory:
 1. **Dual-Envelope Input Preparation:**
-   To guarantee 100% interoperability regardless of whether policies access standard Terraform plan JSON attributes (`rc.change.after.<attr>`) or direct struct attributes (`rc.after.<attr>`), `internal/engine` normalizes each element of `input.resource_changes` to include:
-   - Direct fields: `address`, `module_address`, `type`, `name`, `provider_name`, `actions`, `before`, `after`
-   - Nested sub-object: `"change": {"actions": rc.Actions, "before": rc.Before, "after": rc.After}`
+   To guarantee 100% interoperability regardless of whether policies access standard Terraform plan JSON attributes (`rc.change.after.<attr>`, `rc.change.after_unknown.<attr>`) or direct struct attributes (`rc.after.<attr>`, `rc.after_unknown.<attr>`), `internal/engine` normalizes each element of `input.resource_changes` to include:
+   - Direct fields: `address`, `module_address`, `type`, `name`, `provider_name`, `actions`, `before`, `after`, `after_unknown`
+   - Nested sub-object: `"change": {"actions": rc.Actions, "before": rc.Before, "after": rc.After, "after_unknown": rc.AfterUnknown}`
 2. **Dynamic Policy Querying:**
    Evaluates `data.<pkg>.deny` and/or `data.<pkg>.violation` across all supplied policy modules using `github.com/open-policy-agent/opa/v1/rego`.
 3. **Deterministic Unmarshaling & Sorting:**
