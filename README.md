@@ -188,6 +188,15 @@ Generate a unified Git diff (or pass `--write` to update `.tf` files in-place wh
   --tf-dir testdata/repos/payments-aws \
   --include-skipped \
   --format json
+
+# Layered monorepo: allow sibling local modules (e.g. source = "../../modules/storage")
+# within --repo-root and emit repo-relative diff headers compatible with `git apply`:
+./tf-sim remediate \
+  --policy policies/ \
+  --plan layers/prod/plan.json \
+  --tf-dir layers/prod \
+  --repo-root . > fix.patch
+git apply fix.patch
 ```
 
 When a violation cannot be safely auto-patched, `tf-sim` leaves your `.tf` files untouched and emits one of 7 deterministic skip reason codes with actionable guidance:
@@ -196,7 +205,7 @@ When a violation cannot be safely auto-patched, `tf-sim` leaves your `.tf` files
 - `unsupported_expression`: Target attribute or block uses dynamic/non-literal HCL (`var.*`, `local.*`, `dynamic`, conditionals, functions, or ambiguous nested blocks).
 - `unresolved_local_module`: Local `module` call has a missing `source` or zero `.tf` files at the resolved path.
 - `resource_block_not_found`: Target `resource` block (or read-only `data.` source) does not exist in the resolved `.tf` directory.
-- `path_traversal_blocked`: Module `source` escapes `--tf-dir` or traverses a symlink segment.
+- `path_traversal_blocked`: Module `source` escapes `--repo-root` (or `--tf-dir` when `--repo-root` is omitted) or traverses a symlink segment.
 - `invalid_resource_address`: Violation resource address is empty or malformed.
 
 ### 5. Launch the Local-First Web Control Plane (`serve` / `ui`)
@@ -292,7 +301,7 @@ Adopt `tf-sim` across existing repositories without blocking engineering teams o
 
 #### Action Inputs & Outputs Reference
 
-- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `include-no-op` (`'false'`), `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
+- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `include-no-op` (`'false'`), `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-root` (`''`, optional `--repo-root` boundary; relative values resolve from `working-directory`, or pass `${{ github.workspace }}`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
 - **Outputs**: `verify-exit-code`, `eval-exit-code`, `exit-code`, `violations-count`, `patches-count`, `skipped-count`, `sarif-file`, `markdown-file`.
 
 ---

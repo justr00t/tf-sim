@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -2102,4 +2104,737 @@ func TestGenerateRemediationReport_OversizedTFFileRejected(t *testing.T) {
 	if !strings.Contains(strings.ToLower(err.Error()), "exceeds maximum size") {
 		t.Errorf("expected error to mention 'exceeds maximum size', got: %v", err)
 	}
+}
+
+func TestGenerateRemediationReport_RepoRoot_LayeredSiblingAndNestedModules(t *testing.T) {
+	ctx := context.Background()
+	repoRoot := t.TempDir()
+
+	layersProd := filepath.Join(repoRoot, "layers", "prod")
+	modApp := filepath.Join(repoRoot, "modules", "app")
+	modStorage := filepath.Join(repoRoot, "modules", "storage")
+	for _, dir := range []string{layersProd, modApp, modStorage} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	rootMainTF := `resource "azurerm_storage_account" "root_acct" {
+  name                       = "prodrootacct"
+  https_traffic_only_enabled = false
+}
+
+module "app" {
+  source = "../../modules/app"
+}
+`
+	appMainTF := `module "storage" {
+  source = "../storage"
+}
+`
+	storageMainTF := `resource "azurerm_storage_account" "this" {
+  name                       = "prodstorageacct"
+  https_traffic_only_enabled = false
+}
+`
+	if err := os.WriteFile(filepath.Join(layersProd, "main.tf"), []byte(rootMainTF), 0o600); err != nil {
+		t.Fatalf("write layers/prod/main.tf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modApp, "main.tf"), []byte(appMainTF), 0o600); err != nil {
+		t.Fatalf("write modules/app/main.tf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modStorage, "main.tf"), []byte(storageMainTF), 0o600); err != nil {
+		t.Fatalf("write modules/storage/main.tf: %v", err)
+	}
+
+	spec := &model.RemediationSpec{
+		AttributePath: []string{"https_traffic_only_enabled"},
+		SuggestedVal:  true,
+	}
+	violations := []model.PolicyViolation{
+		{
+			RuleID:          "AZURE-STORAGE-HTTPS-001",
+			Severity:        "HIGH",
+			ResourceAddress: "azurerm_storage_account.root_acct",
+			ResourceType:    "azurerm_storage_account",
+			ResourceName:    "root_acct",
+			Remediation:     spec,
+		},
+		{
+			RuleID:          "AZURE-STORAGE-HTTPS-001",
+			Severity:        "HIGH",
+			ResourceAddress: "module.app.module.storage.azurerm_storage_account.this",
+			ResourceType:    "azurerm_storage_account",
+			ResourceName:    "this",
+			Remediation:     spec,
+		},
+	}
+
+	rep, err := NewPatcher(WithRepoRoot(repoRoot)).GenerateRemediationReport(ctx, layersProd, violations)
+	if err != nil {
+		t.Fatalf("GenerateRemediationReport failed: %v", err)
+	}
+	if len(rep.Skipped) != 0 {
+		t.Fatalf("expected 0 skipped violations, got %+v", rep.Skipped)
+	}
+	if len(rep.Patches) != 2 {
+		t.Fatalf("expected 2 patches, got %d", len(rep.Patches))
+	}
+
+	byPath := make(map[string]model.RemediationPatch, len(rep.Patches))
+	for _, p := range rep.Patches {
+		byPath[p.FilePath] = p
+	}
+
+	for _, wantPath := range []string{"layers/prod/main.tf", "modules/storage/main.tf"} {
+		p, ok := byPath[wantPath]
+		if !ok {
+			t.Fatalf("missing patch for %q; got keys: %+v", wantPath, byPath)
+		}
+		if !strings.Contains(p.UnifiedDiff, "--- a/"+wantPath) || !strings.Contains(p.UnifiedDiff, "+++ b/"+wantPath) {
+			t.Errorf("patch %q missing repo-relative diff headers:\n%s", wantPath, p.UnifiedDiff)
+		}
+		if !strings.Contains(p.PatchedHCL, "https_traffic_only_enabled = true") {
+			t.Errorf("patch %q missing remediated attribute:\n%s", wantPath, p.PatchedHCL)
+		}
+	}
+}
+
+func TestGeneratePatches_RepoRoot_GitApplyAndWriteInPlace(t *testing.T) {
+	ctx := context.Background()
+
+	setupMonorepo := func(t *testing.T) (repoRoot, layersProd string) {
+		t.Helper()
+		repoRoot = t.TempDir()
+		layersProd = filepath.Join(repoRoot, "layers", "prod")
+		modStorage := filepath.Join(repoRoot, "modules", "storage")
+		for _, dir := range []string{layersProd, modStorage} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+
+		rootMainTF := `resource "azurerm_storage_account" "root_acct" {
+  name                       = "prodrootacct"
+  https_traffic_only_enabled = false
+}
+
+module "storage" {
+  source = "../../modules/storage"
+}
+`
+		storageMainTF := `resource "azurerm_storage_account" "this" {
+  name                       = "prodstorageacct"
+  https_traffic_only_enabled = false
+}
+`
+		if err := os.WriteFile(filepath.Join(layersProd, "main.tf"), []byte(rootMainTF), 0o600); err != nil {
+			t.Fatalf("write layers/prod/main.tf: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(modStorage, "main.tf"), []byte(storageMainTF), 0o600); err != nil {
+			t.Fatalf("write modules/storage/main.tf: %v", err)
+		}
+		return repoRoot, layersProd
+	}
+
+	spec := &model.RemediationSpec{
+		AttributePath: []string{"https_traffic_only_enabled"},
+		SuggestedVal:  true,
+	}
+	violations := []model.PolicyViolation{
+		{
+			RuleID:          "AZURE-STORAGE-HTTPS-001",
+			Severity:        "HIGH",
+			ResourceAddress: "azurerm_storage_account.root_acct",
+			Remediation:     spec,
+		},
+		{
+			RuleID:          "AZURE-STORAGE-HTTPS-001",
+			Severity:        "HIGH",
+			ResourceAddress: "module.storage.azurerm_storage_account.this",
+			Remediation:     spec,
+		},
+	}
+
+	t.Run("DryRun_GitApplyFromRepoRoot", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git binary not available")
+		}
+		repoRoot, layersProd := setupMonorepo(t)
+
+		patches, err := NewPatcher(WithRepoRoot(repoRoot)).GeneratePatches(ctx, layersProd, violations)
+		if err != nil {
+			t.Fatalf("GeneratePatches failed: %v", err)
+		}
+		if len(patches) != 2 {
+			t.Fatalf("expected 2 patches, got %d", len(patches))
+		}
+
+		var diffBuf strings.Builder
+		for _, p := range patches {
+			diffBuf.WriteString(p.UnifiedDiff)
+			if !strings.HasSuffix(p.UnifiedDiff, "\n") {
+				diffBuf.WriteByte('\n')
+			}
+		}
+
+		cmd := exec.Command("git", "apply", "-")
+		cmd.Dir = repoRoot
+		cmd.Stdin = strings.NewReader(diffBuf.String())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git apply failed: %v\noutput:\n%s\ndiff:\n%s", err, string(out), diffBuf.String())
+		}
+
+		for _, rel := range []string{"layers/prod/main.tf", "modules/storage/main.tf"} {
+			b, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatalf("read %s: %v", rel, err)
+			}
+			if !strings.Contains(string(b), "https_traffic_only_enabled = true") {
+				t.Errorf("%s was not updated by git apply:\n%s", rel, string(b))
+			}
+		}
+	})
+
+	t.Run("WriteInPlace_UpdatesBothFilesUnderRepoRoot", func(t *testing.T) {
+		repoRoot, layersProd := setupMonorepo(t)
+
+		patches, err := NewPatcher(WithRepoRoot(repoRoot), WithWriteChanges(true)).GeneratePatches(ctx, layersProd, violations)
+		if err != nil {
+			t.Fatalf("GeneratePatches with WriteChanges failed: %v", err)
+		}
+		if len(patches) != 2 {
+			t.Fatalf("expected 2 patches, got %d", len(patches))
+		}
+
+		for _, rel := range []string{"layers/prod/main.tf", "modules/storage/main.tf"} {
+			b, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatalf("read %s: %v", rel, err)
+			}
+			if !strings.Contains(string(b), "https_traffic_only_enabled = true") {
+				t.Errorf("%s was not updated in-place:\n%s", rel, string(b))
+			}
+		}
+	})
+}
+
+func TestGenerateRemediationReport_RepoRoot_BackwardsCompatWhenOmittedOrEqual(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	modStorage := filepath.Join(tmpDir, "modules", "storage")
+	if err := os.MkdirAll(modStorage, 0o755); err != nil {
+		t.Fatalf("mkdir modules/storage: %v", err)
+	}
+
+	mainTF := `resource "azurerm_storage_account" "root_acct" {
+  name                       = "rootacct"
+  https_traffic_only_enabled = false
+}
+
+module "storage" {
+  source = "./modules/storage"
+}
+
+module "outside" {
+  source = "../outside"
+}
+`
+	storageTF := `resource "azurerm_storage_account" "this" {
+  name                       = "modacct"
+  https_traffic_only_enabled = false
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "main.tf"), []byte(mainTF), 0o600); err != nil {
+		t.Fatalf("write main.tf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modStorage, "main.tf"), []byte(storageTF), 0o600); err != nil {
+		t.Fatalf("write modules/storage/main.tf: %v", err)
+	}
+
+	spec := &model.RemediationSpec{
+		AttributePath: []string{"https_traffic_only_enabled"},
+		SuggestedVal:  true,
+	}
+	violations := []model.PolicyViolation{
+		{RuleID: "r1", Severity: "HIGH", ResourceAddress: "azurerm_storage_account.root_acct", Remediation: spec},
+		{RuleID: "r2", Severity: "HIGH", ResourceAddress: "module.storage.azurerm_storage_account.this", Remediation: spec},
+		{RuleID: "r3", Severity: "HIGH", ResourceAddress: "module.outside.azurerm_storage_account.bad", Remediation: spec},
+	}
+
+	baseline, err := NewPatcher().GenerateRemediationReport(ctx, tmpDir, violations)
+	if err != nil {
+		t.Fatalf("baseline GenerateRemediationReport failed: %v", err)
+	}
+	if len(baseline.Patches) != 2 {
+		t.Fatalf("expected 2 baseline patches, got %d", len(baseline.Patches))
+	}
+	if len(baseline.Skipped) != 1 || baseline.Skipped[0].Reason != model.SkipReasonPathTraversalBlocked {
+		t.Fatalf("expected 1 path_traversal_blocked skip in baseline, got %+v", baseline.Skipped)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		patcher *Patcher
+	}{
+		{name: "EmptyWithRepoRoot", patcher: NewPatcher(WithRepoRoot(""))},
+		{name: "WhitespaceWithRepoRoot", patcher: NewPatcher(WithRepoRoot("   "))},
+		{name: "EqualToTFDir", patcher: NewPatcher(WithRepoRoot(tmpDir))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, err := tc.patcher.GenerateRemediationReport(ctx, tmpDir, violations)
+			if err != nil {
+				t.Fatalf("GenerateRemediationReport failed: %v", err)
+			}
+			if len(rep.Patches) != len(baseline.Patches) {
+				t.Fatalf("patches count = %d, want %d", len(rep.Patches), len(baseline.Patches))
+			}
+			for i := range baseline.Patches {
+				if rep.Patches[i].FilePath != baseline.Patches[i].FilePath {
+					t.Errorf("patch[%d].FilePath = %q, want %q", i, rep.Patches[i].FilePath, baseline.Patches[i].FilePath)
+				}
+				if rep.Patches[i].UnifiedDiff != baseline.Patches[i].UnifiedDiff {
+					t.Errorf("patch[%d].UnifiedDiff mismatch:\ngot:\n%s\nwant:\n%s", i, rep.Patches[i].UnifiedDiff, baseline.Patches[i].UnifiedDiff)
+				}
+			}
+			if len(rep.Skipped) != 1 || rep.Skipped[0].Reason != model.SkipReasonPathTraversalBlocked {
+				t.Errorf("expected 1 path_traversal_blocked skip, got %+v", rep.Skipped)
+			}
+		})
+	}
+}
+
+func TestGenerateRemediationReport_RepoRoot_ContainmentAndSymlinkHardening(t *testing.T) {
+	ctx := context.Background()
+	spec := &model.RemediationSpec{AttributePath: []string{"encrypted"}, SuggestedVal: true}
+
+	t.Run("TFDirOutsideRepoRoot_ReturnsErrorEvenWithZeroViolations", func(t *testing.T) {
+		parent := t.TempDir()
+		repoRoot := filepath.Join(parent, "repo")
+		outsideTFDir := filepath.Join(parent, "other")
+		if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+			t.Fatalf("mkdir repoRoot: %v", err)
+		}
+		if err := os.MkdirAll(outsideTFDir, 0o755); err != nil {
+			t.Fatalf("mkdir outsideTFDir: %v", err)
+		}
+
+		_, err := NewPatcher(WithRepoRoot(repoRoot)).GenerateRemediationReport(ctx, outsideTFDir, nil)
+		if err == nil {
+			t.Fatal("expected operational error when tfDir is outside repoRoot, got nil")
+		}
+		if !strings.Contains(err.Error(), "outside repoRoot") && !strings.Contains(err.Error(), "escapes repoRoot") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
+
+	t.Run("MissingOrNonDirRepoRoot_ReturnsError", func(t *testing.T) {
+		tfDir := t.TempDir()
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		if _, err := NewPatcher(WithRepoRoot(missing)).GenerateRemediationReport(ctx, tfDir, nil); err == nil {
+			t.Fatal("expected error for missing repoRoot, got nil")
+		}
+
+		fileRepo := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(fileRepo, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write fileRepo: %v", err)
+		}
+		if _, err := NewPatcher(WithRepoRoot(fileRepo)).GenerateRemediationReport(ctx, tfDir, nil); err == nil {
+			t.Fatal("expected error for non-directory repoRoot, got nil")
+		}
+	})
+
+	t.Run("SymlinkedRepoRootLeaf_ReturnsError", func(t *testing.T) {
+		parent := t.TempDir()
+		realRepo := filepath.Join(parent, "real_repo")
+		layersProd := filepath.Join(realRepo, "layers", "prod")
+		if err := os.MkdirAll(layersProd, 0o755); err != nil {
+			t.Fatalf("mkdir layersProd: %v", err)
+		}
+		symRepo := filepath.Join(parent, "sym_repo")
+		if err := os.Symlink(realRepo, symRepo); err != nil {
+			t.Skipf("skipping symlink test: %v", err)
+		}
+
+		_, err := NewPatcher(WithRepoRoot(symRepo)).GenerateRemediationReport(ctx, filepath.Join(symRepo, "layers", "prod"), nil)
+		if err == nil {
+			t.Fatal("expected error for symlinked repoRoot leaf, got nil")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+			t.Errorf("expected symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("SymlinkedIntermediateDirBetweenRepoRootAndTFDir_ReturnsError", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		outsideTarget := t.TempDir()
+		outsideProd := filepath.Join(outsideTarget, "prod")
+		if err := os.MkdirAll(outsideProd, 0o755); err != nil {
+			t.Fatalf("mkdir outsideProd: %v", err)
+		}
+		symLayers := filepath.Join(repoRoot, "sym_layers")
+		if err := os.Symlink(outsideTarget, symLayers); err != nil {
+			t.Skipf("skipping symlink test: %v", err)
+		}
+
+		_, err := NewPatcher(WithRepoRoot(repoRoot)).GenerateRemediationReport(ctx, filepath.Join(symLayers, "prod"), nil)
+		if err == nil {
+			t.Fatal("expected error for symlinked intermediate dir in tfDir, got nil")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+			t.Errorf("expected symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("ModuleSourceTraversalAndSymlinksBlocked", func(t *testing.T) {
+		parent := t.TempDir()
+		repoRoot := filepath.Join(parent, "monorepo")
+		layersProd := filepath.Join(repoRoot, "layers", "prod")
+		modStorage := filepath.Join(repoRoot, "modules", "storage")
+		outsideDir := filepath.Join(parent, "outside")
+		for _, dir := range []string{layersProd, modStorage, outsideDir} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+
+		outsideTF := filepath.Join(outsideDir, "main.tf")
+		outsideContent := `resource "aws_ebs_volume" "v" { encrypted = false }`
+		if err := os.WriteFile(outsideTF, []byte(outsideContent), 0o600); err != nil {
+			t.Fatalf("write outside main.tf: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(modStorage, "main.tf"), []byte(outsideContent), 0o600); err != nil {
+			t.Fatalf("write modules/storage/main.tf: %v", err)
+		}
+
+		symStorage := filepath.Join(repoRoot, "modules", "sym_storage")
+		hasSymlink := os.Symlink(outsideDir, symStorage) == nil
+
+		mainTF := `module "escape" {
+  source = "../../../outside"
+}
+
+module "bounce" {
+  source = "../../../monorepo/modules/storage"
+}
+`
+		if hasSymlink {
+			mainTF += `
+module "sym" {
+  source = "../../modules/sym_storage"
+}
+`
+		}
+		if err := os.WriteFile(filepath.Join(layersProd, "main.tf"), []byte(mainTF), 0o600); err != nil {
+			t.Fatalf("write layers/prod/main.tf: %v", err)
+		}
+
+		violations := []model.PolicyViolation{
+			{RuleID: "r1", Severity: "HIGH", ResourceAddress: "module.escape.aws_ebs_volume.v", Remediation: spec},
+			{RuleID: "r2", Severity: "HIGH", ResourceAddress: "module.bounce.aws_ebs_volume.v", Remediation: spec},
+		}
+		if hasSymlink {
+			violations = append(violations, model.PolicyViolation{
+				RuleID: "r3", Severity: "HIGH", ResourceAddress: "module.sym.aws_ebs_volume.v", Remediation: spec,
+			})
+		}
+
+		rep, err := NewPatcher(WithRepoRoot(repoRoot)).GenerateRemediationReport(ctx, layersProd, violations)
+		if err != nil {
+			t.Fatalf("GenerateRemediationReport failed: %v", err)
+		}
+		if len(rep.Patches) != 0 {
+			t.Fatalf("expected 0 patches, got %d", len(rep.Patches))
+		}
+		if len(rep.Skipped) != len(violations) {
+			t.Fatalf("expected %d skipped diagnostics, got %d (%+v)", len(violations), len(rep.Skipped), rep.Skipped)
+		}
+		for _, d := range rep.Skipped {
+			if d.Reason != model.SkipReasonPathTraversalBlocked {
+				t.Errorf("address %s: Reason = %q, want %q", d.ResourceAddress, d.Reason, model.SkipReasonPathTraversalBlocked)
+			}
+		}
+
+		gotOutside, err := os.ReadFile(outsideTF)
+		if err != nil {
+			t.Fatalf("read outside main.tf: %v", err)
+		}
+		if string(gotOutside) != outsideContent {
+			t.Errorf("outside main.tf was modified: %q", string(gotOutside))
+		}
+	})
+}
+
+func TestGenerateRemediationReport_RepoRoot_LazyIsolationAndRootScoping(t *testing.T) {
+	ctx := context.Background()
+	repoRoot := t.TempDir()
+
+	layersProd := filepath.Join(repoRoot, "layers", "prod")
+	layersBroken := filepath.Join(repoRoot, "layers", "broken")
+	modStorage := filepath.Join(repoRoot, "modules", "storage")
+	modUnused := filepath.Join(repoRoot, "modules", "unused")
+	for _, dir := range []string{layersProd, layersBroken, modStorage, modUnused} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	prodMainTF := `module "storage" {
+  source = "../../modules/storage"
+}
+`
+	storageMainTF := `resource "aws_s3_bucket" "only_in_sibling" {
+  bucket = "sibling-only"
+}
+`
+	if err := os.WriteFile(filepath.Join(layersProd, "main.tf"), []byte(prodMainTF), 0o600); err != nil {
+		t.Fatalf("write layers/prod/main.tf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modStorage, "main.tf"), []byte(storageMainTF), 0o600); err != nil {
+		t.Fatalf("write modules/storage/main.tf: %v", err)
+	}
+	// Broken HCL in unreferenced directories must not fail layers/prod remediation.
+	if err := os.WriteFile(filepath.Join(layersBroken, "bad.tf"), []byte("unclosed = "), 0o600); err != nil {
+		t.Fatalf("write layers/broken/bad.tf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modUnused, "bad.tf"), []byte("unclosed = "), 0o600); err != nil {
+		t.Fatalf("write modules/unused/bad.tf: %v", err)
+	}
+
+	// Root-scoped violation for a resource that only exists in modules/storage/main.tf.
+	rootViolation := model.PolicyViolation{
+		RuleID:          "AWS-S3-ENCRYPT-001",
+		Severity:        "HIGH",
+		ResourceAddress: "aws_s3_bucket.only_in_sibling",
+		ResourceType:    "aws_s3_bucket",
+		ResourceName:    "only_in_sibling",
+		Remediation: &model.RemediationSpec{
+			AttributePath: []string{"bucket"},
+			SuggestedVal:  "clobbered",
+		},
+	}
+
+	rep, err := NewPatcher(WithRepoRoot(repoRoot)).GenerateRemediationReport(ctx, layersProd, []model.PolicyViolation{rootViolation})
+	if err != nil {
+		t.Fatalf("expected unreferenced broken HCL not to fail run, got error: %v", err)
+	}
+	if len(rep.Patches) != 0 {
+		t.Fatalf("expected 0 patches (root violation must not clobber sibling module), got %d", len(rep.Patches))
+	}
+	if len(rep.Skipped) != 1 || rep.Skipped[0].Reason != model.SkipReasonResourceBlockNotFound {
+		t.Fatalf("expected 1 %q diagnostic, got %+v", model.SkipReasonResourceBlockNotFound, rep.Skipped)
+	}
+}
+
+func TestApplyPatches_RepoRoot_ContainmentAndSymlinkProtection(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	repoRoot := filepath.Join(parent, "repo")
+	layersProd := filepath.Join(repoRoot, "layers", "prod")
+	modStorage := filepath.Join(repoRoot, "modules", "storage")
+	for _, dir := range []string{layersProd, modStorage} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	storageFile := filepath.Join(modStorage, "main.tf")
+	if err := os.WriteFile(storageFile, []byte("# before\n"), 0o600); err != nil {
+		t.Fatalf("write storage main.tf: %v", err)
+	}
+	repoMainFile := filepath.Join(repoRoot, "main.tf")
+	if err := os.WriteFile(repoMainFile, []byte("# root untouched\n"), 0o600); err != nil {
+		t.Fatalf("write repo main.tf: %v", err)
+	}
+	outsideFile := filepath.Join(parent, "outside.tf")
+	if err := os.WriteFile(outsideFile, []byte("# outside untouched\n"), 0o600); err != nil {
+		t.Fatalf("write outside.tf: %v", err)
+	}
+
+	patcher := NewPatcher(WithRepoRoot(repoRoot))
+
+	t.Run("ValidSiblingModuleWriteSucceeds", func(t *testing.T) {
+		err := patcher.ApplyPatches(ctx, layersProd, []model.RemediationPatch{
+			{
+				FilePath:        "modules/storage/main.tf",
+				ResourceAddress: "module.storage.aws_s3_bucket.b",
+				PatchedHCL:      "# after\n",
+			},
+		})
+		if err != nil {
+			t.Fatalf("ApplyPatches failed for valid sibling module: %v", err)
+		}
+		got, err := os.ReadFile(storageFile)
+		if err != nil {
+			t.Fatalf("read storageFile: %v", err)
+		}
+		if string(got) != "# after\n" {
+			t.Errorf("expected '# after\\n', got %q", string(got))
+		}
+	})
+
+	t.Run("EscapingPathsRejected", func(t *testing.T) {
+		for _, badPath := range []string{"../outside.tf", "../repo/main.tf"} {
+			err := patcher.ApplyPatches(ctx, layersProd, []model.RemediationPatch{
+				{
+					FilePath:        badPath,
+					ResourceAddress: "aws_s3_bucket.bad",
+					PatchedHCL:      "# malicious\n",
+				},
+			})
+			if err == nil {
+				t.Errorf("expected error for escaping path %q, got nil", badPath)
+			}
+		}
+
+		if got, _ := os.ReadFile(outsideFile); string(got) != "# outside untouched\n" {
+			t.Errorf("outsideFile was modified: %q", string(got))
+		}
+		if got, _ := os.ReadFile(repoMainFile); string(got) != "# root untouched\n" {
+			t.Errorf("repoMainFile was modified: %q", string(got))
+		}
+	})
+
+	t.Run("SymlinkTargetRejected", func(t *testing.T) {
+		symTarget := filepath.Join(repoRoot, "modules", "sym.tf")
+		if err := os.Symlink(outsideFile, symTarget); err != nil {
+			t.Skipf("skipping symlink test: %v", err)
+		}
+		err := patcher.ApplyPatches(ctx, layersProd, []model.RemediationPatch{
+			{
+				FilePath:        "modules/sym.tf",
+				ResourceAddress: "aws_s3_bucket.bad",
+				PatchedHCL:      "# symlink write\n",
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error for symlink target modules/sym.tf, got nil")
+		}
+		if got, _ := os.ReadFile(outsideFile); string(got) != "# outside untouched\n" {
+			t.Errorf("outsideFile was modified via symlink: %q", string(got))
+		}
+	})
+}
+
+func TestRepoRoot_WindowsNTFSJunctionContainment(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only NTFS directory junction test")
+	}
+
+	ctx := context.Background()
+	createJunction := func(t *testing.T, linkPath, targetPath string) {
+		t.Helper()
+		cmd := exec.Command("cmd", "/c", "mklink", "/J", linkPath, targetPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J %s -> %s failed: %v\n%s", linkPath, targetPath, err, string(out))
+		}
+		t.Cleanup(func() {
+			_ = os.Remove(linkPath)
+		})
+	}
+
+	t.Run("IntermediateJunctionInTFDir_Rejected", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		outsideTarget := t.TempDir()
+		outsideProd := filepath.Join(outsideTarget, "prod")
+		if err := os.MkdirAll(outsideProd, 0o755); err != nil {
+			t.Fatalf("mkdir outsideProd: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideProd, "main.tf"), []byte(`resource "aws_ebs_volume" "v" { encrypted = false }`), 0o600); err != nil {
+			t.Fatalf("write outsideProd/main.tf: %v", err)
+		}
+
+		juncLayers := filepath.Join(repoRoot, "junc_layers")
+		createJunction(t, juncLayers, outsideTarget)
+
+		_, err := NewPatcher(WithRepoRoot(repoRoot)).GenerateRemediationReport(ctx, filepath.Join(juncLayers, "prod"), nil)
+		if err == nil {
+			t.Fatal("expected operational error for intermediate NTFS junction in tfDir, got nil")
+		}
+	})
+
+	t.Run("IntermediateJunctionInModuleSource_Blocked", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		layersProd := filepath.Join(repoRoot, "layers", "prod")
+		modulesDir := filepath.Join(repoRoot, "modules")
+		outsideDir := t.TempDir()
+		outsideStorage := filepath.Join(outsideDir, "storage")
+		for _, dir := range []string{layersProd, modulesDir, outsideStorage} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+
+		outsideContent := `resource "aws_ebs_volume" "v" { encrypted = false }`
+		outsideTF := filepath.Join(outsideStorage, "main.tf")
+		if err := os.WriteFile(outsideTF, []byte(outsideContent), 0o600); err != nil {
+			t.Fatalf("write outside storage/main.tf: %v", err)
+		}
+
+		juncParent := filepath.Join(modulesDir, "junc_parent")
+		createJunction(t, juncParent, outsideDir)
+
+		prodTF := `module "storage" {
+  source = "../../modules/junc_parent/storage"
+}
+`
+		if err := os.WriteFile(filepath.Join(layersProd, "main.tf"), []byte(prodTF), 0o600); err != nil {
+			t.Fatalf("write layers/prod/main.tf: %v", err)
+		}
+
+		v := model.PolicyViolation{
+			RuleID:          "r-junc",
+			Severity:        "HIGH",
+			ResourceAddress: "module.storage.aws_ebs_volume.v",
+			Remediation:     &model.RemediationSpec{AttributePath: []string{"encrypted"}, SuggestedVal: true},
+		}
+		rep, err := NewPatcher(WithRepoRoot(repoRoot)).GenerateRemediationReport(ctx, layersProd, []model.PolicyViolation{v})
+		if err != nil {
+			t.Fatalf("GenerateRemediationReport failed: %v", err)
+		}
+		if len(rep.Patches) != 0 {
+			t.Fatalf("expected 0 patches for module traversing NTFS junction, got %d", len(rep.Patches))
+		}
+		if len(rep.Skipped) != 1 || rep.Skipped[0].Reason != model.SkipReasonPathTraversalBlocked {
+			t.Fatalf("expected 1 %q diagnostic, got %+v", model.SkipReasonPathTraversalBlocked, rep.Skipped)
+		}
+		if got, _ := os.ReadFile(outsideTF); string(got) != outsideContent {
+			t.Errorf("outside file was modified: %q", string(got))
+		}
+	})
+
+	t.Run("IntermediateJunctionInApplyPatches_Rejected", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		layersProd := filepath.Join(repoRoot, "layers", "prod")
+		modulesDir := filepath.Join(repoRoot, "modules")
+		outsideDir := t.TempDir()
+		outsideStorage := filepath.Join(outsideDir, "storage")
+		for _, dir := range []string{layersProd, modulesDir, outsideStorage} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+
+		outsideTF := filepath.Join(outsideStorage, "main.tf")
+		if err := os.WriteFile(outsideTF, []byte("# untouched\n"), 0o600); err != nil {
+			t.Fatalf("write outside storage/main.tf: %v", err)
+		}
+
+		juncParent := filepath.Join(modulesDir, "junc_parent")
+		createJunction(t, juncParent, outsideDir)
+
+		err := NewPatcher(WithRepoRoot(repoRoot)).ApplyPatches(ctx, layersProd, []model.RemediationPatch{
+			{
+				FilePath:        "modules/junc_parent/storage/main.tf",
+				ResourceAddress: "module.storage.aws_ebs_volume.v",
+				PatchedHCL:      "# overwritten via junction\n",
+			},
+		})
+		if err == nil {
+			t.Fatal("expected ApplyPatches to reject intermediate NTFS junction, got nil")
+		}
+		if got, _ := os.ReadFile(outsideTF); string(got) != "# untouched\n" {
+			t.Errorf("outside file was modified via NTFS junction: %q", string(got))
+		}
+	})
 }

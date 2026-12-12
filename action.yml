@@ -58,6 +58,10 @@ inputs:
     description: "Terraform .tf directory passed to tf-sim remediate --tf-dir"
     required: false
     default: "."
+  repo-root:
+    description: "Optional repository root boundary passed to tf-sim remediate --repo-root (relative to working-directory, or absolute such as github.workspace)"
+    required: false
+    default: ""
   repo-name:
     description: "Optional --repo override (defaults to GITHUB_REPOSITORY)"
     required: false
@@ -140,6 +144,7 @@ runs:
         INPUT_FAIL_FIXTURES: ${{ inputs.fail-fixtures }}
         INPUT_REMEDIATE: ${{ inputs.remediate }}
         INPUT_TF_DIR: ${{ inputs.tf-dir }}
+        INPUT_REPO_ROOT: ${{ inputs.repo-root }}
         INPUT_REPO_NAME: ${{ inputs.repo-name }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_COMMENT_PR: ${{ inputs.comment-pr }}

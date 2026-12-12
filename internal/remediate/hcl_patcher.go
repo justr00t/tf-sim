@@ -29,6 +29,7 @@ var _ model.DetailedRemediationGenerator = (*Patcher)(nil)
 // Patcher implements surgical HCL AST remediation and unified diff generation.
 type Patcher struct {
 	writeChanges bool
+	repoRoot     string
 }
 
 // Option configures a Patcher instance.
@@ -38,6 +39,16 @@ type Option func(*Patcher)
 func WithWriteChanges(write bool) Option {
 	return func(p *Patcher) {
 		p.writeChanges = write
+	}
+}
+
+// WithRepoRoot configures an optional outer repository root directory boundary for local module
+// resolution, emitted patch/diagnostic relative file paths, and ApplyPatches write containment.
+// When repoRoot is empty or whitespace-only (the default), all discovery, containment, diff paths,
+// and writes remain rooted at tfDir.
+func WithRepoRoot(repoRoot string) Option {
+	return func(p *Patcher) {
+		p.repoRoot = strings.TrimSpace(repoRoot)
 	}
 }
 
@@ -70,6 +81,188 @@ func (p *Patcher) GeneratePatches(ctx context.Context, tfDir string, violations 
 	return rep.Patches, nil
 }
 
+// resolvedRoots captures the validated containment boundary (absRoot) and Terraform root directory (absTFDir).
+type resolvedRoots struct {
+	absRoot             string
+	absTFDir            string
+	startDirRel         string
+	boundaryLabel       string
+	hasExplicitRepoRoot bool
+}
+
+// isSymlinkOrReparsePoint reports whether fi represents a POSIX symlink or a Windows
+// reparse point / NTFS directory junction (reported by Go as os.ModeIrregular).
+func isSymlinkOrReparsePoint(fi os.FileInfo) bool {
+	return fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0
+}
+
+// resolveRoots validates tfDir (and optional repoRoot) and computes a symlink-safe, re-anchored
+// relative start directory from absRoot to absTFDir.
+func resolveRoots(tfDir, repoRoot string) (resolvedRoots, error) {
+	if strings.TrimSpace(tfDir) == "" {
+		return resolvedRoots{}, fmt.Errorf("tfDir cannot be empty")
+	}
+
+	absTF, err := filepath.Abs(tfDir)
+	if err != nil {
+		return resolvedRoots{}, fmt.Errorf("resolving tfDir %q: %w", tfDir, err)
+	}
+	absTFDir := filepath.Clean(absTF)
+
+	if strings.TrimSpace(repoRoot) == "" {
+		info, err := os.Stat(absTFDir)
+		if err != nil {
+			return resolvedRoots{}, fmt.Errorf("accessing tfDir %q: %w", tfDir, err)
+		}
+		if !info.IsDir() {
+			return resolvedRoots{}, fmt.Errorf("tfDir %q is not a directory", tfDir)
+		}
+		return resolvedRoots{
+			absRoot:             absTFDir,
+			absTFDir:            absTFDir,
+			startDirRel:         ".",
+			boundaryLabel:       tfDir,
+			hasExplicitRepoRoot: false,
+		}, nil
+	}
+
+	absRepo, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return resolvedRoots{}, fmt.Errorf("resolving repoRoot %q: %w", repoRoot, err)
+	}
+	absRepoRoot := filepath.Clean(absRepo)
+
+	repoLstat, err := os.Lstat(absRepoRoot)
+	if err != nil {
+		return resolvedRoots{}, fmt.Errorf("accessing repoRoot %q: %w", repoRoot, err)
+	}
+	if isSymlinkOrReparsePoint(repoLstat) {
+		return resolvedRoots{}, fmt.Errorf("repoRoot %q must not be a symlink", repoRoot)
+	}
+	if !repoLstat.IsDir() {
+		return resolvedRoots{}, fmt.Errorf("repoRoot %q is not a directory", repoRoot)
+	}
+
+	tfLstat, err := os.Lstat(absTFDir)
+	if err != nil {
+		return resolvedRoots{}, fmt.Errorf("accessing tfDir %q: %w", tfDir, err)
+	}
+	if isSymlinkOrReparsePoint(tfLstat) {
+		return resolvedRoots{}, fmt.Errorf("tfDir %q must not be a symlink", tfDir)
+	}
+	if !tfLstat.IsDir() {
+		return resolvedRoots{}, fmt.Errorf("tfDir %q is not a directory", tfDir)
+	}
+
+	// Inspect raw (uncleaned) tfDir segments inside absRepoRoot to catch symlink/junction/.. traversals
+	// such as "sym_dir/../layers/prod" or "../../../repo/layers/prod" before lexical cleaning.
+	var rawTFAbs string
+	if filepath.IsAbs(tfDir) {
+		rawTFAbs = tfDir
+	} else if wd, wdErr := os.Getwd(); wdErr == nil {
+		rawTFAbs = wd + string(filepath.Separator) + tfDir
+	}
+	if err := checkRawTFDirWithinRepo(tfDir, repoRoot, rawTFAbs, repoLstat); err != nil {
+		return resolvedRoots{}, err
+	}
+
+	// Walk upward from absTFDir checking os.Lstat at every directory until os.SameFile matches repoRoot.
+	// Stopping at repoRoot avoids inspecting OS ancestor symlinks (e.g. /var -> /private/var on macOS).
+	curr := absTFDir
+	var segs []string
+	for {
+		currInfo, err := os.Lstat(curr)
+		if err != nil {
+			return resolvedRoots{}, fmt.Errorf("accessing %q while verifying containment in repoRoot %q: %w", curr, repoRoot, err)
+		}
+		if isSymlinkOrReparsePoint(currInfo) {
+			return resolvedRoots{}, fmt.Errorf("refusing to traverse symlink in tfDir %q under repoRoot %q", tfDir, repoRoot)
+		}
+		if !currInfo.IsDir() {
+			return resolvedRoots{}, fmt.Errorf("refusing to traverse non-directory %q in tfDir %q under repoRoot %q", curr, tfDir, repoRoot)
+		}
+		if os.SameFile(currInfo, repoLstat) {
+			break
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return resolvedRoots{}, fmt.Errorf("path traversal rejected: tfDir %q is outside repoRoot %q", tfDir, repoRoot)
+		}
+		segs = append(segs, filepath.Base(curr))
+		curr = parent
+	}
+
+	startDirRel := "."
+	if len(segs) > 0 {
+		for i, j := 0, len(segs)-1; i < j; i, j = i+1, j-1 {
+			segs[i], segs[j] = segs[j], segs[i]
+		}
+		startDirRel = strings.Join(segs, "/")
+	}
+	reanchoredTFDir := filepath.Clean(filepath.Join(absRepoRoot, filepath.FromSlash(startDirRel)))
+
+	return resolvedRoots{
+		absRoot:             absRepoRoot,
+		absTFDir:            reanchoredTFDir,
+		startDirRel:         startDirRel,
+		boundaryLabel:       repoRoot,
+		hasExplicitRepoRoot: true,
+	}, nil
+}
+
+// checkRawTFDirWithinRepo walks rawTFAbs segment-by-segment before lexical cleaning, identifying
+// entry into repoRoot via os.SameFile (immune to macOS /var vs /private/var and Windows casing)
+// and rejecting any subsequent ".." escape above repoRoot or symlink/reparse-point traversal.
+func checkRawTFDirWithinRepo(tfDir, repoRoot, rawTFAbs string, repoLstat os.FileInfo) error {
+	if rawTFAbs == "" || !filepath.IsAbs(rawTFAbs) {
+		return nil
+	}
+	vol := filepath.VolumeName(rawTFAbs)
+	rest := strings.TrimPrefix(rawTFAbs, vol)
+	curr := vol + string(filepath.Separator)
+
+	inRepo := false
+	repoDepth := 0
+	if rootInfo, err := os.Lstat(curr); err == nil && !isSymlinkOrReparsePoint(rootInfo) && os.SameFile(rootInfo, repoLstat) {
+		inRepo = true
+	}
+
+	for _, seg := range strings.Split(filepath.ToSlash(rest), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if inRepo {
+				if repoDepth == 0 {
+					return fmt.Errorf("path traversal rejected: tfDir %q escapes repoRoot %q", tfDir, repoRoot)
+				}
+				repoDepth--
+			}
+			curr = filepath.Dir(curr)
+			if !inRepo {
+				if currInfo, err := os.Lstat(curr); err == nil && !isSymlinkOrReparsePoint(currInfo) && os.SameFile(currInfo, repoLstat) {
+					inRepo = true
+					repoDepth = 0
+				}
+			}
+			continue
+		}
+
+		curr = filepath.Join(curr, seg)
+		currInfo, err := os.Lstat(curr)
+		if inRepo {
+			repoDepth++
+			if err == nil && isSymlinkOrReparsePoint(currInfo) {
+				return fmt.Errorf("refusing to traverse symlink in tfDir %q under repoRoot %q", tfDir, repoRoot)
+			}
+		} else if err == nil && !isSymlinkOrReparsePoint(currInfo) && os.SameFile(currInfo, repoLstat) {
+			inRepo = true
+			repoDepth = 0
+		}
+	}
+	return nil
+}
+
 // GenerateRemediationReport scans .tf files in tfDir and accounts for every PolicyViolation as either
 // a surgical HCL patch (Patches) or a structured manual-review diagnostic (Skipped).
 func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, violations []model.PolicyViolation) (*model.RemediationReport, error) {
@@ -77,22 +270,9 @@ func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, v
 		return nil, err
 	}
 
-	if strings.TrimSpace(tfDir) == "" {
-		return nil, fmt.Errorf("tfDir cannot be empty")
-	}
-
-	absDir, err := filepath.Abs(tfDir)
+	roots, err := resolveRoots(tfDir, p.repoRoot)
 	if err != nil {
-		return nil, fmt.Errorf("resolving tfDir %q: %w", tfDir, err)
-	}
-	absDir = filepath.Clean(absDir)
-
-	info, err := os.Stat(absDir)
-	if err != nil {
-		return nil, fmt.Errorf("accessing tfDir %q: %w", tfDir, err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("tfDir %q is not a directory", tfDir)
+		return nil, err
 	}
 
 	rep := &model.RemediationReport{
@@ -126,7 +306,7 @@ func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, v
 		precomputedVals[idx] = ctyVal
 	}
 
-	parsedFiles, filesByDir, err := discoverAndParseTFFiles(ctx, absDir, tfDir)
+	ws, err := newTFWorkspace(ctx, roots, tfDir)
 	if err != nil {
 		return nil, err
 	}
@@ -189,18 +369,23 @@ func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, v
 		moduleChain, _, _ := parseResourceAddress(v.ResourceAddress)
 		var candidateFiles []*parsedTFFile
 		if len(moduleChain) == 0 {
-			if len(filesByDir["."]) > 0 {
-				candidateFiles = filesByDir["."]
+			if roots.startDirRel != "." {
+				candidateFiles = ws.filesByDir[roots.startDirRel]
+			} else if len(ws.filesByDir["."]) > 0 {
+				candidateFiles = ws.filesByDir["."]
 			} else {
-				candidateFiles = parsedFiles
+				candidateFiles = ws.parsedAll
 			}
 		} else {
-			targetDir, modSkip := resolveModuleTarget(absDir, filesByDir, moduleChain)
+			targetDir, modSkip, err := resolveModuleTarget(ctx, ws, roots.startDirRel, roots.hasExplicitRepoRoot, moduleChain)
+			if err != nil {
+				return nil, err
+			}
 			if modSkip != nil {
 				recordSkip(v, resType, resName, modSkip.reason, modSkip.filePath, modSkip.moduleSource, modSkip.detail, modSkip.guidance)
 				continue
 			}
-			candidateFiles = filesByDir[targetDir]
+			candidateFiles = ws.filesByDir[targetDir]
 		}
 
 		if isDataSourceAddress(v.ResourceAddress) {
@@ -267,84 +452,183 @@ func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, v
 	return rep, nil
 }
 
-// discoverAndParseTFFiles walks absDir for regular non-symlink .tf files within maxTFFileBytes and parses them into HCL ASTs.
-func discoverAndParseTFFiles(ctx context.Context, absDir, tfDir string) ([]*parsedTFFile, map[string][]*parsedTFFile, error) {
+// tfWorkspace caches parsed HCL files indexed by absRoot-relative directory,
+// discovering tfDir eagerly and loading referenced sibling module directories lazily on demand.
+type tfWorkspace struct {
+	absRoot    string
+	parsedAll  []*parsedTFFile
+	filesByDir map[string][]*parsedTFFile
+	loadedDirs map[string]bool
+}
+
+// newTFWorkspace walks roots.absTFDir for regular non-symlink .tf files within maxTFFileBytes
+// and parses them into HCL ASTs with paths relative to roots.absRoot.
+func newTFWorkspace(ctx context.Context, roots resolvedRoots, tfDirLabel string) (*tfWorkspace, error) {
+	ws := &tfWorkspace{
+		absRoot:    roots.absRoot,
+		filesByDir: make(map[string][]*parsedTFFile),
+		loadedDirs: make(map[string]bool),
+	}
+
 	var tfFiles []string
-	walkErr := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(roots.absTFDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if path == absDir {
+		if p == roots.absTFDir {
+			ws.loadedDirs[path.Clean(filepath.ToSlash(roots.startDirRel))] = true
 			return nil
 		}
-		// Never follow or read symlinks.
-		if d.Type()&os.ModeSymlink != 0 {
+		// Never follow or read symlinks or NTFS reparse points/junctions.
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.IsDir() || !d.Type().IsRegular() {
+		if d.IsDir() {
+			relDir, relErr := filepath.Rel(roots.absRoot, p)
+			if relErr != nil {
+				return fmt.Errorf("computing relative path for directory %q: %w", p, relErr)
+			}
+			ws.loadedDirs[path.Clean(filepath.ToSlash(relDir))] = true
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		if strings.EqualFold(filepath.Ext(d.Name()), ".tf") {
-			tfFiles = append(tfFiles, path)
+			tfFiles = append(tfFiles, p)
 		}
 		return nil
 	})
 	if walkErr != nil {
-		return nil, nil, fmt.Errorf("walking tfDir %q: %w", tfDir, walkErr)
+		return nil, fmt.Errorf("walking tfDir %q: %w", tfDirLabel, walkErr)
 	}
 
 	sort.Strings(tfFiles)
-
-	parsedFiles := make([]*parsedTFFile, 0, len(tfFiles))
-	filesByDir := make(map[string][]*parsedTFFile)
+	ws.parsedAll = make([]*parsedTFFile, 0, len(tfFiles))
 
 	for _, fullPath := range tfFiles {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 
-		lstat, err := os.Lstat(fullPath)
+		pf, err := parseSingleTFFile(fullPath, roots.absRoot)
 		if err != nil {
-			return nil, nil, fmt.Errorf("lstat %q: %w", fullPath, err)
+			return nil, err
 		}
-		if lstat.Mode()&os.ModeSymlink != 0 || !lstat.Mode().IsRegular() {
+		if pf == nil {
 			continue
 		}
 
-		rel, err := filepath.Rel(absDir, fullPath)
-		if err != nil {
-			return nil, nil, fmt.Errorf("computing relative path for %q: %w", fullPath, err)
-		}
-		relSlash := filepath.ToSlash(rel)
-
-		rawBytes, err := readTFFileBounded(fullPath, relSlash, lstat.Size())
-		if err != nil {
-			return nil, nil, err
-		}
-
-		normalized := bytes.ReplaceAll(rawBytes, []byte("\r\n"), []byte("\n"))
-		hclFile, diags := hclwrite.ParseConfig(normalized, relSlash, hcl.Pos{Line: 1, Column: 1})
-		if diags.HasErrors() {
-			return nil, nil, fmt.Errorf("parsing HCL file %s: %s", relSlash, diags.Error())
-		}
-
-		pf := &parsedTFFile{
-			relPath:     relSlash,
-			originalHCL: string(normalized),
-			hclFile:     hclFile,
-		}
-		parsedFiles = append(parsedFiles, pf)
-		dirKey := path.Clean(path.Dir(relSlash))
-		filesByDir[dirKey] = append(filesByDir[dirKey], pf)
+		ws.parsedAll = append(ws.parsedAll, pf)
+		dirKey := path.Clean(path.Dir(pf.relPath))
+		ws.filesByDir[dirKey] = append(ws.filesByDir[dirKey], pf)
+		ws.loadedDirs[dirKey] = true
 	}
 
-	return parsedFiles, filesByDir, nil
+	return ws, nil
+}
+
+// ensureDirLoaded lazily reads and parses direct regular non-symlink .tf files in dirRel
+// (relative to ws.absRoot), caching the parsed ASTs in ws.filesByDir[dirKey].
+func (ws *tfWorkspace) ensureDirLoaded(ctx context.Context, dirRel string) ([]*parsedTFFile, error) {
+	dirKey := path.Clean(filepath.ToSlash(dirRel))
+	if ws.loadedDirs[dirKey] {
+		return ws.filesByDir[dirKey], nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dirKey == ".." || strings.HasPrefix(dirKey, "../") || strings.HasPrefix(dirKey, "/") {
+		return nil, fmt.Errorf("invalid module directory path %q", dirKey)
+	}
+
+	dirAbs := filepath.Join(ws.absRoot, filepath.FromSlash(dirKey))
+	lstat, err := os.Lstat(dirAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			ws.loadedDirs[dirKey] = true
+			return nil, nil
+		}
+		return nil, fmt.Errorf("accessing module directory %q: %w", dirKey, err)
+	}
+	if isSymlinkOrReparsePoint(lstat) || !lstat.IsDir() {
+		ws.loadedDirs[dirKey] = true
+		return nil, nil
+	}
+
+	entries, err := os.ReadDir(dirAbs)
+	if err != nil {
+		return nil, fmt.Errorf("reading module directory %q: %w", dirKey, err)
+	}
+
+	var tfNames []string
+	for _, d := range entries {
+		if d.IsDir() || d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || !d.Type().IsRegular() {
+			continue
+		}
+		if strings.EqualFold(filepath.Ext(d.Name()), ".tf") {
+			tfNames = append(tfNames, d.Name())
+		}
+	}
+	sort.Strings(tfNames)
+
+	var loaded []*parsedTFFile
+	for _, name := range tfNames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pf, err := parseSingleTFFile(filepath.Join(dirAbs, name), ws.absRoot)
+		if err != nil {
+			return nil, err
+		}
+		if pf != nil {
+			loaded = append(loaded, pf)
+		}
+	}
+
+	ws.filesByDir[dirKey] = loaded
+	ws.loadedDirs[dirKey] = true
+	return loaded, nil
+}
+
+// parseSingleTFFile validates, reads, normalizes, and parses a single regular non-symlink .tf file.
+func parseSingleTFFile(fullPath, absRoot string) (*parsedTFFile, error) {
+	lstat, err := os.Lstat(fullPath)
+	if err != nil {
+		return nil, fmt.Errorf("lstat %q: %w", fullPath, err)
+	}
+	if isSymlinkOrReparsePoint(lstat) || !lstat.Mode().IsRegular() {
+		return nil, nil
+	}
+
+	rel, err := filepath.Rel(absRoot, fullPath)
+	if err != nil {
+		return nil, fmt.Errorf("computing relative path for %q: %w", fullPath, err)
+	}
+	relSlash := filepath.ToSlash(rel)
+
+	rawBytes, err := readTFFileBounded(fullPath, relSlash, lstat.Size())
+	if err != nil {
+		return nil, err
+	}
+
+	normalized := bytes.ReplaceAll(rawBytes, []byte("\r\n"), []byte("\n"))
+	hclFile, diags := hclwrite.ParseConfig(normalized, relSlash, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return nil, fmt.Errorf("parsing HCL file %s: %s", relSlash, diags.Error())
+	}
+
+	return &parsedTFFile{
+		relPath:     relSlash,
+		originalHCL: string(normalized),
+		hclFile:     hclFile,
+	}, nil
 }
 
 // readTFFileBounded enforces maxTFFileBytes before and during reading a .tf file.
@@ -368,30 +652,20 @@ func readTFFileBounded(fullPath, relSlash string, statSize int64) ([]byte, error
 	return rawBytes, nil
 }
 
-// ApplyPatches safely writes the PatchedHCL contents of each RemediationPatch back to disk under tfDir,
-// enforcing path-traversal containment and rejecting symlink targets.
+// ApplyPatches safely writes the PatchedHCL contents of each RemediationPatch back to disk under the
+// configured containment root (repoRoot if set, otherwise tfDir), enforcing path-traversal containment
+// and rejecting symlink targets.
 func (p *Patcher) ApplyPatches(ctx context.Context, tfDir string, patches []model.RemediationPatch) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	if strings.TrimSpace(tfDir) == "" {
-		return fmt.Errorf("tfDir cannot be empty")
-	}
-
-	absRoot, err := filepath.Abs(tfDir)
+	roots, err := resolveRoots(tfDir, p.repoRoot)
 	if err != nil {
-		return fmt.Errorf("resolving tfDir %q: %w", tfDir, err)
+		return err
 	}
-	absRoot = filepath.Clean(absRoot)
-
-	rootInfo, err := os.Stat(absRoot)
-	if err != nil {
-		return fmt.Errorf("accessing tfDir %q: %w", tfDir, err)
-	}
-	if !rootInfo.IsDir() {
-		return fmt.Errorf("tfDir %q is not a directory", tfDir)
-	}
+	absRoot := roots.absRoot
+	boundaryLabel := roots.boundaryLabel
 
 	if len(patches) == 0 {
 		return nil
@@ -423,18 +697,26 @@ func (p *Patcher) ApplyPatches(ctx context.Context, tfDir string, patches []mode
 			return fmt.Errorf("path traversal rejected: patch file_path %q must be relative to tfDir", patch.FilePath)
 		}
 
+		escaped, hitSymlink := walkRelativeWithinRoot(absRoot, ".", filepath.ToSlash(rawRel))
+		if escaped {
+			return fmt.Errorf("path traversal detected: %q escapes root directory %q", patch.FilePath, boundaryLabel)
+		}
+		if hitSymlink {
+			return fmt.Errorf("refusing to write through symlink path %q", patch.FilePath)
+		}
+
 		target := filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(rawRel)))
 		rel, err := filepath.Rel(absRoot, target)
 		if err != nil {
 			return fmt.Errorf("resolving patch target %q relative to %q: %w", patch.FilePath, absRoot, err)
 		}
 		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return fmt.Errorf("path traversal detected: %q escapes root directory %q", patch.FilePath, tfDir)
+			return fmt.Errorf("path traversal detected: %q escapes root directory %q", patch.FilePath, boundaryLabel)
 		}
 		if !strings.HasPrefix(target, absRoot+string(filepath.Separator)) {
-			return fmt.Errorf("path traversal detected: %q is outside root directory %q", patch.FilePath, tfDir)
+			return fmt.Errorf("path traversal detected: %q is outside root directory %q", patch.FilePath, boundaryLabel)
 		}
-		if hasUncleanSymlinkSegment(absRoot, filepath.ToSlash(rawRel)) || hasSymlinkSegment(absRoot, rel) {
+		if hasSymlinkSegment(absRoot, rel) {
 			return fmt.Errorf("refusing to write through symlink path %q", patch.FilePath)
 		}
 
@@ -455,7 +737,11 @@ func (p *Patcher) ApplyPatches(ctx context.Context, tfDir string, patches []mode
 		}
 		item := latestByRel[key]
 
-		if hasUncleanSymlinkSegment(absRoot, filepath.ToSlash(item.rawRel)) || hasSymlinkSegment(absRoot, key) {
+		escaped, hitSymlink := walkRelativeWithinRoot(absRoot, ".", filepath.ToSlash(item.rawRel))
+		if escaped {
+			return fmt.Errorf("path traversal detected: %q escapes root directory %q", item.rawRel, boundaryLabel)
+		}
+		if hitSymlink || hasSymlinkSegment(absRoot, key) {
 			return fmt.Errorf("refusing to write through symlink path %q", key)
 		}
 
@@ -463,7 +749,7 @@ func (p *Patcher) ApplyPatches(ctx context.Context, tfDir string, patches []mode
 		if err != nil {
 			return fmt.Errorf("checking target file %q: %w", key, err)
 		}
-		if lstat.Mode()&os.ModeSymlink != 0 {
+		if isSymlinkOrReparsePoint(lstat) {
 			return fmt.Errorf("refusing to write to symlink target %q", key)
 		}
 		if !lstat.Mode().IsRegular() {
@@ -606,36 +892,49 @@ type moduleSkipInfo struct {
 	guidance     string
 }
 
-// resolveModuleTarget resolves a module chain step-by-step starting from "." within absRoot
+// resolveModuleTarget resolves a module chain step-by-step starting from startDirRel within ws.absRoot
 // without ever falling back to scanning all repository .tf files.
-func resolveModuleTarget(absRoot string, filesByDir map[string][]*parsedTFFile, moduleChain []string) (string, *moduleSkipInfo) {
-	absRoot = filepath.Clean(absRoot)
-	currDir := "."
+func resolveModuleTarget(ctx context.Context, ws *tfWorkspace, startDirRel string, hasExplicitRepoRoot bool, moduleChain []string) (string, *moduleSkipInfo, error) {
+	currDir := path.Clean(filepath.ToSlash(startDirRel))
+	if currDir == "" {
+		currDir = "."
+	}
 
 	for _, rawMod := range moduleChain {
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
 		modName := stripIndexSuffix(rawMod)
 		if modName == "" {
 			return "", &moduleSkipInfo{
 				reason:   model.SkipReasonInvalidResourceAddress,
 				detail:   "Module chain contains an empty module segment.",
 				guidance: "Verify the plan resource address format and remediate manually.",
-			}
+			}, nil
 		}
 
-		nextDir, skip := resolveModuleStep(absRoot, filesByDir, currDir, modName)
+		nextDir, skip, err := resolveModuleStep(ctx, ws, currDir, modName, hasExplicitRepoRoot)
+		if err != nil {
+			return "", nil, err
+		}
 		if skip != nil {
-			return "", skip
+			return "", skip, nil
 		}
 		currDir = nextDir
 	}
 
-	return currDir, nil
+	return currDir, nil, nil
 }
 
 // resolveModuleStep resolves a single module.<modName> hop from currDir using explicit module blocks first,
 // then conventional ./modules/<modName> only when no explicit module block exists in currDir.
-func resolveModuleStep(absRoot string, filesByDir map[string][]*parsedTFFile, currDir, modName string) (string, *moduleSkipInfo) {
-	for _, pf := range filesByDir[currDir] {
+func resolveModuleStep(ctx context.Context, ws *tfWorkspace, currDir, modName string, hasExplicitRepoRoot bool) (string, *moduleSkipInfo, error) {
+	currFiles, err := ws.ensureDirLoaded(ctx, currDir)
+	if err != nil {
+		return "", nil, err
+	}
+
+	for _, pf := range currFiles {
 		block := findModuleBlock(pf.hclFile.Body(), modName)
 		if block == nil {
 			continue
@@ -648,7 +947,7 @@ func resolveModuleStep(absRoot string, filesByDir map[string][]*parsedTFFile, cu
 				filePath: pf.relPath,
 				detail:   fmt.Sprintf("Module block %q in %s does not declare a source attribute.", modName, pf.relPath),
 				guidance: "Declare a local module source or apply the required attribute change directly inside the module definition.",
-			}
+			}, nil
 		}
 
 		rawSource, isStatic := parseStaticStringAttr(srcAttr, pf.relPath)
@@ -658,7 +957,7 @@ func resolveModuleStep(absRoot string, filesByDir map[string][]*parsedTFFile, cu
 				filePath: pf.relPath,
 				detail:   fmt.Sprintf("Module %q in %s uses a non-literal source expression that cannot be resolved statically.", modName, pf.relPath),
 				guidance: "Replace the dynamic module source with a static local path or update the referenced module manually.",
-			}
+			}, nil
 		}
 
 		if rawSource == "" {
@@ -667,39 +966,47 @@ func resolveModuleStep(absRoot string, filesByDir map[string][]*parsedTFFile, cu
 				filePath: pf.relPath,
 				detail:   fmt.Sprintf("Module block %q in %s has an empty source attribute.", modName, pf.relPath),
 				guidance: "Set a valid local module source path or remediate the target module directly.",
-			}
+			}, nil
 		}
 
-		candRel, skip := classifyModuleSource(absRoot, currDir, modName, pf.relPath, rawSource)
+		candRel, skip := classifyModuleSource(ws.absRoot, currDir, modName, pf.relPath, rawSource, hasExplicitRepoRoot)
 		if skip != nil {
-			return "", skip
+			return "", skip, nil
 		}
-		if len(filesByDir[candRel]) == 0 {
+		targetFiles, err := ws.ensureDirLoaded(ctx, candRel)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(targetFiles) == 0 {
 			return "", &moduleSkipInfo{
 				reason:       model.SkipReasonUnresolvedLocalModule,
 				filePath:     pf.relPath,
 				moduleSource: rawSource,
 				detail:       fmt.Sprintf("Local module %q source %q (declared in %s) resolved to %q, which contains no .tf files.", modName, rawSource, pf.relPath, candRel),
 				guidance:     "Ensure the local module directory and .tf files exist within the Terraform workspace, or apply the fix directly in the module source.",
-			}
+			}, nil
 		}
-		return candRel, nil
+		return candRel, nil, nil
 	}
 
 	// No explicit module "<modName>" block in currDir; check conventional ./modules/<modName>.
 	convSource := "./" + path.Join("modules", modName)
-	candRel, skip := classifyModuleSource(absRoot, currDir, modName, "", convSource)
+	candRel, skip := classifyModuleSource(ws.absRoot, currDir, modName, "", convSource, hasExplicitRepoRoot)
 	if skip != nil {
-		return "", skip
+		return "", skip, nil
 	}
-	if len(filesByDir[candRel]) == 0 {
+	targetFiles, err := ws.ensureDirLoaded(ctx, candRel)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(targetFiles) == 0 {
 		return "", &moduleSkipInfo{
 			reason:   model.SkipReasonUnresolvedLocalModule,
 			detail:   fmt.Sprintf("Could not resolve local module %q from %q; no matching module block or ./modules/%s directory with .tf files was found.", modName, currDir, modName),
 			guidance: "Ensure the local module block and .tf files exist within the Terraform workspace, or apply the remediation manually.",
-		}
+		}, nil
 	}
-	return candRel, nil
+	return candRel, nil, nil
 }
 
 // findModuleBlock searches the top-level HCL body for `module "<modName>"`.
@@ -721,7 +1028,7 @@ func findModuleBlock(body *hclwrite.Body, modName string) *hclwrite.Block {
 
 // classifyModuleSource classifies a static module source string as external, path-traversal-blocked,
 // or a safe workspace-contained relative directory.
-func classifyModuleSource(absRoot, currDir, modName, declFilePath, rawSource string) (string, *moduleSkipInfo) {
+func classifyModuleSource(absRoot, currDir, modName, declFilePath, rawSource string, hasExplicitRepoRoot bool) (string, *moduleSkipInfo) {
 	if strings.Contains(rawSource, "://") || strings.Contains(rawSource, "::") {
 		return "", &moduleSkipInfo{
 			reason:       model.SkipReasonExternalModuleSource,
@@ -730,6 +1037,11 @@ func classifyModuleSource(absRoot, currDir, modName, declFilePath, rawSource str
 			detail:       fmt.Sprintf("Resource belongs to external/remote module %q (source %q in %s), which cannot be patched in the local repository.", modName, rawSource, declFilePath),
 			guidance:     "Pass the compliant configuration via module input variables in the caller block or update the upstream module source version.",
 		}
+	}
+
+	rootLabel := "Terraform root directory"
+	if hasExplicitRepoRoot {
+		rootLabel = "repository root directory"
 	}
 
 	if strings.ContainsRune(rawSource, 0) ||
@@ -742,7 +1054,7 @@ func classifyModuleSource(absRoot, currDir, modName, declFilePath, rawSource str
 			filePath:     declFilePath,
 			moduleSource: rawSource,
 			detail:       fmt.Sprintf("Blocked module %q source %q because absolute or root-anchored paths cannot be traversed safely.", modName, rawSource),
-			guidance:     "Replace the absolute module source with a relative path strictly inside the Terraform root directory or remediate manually.",
+			guidance:     fmt.Sprintf("Replace the absolute module source with a relative path strictly inside the %s or remediate manually.", rootLabel),
 		}
 	}
 
@@ -761,17 +1073,18 @@ func classifyModuleSource(absRoot, currDir, modName, declFilePath, rawSource str
 	currAbs := filepath.Join(absRoot, filepath.FromSlash(currDir))
 	candAbs := filepath.Clean(filepath.Join(currAbs, filepath.FromSlash(srcSlash)))
 	rel, err := filepath.Rel(absRoot, candAbs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	escaped, hitSymlink := walkRelativeWithinRoot(absRoot, currDir, srcSlash)
+	if escaped || err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", &moduleSkipInfo{
 			reason:       model.SkipReasonPathTraversalBlocked,
 			filePath:     declFilePath,
 			moduleSource: rawSource,
-			detail:       fmt.Sprintf("Blocked module %q source %q because it escapes the Terraform root directory.", modName, rawSource),
-			guidance:     "Move the module inside the Terraform root directory or remediate the external module directory directly.",
+			detail:       fmt.Sprintf("Blocked module %q source %q because it escapes the %s.", modName, rawSource, rootLabel),
+			guidance:     fmt.Sprintf("Move the module inside the %s or remediate the external module directory directly.", rootLabel),
 		}
 	}
 
-	if hasUncleanSymlinkSegment(currAbs, srcSlash) || hasSymlinkSegment(absRoot, rel) {
+	if hitSymlink || hasSymlinkSegment(absRoot, rel) {
 		return "", &moduleSkipInfo{
 			reason:       model.SkipReasonPathTraversalBlocked,
 			filePath:     declFilePath,
@@ -784,34 +1097,45 @@ func classifyModuleSource(absRoot, currDir, modName, declFilePath, rawSource str
 	return path.Clean(filepath.ToSlash(rel)), nil
 }
 
-// hasUncleanSymlinkSegment walks rawSlash relative to baseAbs before lexical ".." collapsing
-// so paths like "./symlink/../sibling" are caught and rejected as symlink traversals.
-func hasUncleanSymlinkSegment(baseAbs, rawSlash string) bool {
-	if rawSlash == "" || rawSlash == "." {
-		return false
+// walkRelativeWithinRoot walks rawSlash step-by-step starting from startRel under absRoot prior to
+// lexical cleaning, returning escaped=true if any ".." steps above absRoot (depth < 0) or hitSymlink=true
+// if any traversed segment is a symbolic link.
+func walkRelativeWithinRoot(absRoot, startRel, rawSlash string) (escaped bool, hitSymlink bool) {
+	depth := 0
+	cleanStart := path.Clean(filepath.ToSlash(startRel))
+	if cleanStart != "" && cleanStart != "." {
+		for _, seg := range strings.Split(cleanStart, "/") {
+			if seg != "" && seg != "." {
+				depth++
+			}
+		}
 	}
-	curr := filepath.Clean(baseAbs)
+	curr := filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(startRel)))
+
 	for _, seg := range strings.Split(rawSlash, "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
 		if seg == ".." {
+			if depth == 0 {
+				return true, false
+			}
+			depth--
 			curr = filepath.Dir(curr)
 			continue
 		}
+		depth++
 		curr = filepath.Join(curr, seg)
 		lstat, err := os.Lstat(curr)
-		if err != nil {
-			return false
-		}
-		if lstat.Mode()&os.ModeSymlink != 0 {
-			return true
+		if err == nil && isSymlinkOrReparsePoint(lstat) {
+			return false, true
 		}
 	}
-	return false
+	return false, false
 }
 
-// hasSymlinkSegment checks every path segment of rel inside absRoot for symlinks without resolving above absRoot.
+// hasSymlinkSegment checks every path segment of rel inside absRoot for symlinks or NTFS
+// reparse points/junctions without resolving above absRoot.
 func hasSymlinkSegment(absRoot, rel string) bool {
 	relSlash := path.Clean(filepath.ToSlash(rel))
 	if relSlash == "." || relSlash == "" {
@@ -827,7 +1151,7 @@ func hasSymlinkSegment(absRoot, rel string) bool {
 		if err != nil {
 			return false
 		}
-		if lstat.Mode()&os.ModeSymlink != 0 {
+		if isSymlinkOrReparsePoint(lstat) {
 			return true
 		}
 	}

@@ -1367,3 +1367,240 @@ process.exit(0);
 		}
 	})
 }
+
+func TestGitHubAction_RepoRootInputAndWorkingDirectory(t *testing.T) {
+	root := repoRoot(t)
+
+	t.Run("ActionYmlDeclaresRepoRoot", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join(root, "action.yml"))
+		if err != nil {
+			t.Fatalf("read action.yml: %v", err)
+		}
+		content := string(b)
+		if !strings.Contains(content, "repo-root:") {
+			t.Errorf("action.yml missing 'repo-root:' input")
+		}
+		if !strings.Contains(content, "INPUT_REPO_ROOT: ${{ inputs.repo-root }}") {
+			t.Errorf("action.yml missing INPUT_REPO_ROOT env wiring")
+		}
+	})
+
+	bash := resolveBash(t)
+	_ = resolveNode(t)
+	runScript := filepath.ToSlash(filepath.Join(root, ".github", "action", "run.sh"))
+
+	t.Run("RunSh_PassesRepoRootOnlyWhenNonEmpty", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			inputVal  string
+			wantValue string
+			wantFlag  bool
+		}{
+			{name: "Unset", inputVal: "", wantFlag: false},
+			{name: "Whitespace", inputVal: "   ", wantFlag: false},
+			{name: "RelativeRepoRoot", inputVal: "../..", wantFlag: true, wantValue: "../.."},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mockBinDir := t.TempDir()
+				invLog := filepath.Join(mockBinDir, "invocations.log")
+				mockScript := `#!/usr/bin/env node
+const fs = require("fs");
+const args = process.argv.slice(2);
+const cmd = args[0];
+fs.appendFileSync(process.env.INV_LOG, JSON.stringify(args) + "\n");
+const fmtIdx = args.indexOf("--format");
+const fmt = fmtIdx >= 0 ? args[fmtIdx + 1] : "table";
+
+if (cmd === "eval") {
+  if (fmt === "json") {
+    process.stdout.write(JSON.stringify({ passed: false, violations: [{ rule_id: "TEST-001", severity: "HIGH", resource_address: "module.storage.azurerm_storage_account.this", message: "bad" }] }));
+    process.exit(1);
+  }
+  if (fmt === "sarif") {
+    process.stdout.write(JSON.stringify({ version: "2.1.0", runs: [{ results: [{ ruleId: "TEST-001" }] }] }));
+    process.exit(1);
+  }
+  process.stdout.write("## Eval\n1 violation\n");
+  process.exit(1);
+}
+if (cmd === "remediate") {
+  if (fmt === "json") {
+    process.stdout.write(JSON.stringify({ patches: [{ file_path: "modules/storage/main.tf", resource_address: "module.storage.azurerm_storage_account.this", unified_diff: "+ https_traffic_only_enabled = true\n" }], skipped: [] }));
+    process.exit(0);
+  }
+  process.stdout.write("### Patch 1\n");
+  process.exit(0);
+}
+process.exit(0);
+`
+				mockPath := filepath.Join(mockBinDir, "tf-sim")
+				if err := os.WriteFile(mockPath, []byte(mockScript), 0o755); err != nil {
+					t.Fatalf("write mock tf-sim: %v", err)
+				}
+				if runtime.GOOS == "windows" {
+					cmdShim := "@echo off\r\nnode \"" + mockPath + "\" %*\r\n"
+					if err := os.WriteFile(filepath.Join(mockBinDir, "tf-sim.cmd"), []byte(cmdShim), 0o600); err != nil {
+						t.Fatalf("write tf-sim.cmd: %v", err)
+					}
+				}
+
+				tmpOut := t.TempDir()
+				ghOutput := filepath.Join(tmpOut, "github_output.txt")
+				_ = os.WriteFile(ghOutput, nil, 0o600)
+
+				cmd := exec.Command(bash, runScript)
+				env := append(os.Environ(),
+					"PATH="+mockBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+					"INPUT_MODE=audit",
+					"INPUT_PACK=aws",
+					"INPUT_PLAN=plan.json",
+					"INPUT_RUN_VERIFY=false",
+					"INPUT_REMEDIATE=true",
+					"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+					"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+					"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+					"INV_LOG="+invLog,
+				)
+				if tc.inputVal != "" {
+					env = append(env, "INPUT_REPO_ROOT="+tc.inputVal)
+				}
+				cmd.Env = env
+
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("run.sh failed: %v\n%s", err, string(out))
+				}
+
+				logBytes, err := os.ReadFile(invLog)
+				if err != nil {
+					t.Fatalf("read invocation log: %v", err)
+				}
+				remCalls := 0
+				for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
+					var args []string
+					if err := json.Unmarshal([]byte(line), &args); err != nil {
+						t.Fatalf("unmarshal logged args %q: %v", line, err)
+					}
+					if len(args) == 0 || args[0] != "remediate" {
+						continue
+					}
+					remCalls++
+					idx := -1
+					for i, a := range args {
+						if a == "--repo-root" {
+							idx = i
+							break
+						}
+					}
+					if tc.wantFlag {
+						if idx < 0 || idx+1 >= len(args) || args[idx+1] != tc.wantValue {
+							t.Errorf("remediate args %v: expected --repo-root %q", args, tc.wantValue)
+						}
+					} else if idx >= 0 {
+						t.Errorf("remediate args %v: expected --repo-root to be omitted", args)
+					}
+				}
+				if remCalls == 0 {
+					t.Errorf("expected at least one remediate call")
+				}
+			})
+		}
+	})
+
+	t.Run("RealBinary_WorkingDirectoryWithRelativeRepoRoot", func(t *testing.T) {
+		binDir := t.TempDir()
+		buildTestBinary(t, binDir)
+
+		repoWork := t.TempDir()
+		layersProd := filepath.Join(repoWork, "layers", "prod")
+		modStorage := filepath.Join(repoWork, "modules", "storage")
+		for _, dir := range []string{layersProd, modStorage} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+
+		rootTF := `module "storage" {
+  source = "../../modules/storage"
+}
+`
+		modTF := `resource "azurerm_storage_account" "this" {
+  name                       = "prodstorageacct"
+  https_traffic_only_enabled = false
+}
+`
+		planJSON := `{
+  "format_version": "1.2",
+  "terraform_version": "1.8.0",
+  "resource_changes": [
+    {
+      "address": "module.storage.azurerm_storage_account.this",
+      "mode": "managed",
+      "type": "azurerm_storage_account",
+      "name": "this",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "prodstorageacct",
+          "https_traffic_only_enabled": false
+        }
+      }
+    }
+  ]
+}`
+		if err := os.WriteFile(filepath.Join(layersProd, "main.tf"), []byte(rootTF), 0o600); err != nil {
+			t.Fatalf("write layers/prod/main.tf: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(modStorage, "main.tf"), []byte(modTF), 0o600); err != nil {
+			t.Fatalf("write modules/storage/main.tf: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(layersProd, "plan.json"), []byte(planJSON), 0o600); err != nil {
+			t.Fatalf("write layers/prod/plan.json: %v", err)
+		}
+
+		tmpOut := t.TempDir()
+		ghOutput := filepath.Join(tmpOut, "github_output.txt")
+		ghSummary := filepath.Join(tmpOut, "step_summary.md")
+		_ = os.WriteFile(ghOutput, nil, 0o600)
+		_ = os.WriteFile(ghSummary, nil, 0o600)
+
+		policyPath := filepath.ToSlash(filepath.Join(root, "testdata", "policies", "storage_encryption.rego"))
+
+		cmd := exec.Command(bash, runScript)
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"INPUT_MODE=audit",
+			"INPUT_POLICY="+policyPath,
+			"INPUT_PLAN=plan.json",
+			"INPUT_RUN_VERIFY=false",
+			"INPUT_REMEDIATE=true",
+			"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(layersProd),
+			"INPUT_TF_DIR=.",
+			"INPUT_REPO_ROOT=../..",
+			"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+			"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+			"GITHUB_STEP_SUMMARY="+filepath.ToSlash(ghSummary),
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("run.sh failed: %v\n%s", err, string(out))
+		}
+
+		outputs := parseGitHubOutput(t, ghOutput)
+		if outputs["patches-count"] != "1" {
+			t.Errorf("expected patches-count=1, got %q", outputs["patches-count"])
+		}
+		if outputs["skipped-count"] != "0" {
+			t.Errorf("expected skipped-count=0, got %q", outputs["skipped-count"])
+		}
+
+		mdBytes, err := os.ReadFile(outputs["markdown-file"])
+		if err != nil {
+			t.Fatalf("read markdown-file %q: %v", outputs["markdown-file"], err)
+		}
+		if !strings.Contains(string(mdBytes), "modules/storage/main.tf") {
+			t.Errorf("expected sticky PR comment to contain modules/storage/main.tf diff, got:\n%s", string(mdBytes))
+		}
+	})
+}
