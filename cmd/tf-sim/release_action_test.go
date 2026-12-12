@@ -1802,3 +1802,379 @@ func TestGitHubAction_SeverityAndExceptions(t *testing.T) {
 		}
 	})
 }
+
+func TestActionCommentPRModes(t *testing.T) {
+	root := repoRoot(t)
+
+	t.Run("ActionYmlCommentStepGatingAndEnv", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join(root, "action.yml"))
+		if err != nil {
+			t.Fatalf("read action.yml: %v", err)
+		}
+		content := string(b)
+		for _, want := range []string{
+			"on-violation",
+			"if: steps.evaluate.outputs.has-comment == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')",
+			"COMMENT_UPDATE_ONLY: ${{ steps.evaluate.outputs.comment-update-only }}",
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("action.yml missing %q", want)
+			}
+		}
+		if strings.Contains(content, "inputs.comment-pr == 'true'") {
+			t.Errorf("action.yml must not gate comment step on inputs.comment-pr == 'true'")
+		}
+	})
+
+	bash := resolveBash(t)
+	_ = resolveNode(t)
+	runScript := filepath.ToSlash(filepath.Join(root, ".github", "action", "run.sh"))
+
+	binDir := t.TempDir()
+	buildTestBinary(t, binDir)
+
+	policyPath := filepath.ToSlash(filepath.Join(root, "testdata", "policies", "storage_encryption.rego"))
+	brokenPolicyPath := filepath.ToSlash(filepath.Join(root, "testdata", "policies", "broken_fail_open.rego"))
+	schemaPath := filepath.ToSlash(filepath.Join(root, "testdata", "schemas", "multicloud_schema.json"))
+	violatingPlanPath := filepath.ToSlash(filepath.Join(root, "testdata", "plans", "repo_payments_aws.json"))
+
+	cleanPlanFile := filepath.Join(t.TempDir(), "clean_plan.json")
+	if err := os.WriteFile(cleanPlanFile, []byte(`{"format_version":"1.2","resource_changes":[]}`), 0o600); err != nil {
+		t.Fatalf("write clean_plan.json: %v", err)
+	}
+	cleanPlanPath := filepath.ToSlash(cleanPlanFile)
+
+	excFile := filepath.Join(t.TempDir(), "exceptions.yaml")
+	if err := os.WriteFile(excFile, []byte(`exceptions:
+  - rule_id: AWS-S3-ENCRYPT-001
+    resource_address: aws_s3_bucket.unencrypted_reports
+    reason: Approved temporary exception
+    expires: "2099-01-01"
+`), 0o600); err != nil {
+		t.Fatalf("write exceptions.yaml: %v", err)
+	}
+	excPath := filepath.ToSlash(excFile)
+
+	runCase := func(t *testing.T, extraEnv ...string) map[string]string {
+		t.Helper()
+		tmpOut := t.TempDir()
+		ghOutput := filepath.Join(tmpOut, "github_output.txt")
+		ghSummary := filepath.Join(tmpOut, "step_summary.md")
+		_ = os.WriteFile(ghOutput, nil, 0o600)
+		_ = os.WriteFile(ghSummary, nil, 0o600)
+
+		cmd := exec.Command(bash, runScript)
+		env := append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"INPUT_MODE=audit",
+			"INPUT_REMEDIATE=false",
+			"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+			"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+			"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+			"GITHUB_STEP_SUMMARY="+filepath.ToSlash(ghSummary),
+		)
+		cmd.Env = append(env, extraEnv...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("run.sh failed: %v\n%s", err, string(out))
+		}
+		return parseGitHubOutput(t, ghOutput)
+	}
+
+	cases := []struct {
+		name               string
+		extraEnv           []string
+		wantHasComment     string
+		wantUpdateOnly     string
+		wantViolations     string
+	}{
+		{
+			name: "Always_Clean",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR=always",
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + cleanPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "true",
+			wantUpdateOnly: "false",
+			wantViolations: "0",
+		},
+		{
+			name: "TrueAlias_Clean",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR= TRUE ",
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + cleanPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "true",
+			wantUpdateOnly: "false",
+			wantViolations: "0",
+		},
+		{
+			name: "Never_Violation",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR=never",
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + violatingPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "false",
+			wantUpdateOnly: "false",
+			wantViolations: "1",
+		},
+		{
+			name: "FalseAlias_Violation",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR=FALSE",
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + violatingPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "false",
+			wantUpdateOnly: "false",
+			wantViolations: "1",
+		},
+		{
+			name: "OnViolation_Clean_SetsUpdateOnly",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR=on-violation",
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + cleanPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "true",
+			wantUpdateOnly: "true",
+			wantViolations: "0",
+		},
+		{
+			name: "OnViolation_BlockingViolation_CreatesOrUpdates",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR= ON-VIOLATION ",
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + violatingPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "true",
+			wantUpdateOnly: "false",
+			wantViolations: "1",
+		},
+		{
+			name: "OnViolation_AdvisoryBelowThreshold_CreatesOrUpdates",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR=on-violation",
+				"INPUT_MODE=enforce",
+				"INPUT_FAIL_ON_SEVERITY=CRITICAL",
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + violatingPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "true",
+			wantUpdateOnly: "false",
+			wantViolations: "1",
+		},
+		{
+			name: "OnViolation_100PercentWaived_SetsUpdateOnly",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR=on-violation",
+				"INPUT_MODE=enforce",
+				"INPUT_EXCEPTIONS=" + excPath,
+				"INPUT_POLICY=" + policyPath,
+				"INPUT_PLAN=" + violatingPlanPath,
+				"INPUT_RUN_VERIFY=false",
+			},
+			wantHasComment: "true",
+			wantUpdateOnly: "true",
+			wantViolations: "0",
+		},
+		{
+			name: "OnViolation_VerifyFailure_CreatesOrUpdates",
+			extraEnv: []string{
+				"INPUT_COMMENT_PR=on-violation",
+				"INPUT_POLICY=" + brokenPolicyPath,
+				"INPUT_SCHEMA=" + schemaPath,
+				"INPUT_RUN_VERIFY=true",
+			},
+			wantHasComment: "true",
+			wantUpdateOnly: "false",
+			wantViolations: "0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outputs := runCase(t, tc.extraEnv...)
+			if outputs["has-comment"] != tc.wantHasComment {
+				t.Errorf("has-comment = %q, want %q", outputs["has-comment"], tc.wantHasComment)
+			}
+			if outputs["comment-update-only"] != tc.wantUpdateOnly {
+				t.Errorf("comment-update-only = %q, want %q", outputs["comment-update-only"], tc.wantUpdateOnly)
+			}
+			if outputs["violations-count"] != tc.wantViolations {
+				t.Errorf("violations-count = %q, want %q", outputs["violations-count"], tc.wantViolations)
+			}
+		})
+	}
+
+	t.Run("InvalidCommentPR_Exits2", func(t *testing.T) {
+		tmpOut := t.TempDir()
+		ghOutput := filepath.Join(tmpOut, "github_output.txt")
+		_ = os.WriteFile(ghOutput, nil, 0o600)
+
+		cmd := exec.Command(bash, runScript)
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"INPUT_MODE=audit",
+			"INPUT_POLICY="+policyPath,
+			"INPUT_PLAN="+cleanPlanPath,
+			"INPUT_RUN_VERIFY=false",
+			"INPUT_COMMENT_PR=sometimes",
+			"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(root),
+			"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+			"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected run.sh to exit 2 on invalid INPUT_COMMENT_PR, got exit 0\n%s", string(out))
+		}
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 2 {
+			t.Errorf("expected exit code 2, got %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "invalid comment-pr") {
+			t.Errorf("expected error message mentioning invalid comment-pr, got: %s", string(out))
+		}
+	})
+}
+
+func TestActionCommentScript_UpdateOnlyMode(t *testing.T) {
+	node := resolveNode(t)
+	root := repoRoot(t)
+	commentScript := filepath.ToSlash(filepath.Join(root, ".github", "action", "comment.cjs"))
+
+	tmpDir := t.TempDir()
+	bodyFile := filepath.Join(tmpDir, "comment.md")
+	marker := "<!-- tf-sim-sticky-comment:key=stack-clean -->"
+	passedBody := marker + "\n## tf-sim Policy Report\n| **Verdict** | ✅ Passed |\n"
+	if err := os.WriteFile(bodyFile, []byte(passedBody), 0o600); err != nil {
+		t.Fatalf("write comment body: %v", err)
+	}
+
+	harness := filepath.Join(tmpDir, "harness_update_only.cjs")
+	harnessCode := `
+const postComment = require(process.argv[2]);
+const hasExisting = process.argv[3] === "existing";
+
+(async () => {
+  const calls = { created: [], updated: [], infos: [] };
+  const botUser = { login: "github-actions[bot]", type: "Bot" };
+  const existingComments = hasExisting
+    ? [{ id: 42, user: botUser, body: "<!-- tf-sim-sticky-comment:key=stack-clean -->\n❌ Failed (Enforce Mode)" }]
+    : [{ id: 10, user: botUser, body: "<!-- tf-sim-sticky-comment:key=other-stack -->\nold" }];
+
+  const github = {
+    paginate: async () => existingComments,
+    rest: {
+      issues: {
+        listComments: () => {},
+        createComment: async (args) => { calls.created.push(args); return { data: { id: 99 } }; },
+        updateComment: async (args) => { calls.updated.push(args); return { data: { id: args.comment_id } }; }
+      }
+    }
+  };
+  const context = {
+    repo: { owner: "justr00t", repo: "tf-sim" },
+    payload: { pull_request: { number: 15 } },
+    issue: { number: 15 }
+  };
+  const core = {
+    info: (m) => calls.infos.push(m),
+    warning: () => {}
+  };
+
+  const res = await postComment({ github, context, core });
+  process.stdout.write(JSON.stringify({ res, calls }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	if err := os.WriteFile(harness, []byte(harnessCode), 0o600); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+
+	runHarness := func(t *testing.T, existingArg, updateOnlyEnv string) struct {
+		Res struct {
+			Action    string `json:"action"`
+			CommentID int    `json:"comment_id"`
+		} `json:"res"`
+		Calls struct {
+			Created []map[string]any `json:"created"`
+			Updated []map[string]any `json:"updated"`
+			Infos   []string         `json:"infos"`
+		} `json:"calls"`
+	} {
+		t.Helper()
+		cmd := exec.Command(node, harness, commentScript, existingArg)
+		cmd.Env = append(os.Environ(),
+			"COMMENT_BODY_FILE="+bodyFile,
+			"COMMENT_MARKER="+marker,
+			"COMMENT_UPDATE_ONLY="+updateOnlyEnv,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node harness failed: %v\n%s", err, string(out))
+		}
+		var parsed struct {
+			Res struct {
+				Action    string `json:"action"`
+				CommentID int    `json:"comment_id"`
+			} `json:"res"`
+			Calls struct {
+				Created []map[string]any `json:"created"`
+				Updated []map[string]any `json:"updated"`
+				Infos   []string         `json:"infos"`
+			} `json:"calls"`
+		}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal harness output: %v\n%s", err, string(out))
+		}
+		return parsed
+	}
+
+	t.Run("UpdateOnly_NoExisting_SkipsCreate", func(t *testing.T) {
+		got := runHarness(t, "none", "true")
+		if got.Res.Action != "skipped" {
+			t.Errorf("action = %q, want %q", got.Res.Action, "skipped")
+		}
+		if len(got.Calls.Created) != 0 || len(got.Calls.Updated) != 0 {
+			t.Errorf("expected zero create/update calls, got created=%d updated=%d", len(got.Calls.Created), len(got.Calls.Updated))
+		}
+		if len(got.Calls.Infos) == 0 {
+			t.Errorf("expected core.info log when skipping comment creation")
+		}
+	})
+
+	t.Run("UpdateOnly_ExistingStaleFailure_UpdatesToPassed", func(t *testing.T) {
+		got := runHarness(t, "existing", "true")
+		if got.Res.Action != "updated" || got.Res.CommentID != 42 {
+			t.Errorf("got res=%+v, want action=updated comment_id=42", got.Res)
+		}
+		if len(got.Calls.Created) != 0 || len(got.Calls.Updated) != 1 {
+			t.Errorf("expected 0 create and 1 update, got created=%d updated=%d", len(got.Calls.Created), len(got.Calls.Updated))
+		}
+		if body, _ := got.Calls.Updated[0]["body"].(string); !strings.Contains(body, "✅ Passed") {
+			t.Errorf("expected updated comment body to contain ✅ Passed, got: %q", body)
+		}
+	})
+
+	t.Run("CreateAllowed_NoExisting_CreatesComment", func(t *testing.T) {
+		got := runHarness(t, "none", "false")
+		if got.Res.Action != "created" || got.Res.CommentID != 99 {
+			t.Errorf("got res=%+v, want action=created comment_id=99", got.Res)
+		}
+		if len(got.Calls.Created) != 1 || len(got.Calls.Updated) != 0 {
+			t.Errorf("expected 1 create and 0 update, got created=%d updated=%d", len(got.Calls.Created), len(got.Calls.Updated))
+		}
+	})
+}

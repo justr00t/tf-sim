@@ -313,7 +313,7 @@ jobs:
           plan: "plan.json"
           tf-dir: "."
           remediate: "true"
-          comment-pr: "true"
+          comment-pr: "on-violation" # always (alias: true, default) | on-violation | never (alias: false)
           upload-sarif: "true"
           mode: "enforce"
 ```
@@ -330,7 +330,7 @@ Adopt `tf-sim` across existing repositories without blocking engineering teams o
 
 #### Action Inputs & Outputs Reference
 
-- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `include-no-op` (`'false'`), `fail-on-severity` (`'LOW'`), `exceptions` (`''`), `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-root` (`''`, optional `--repo-root` boundary; relative values resolve from `working-directory`, or pass `${{ github.workspace }}`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
+- **Inputs**: `version` (default `'latest'`), `binary-path`, `mode` (`'enforce'`), `policy`, `pack`, `plan`, `include-no-op` (`'false'`), `fail-on-severity` (`'LOW'`), `exceptions` (`''`), `schema`, `run-verify` (`'true'`), `pass-fixtures`, `fail-fixtures`, `remediate` (`'true'`), `tf-dir` (`'.'`), `repo-root` (`''`, optional `--repo-root` boundary; relative values resolve from `working-directory`, or pass `${{ github.workspace }}`), `repo-name`, `working-directory` (`'.'`), `comment-pr` (`'true'`; accepts `always` / `true`, `on-violation` to suppress clean comments in multi-stack matrix workflows while still updating stale failure comments to `✅ Passed`, or `never` / `false`), `comment-key` (`'default'`), `upload-sarif` (`'false'`), `sarif-category` (`'tf-sim'`), `github-token` (`'${{ github.token }}'`).
 - **Outputs**: `verify-exit-code`, `eval-exit-code`, `exit-code`, `violations-count`, `waived-count`, `patches-count`, `skipped-count`, `sarif-file`, `markdown-file`.
 
 ---
