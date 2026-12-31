@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>tf-sim · Policy Lifecycle &amp; Blast-Radius Control Plane (Basel Brass)</title>
+  <title>tf-sim · Policy Lifecycle &amp; Blast-Radius Control Plane</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,600;1,400&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,500&display=swap" rel="stylesheet">
@@ -19,7 +19,7 @@
     <header class="top-ledger-bar">
       <div class="brand-cell">
         <span class="brand-mark">tf-sim // control-plane</span>
-        <span class="brand-rev">v0.4.2 · OPA v1</span>
+        <span class="brand-rev" id="brand-rev">OPA v1</span>
       </div>
       <div class="context-strip" role="group" aria-label="Active Workspace Corpus">
         <div class="kv-item">
@@ -46,7 +46,7 @@
         <div class="pane-left">
           <div class="pane-toolbar">
             <p class="pane-heading">1. Upload Files from Browser (Local Sandbox)</p>
-            <span class="code-inline">POST /api/workspace/upload</span>
+            <span class="code-inline">Local browser upload</span>
           </div>
           <div class="drawer-form-stack">
             <div class="form-field">
@@ -247,7 +247,7 @@
         <div class="section-header-bar">
           <div>
             <h2 class="section-title" id="heading-backtest" tabindex="-1">Multi-Repository Blast-Radius Ledger</h2>
-            <p class="provider-meta">Deterministic evaluation across historical Terraform plan JSON snapshots (`format_version: 1.2`).</p>
+            <p class="provider-meta">Deterministic evaluation across historical Terraform plan JSON snapshots (<code>format_version: 1.2</code>).</p>
           </div>
           <div class="kv-item" role="group" aria-label="Filter Provider">
             <span class="kv-label">Filter Provider:</span>
@@ -367,7 +367,7 @@
         <div class="section-header-bar">
           <div>
             <h2 class="section-title" id="heading-verify" tabindex="-1">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
-            <p class="provider-meta">Static walk of `rc.change.after.&lt;attr&gt;` references against `testdata/schemas/multicloud_schema.json` to prevent silent fail-open rules.</p>
+            <p class="provider-meta">Static walk of <code>rc.change.after.&lt;attr&gt;</code> references against <code>testdata/schemas/multicloud_schema.json</code> to prevent silent fail-open rules.</p>
           </div>
           <div class="kv-item" role="group" aria-label="Inspect Policy File">
             <span class="kv-label">Inspect Policy File:</span>
@@ -477,7 +477,7 @@
       <section id="panel-remediate" class="stage-panel" role="tabpanel" aria-labelledby="tab-remediate" hidden>
         <div class="section-header-bar">
           <div>
-            <h2 class="section-title" id="heading-remediate" tabindex="-1">Surgical HCL AST Remediation Reviewer (`hclwrite`)</h2>
+            <h2 class="section-title" id="heading-remediate" tabindex="-1">Surgical HCL AST Remediation Reviewer (<code>hclwrite</code>)</h2>
             <p class="provider-meta">In-place AST mutation preserves existing developer comments and formatting while resolving policy violations.</p>
           </div>
           <div class="kv-item" role="group" aria-label="Select Repository Patch">
@@ -542,7 +542,7 @@
 
     <footer class="ledger-footer">
       <span>tf-sim · Local-First Terraform &amp; OpenTofu Policy Lifecycle Workbench</span>
-      <span>Candidate A: Basel Brass · Swiss Modular Grid · Seed 92.01°</span>
+      <span>OPA Rego v1 · Comment-Safe HCL Remediation</span>
     </footer>
   </div>
 </body>

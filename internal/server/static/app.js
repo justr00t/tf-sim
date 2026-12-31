@@ -723,24 +723,30 @@
 
       return (
         '<tr data-provider="' + escapeHtml(provShort) + '" data-row-patch="' + escapeHtml(patchKey) + '">' +
-          '<th scope="row" class="sticky-repo-col">' +
-            '<div class="repo-name">' + escapeHtml(r.repo_name) + '</div>' +
-            '<span class="repo-path">' + escapeHtml(r.source_path) + '</span>' +
+          '<th scope="row">' +
+            '<div class="cell-stack">' +
+              '<strong>' + escapeHtml(r.repo_name) + '</strong>' +
+              '<span class="code-inline">' + escapeHtml(r.source_path) + '</span>' +
+            '</div>' +
           '</th>' +
           '<td><span class="code-inline">' + escapeHtml(provBadgeLabel) + '</span></td>' +
           '<td class="tabular">' +
-            '<div>' + totalRes + ' resource' + (totalRes === 1 ? '' : 's') + '</div>' +
-            '<div class="provider-sub">' + escapeHtml(evalSub) + '</div>' +
+            '<div class="cell-stack">' +
+              '<span>' + totalRes + ' resource' + (totalRes === 1 ? '' : 's') + '</span>' +
+              '<span class="provider-meta">' + escapeHtml(evalSub) + '</span>' +
+            '</div>' +
           '</td>' +
-          '<td><span class="' + badgeCls + '">' + escapeHtml(badgeTxt) + '</span></td>' +
+          '<td class="verdict-cell"><span class="' + badgeCls + '">' + escapeHtml(badgeTxt) + '</span></td>' +
           '<td>' +
-            '<div><span class="code-inline">' + escapeHtml(ruleId) + '</span></div>' +
-            '<div class="violation-addr">' + escapeHtml(resAddr) + '</div>' +
+            '<div class="cell-stack">' +
+              '<span class="code-inline">' + escapeHtml(ruleId) + '</span>' +
+              '<span class="mono-val">' + escapeHtml(resAddr) + '</span>' +
+            '</div>' +
           '</td>' +
           '<td>' +
-            '<div class="row-actions">' +
-              '<button type="button" class="tactile-btn" data-open-patch="' + escapeHtml(patchKey) + '" aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '">Preview HCL Patch &rarr;</button>' +
-              '<button type="button" class="tactile-btn" data-goto-view="verify" aria-label="Inspect Rule for ' + escapeHtml(r.repo_name) + '">Inspect Rule</button>' +
+            '<div class="cell-actions">' +
+              '<button type="button" class="deep-link-btn" data-open-patch="' + escapeHtml(patchKey) + '" aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '">Preview HCL Patch &rarr;</button>' +
+              '<button type="button" class="deep-link-btn" data-goto-view="verify" aria-label="Inspect Rule for ' + escapeHtml(r.repo_name) + '">Inspect Rule</button>' +
             '</div>' +
           '</td>' +
         '</tr>'
@@ -943,10 +949,22 @@
     }
   }
 
+  function formatBrandRev(version) {
+    const trimmed = typeof version === 'string' ? version.trim() : '';
+    if (!trimmed) return 'OPA v1';
+    const label = (trimmed === 'dev' || /^v/i.test(trimmed)) ? trimmed : 'v' + trimmed;
+    return label + ' · OPA v1';
+  }
+
   function renderFullWorkspaceFromAPI(ws) {
     if (!ws) return;
     const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
     const stateName = isEmpty ? 'empty' : (ws.state || 'violations-detected');
+
+    const brandRevEl = document.getElementById('brand-rev');
+    if (brandRevEl && typeof ws.version === 'string' && ws.version.trim()) {
+      brandRevEl.textContent = formatBrandRev(ws.version);
+    }
 
     root.setAttribute('data-state', stateName);
     statePills.forEach(function (b) {

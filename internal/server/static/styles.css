@@ -247,6 +247,7 @@ header.top-ledger-bar {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   max-width: 100%;
   min-width: 0;
 }
@@ -283,7 +284,9 @@ span.kv-val {
   border: 1px solid var(--border-subtle);
   display: inline-flex;
   align-items: center;
-  white-space: nowrap;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .drawer-state-presets {
@@ -531,6 +534,7 @@ nav.stage-nav-bar {
   background-color: var(--surface);
   gap: 0.75rem;
   flex-wrap: nowrap;
+  min-width: 0;
 }
 
 .stage-tab-group {
@@ -1081,6 +1085,7 @@ textarea.rego-live-textarea::placeholder {
   }
 
   span.kv-val,
+  .context-strip span.kv-val,
   #cli-cmd-preview,
   nav.stage-nav-bar #cli-cmd-preview,
   button.tactile-btn,
