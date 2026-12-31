@@ -174,7 +174,7 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 	}
 	pkgName := strings.Join(uniquePkgs, ", ")
 
-	compiler := ast.NewCompiler()
+	compiler := ast.NewCompiler().WithCapabilities(engine.SafeCapabilities())
 	compiler.Compile(modulesMap)
 	if compiler.Failed() {
 		var diags []model.SchemaDiagnostic

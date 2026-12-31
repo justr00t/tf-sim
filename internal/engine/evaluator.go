@@ -353,8 +353,11 @@ func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.Po
 				return nil, err
 			}
 
-			regoOpts := make([]func(*rego.Rego), 0, 1+len(rawFiles))
-			regoOpts = append(regoOpts, rego.Query("data."+pkg+"."+entrypoint))
+			regoOpts := make([]func(*rego.Rego), 0, 2+len(rawFiles))
+			regoOpts = append(regoOpts,
+				rego.Query("data."+pkg+"."+entrypoint),
+				rego.Capabilities(SafeCapabilities()),
+			)
 			for _, rf := range rawFiles {
 				regoOpts = append(regoOpts, rego.Module(rf.path, rf.content))
 			}
