@@ -774,6 +774,11 @@
     const astPill = document.getElementById('verdict-ast-pill');
     const title = document.getElementById('verdict-title');
     const desc = document.getElementById('verdict-desc');
+    const verdictUploadBtn = document.getElementById('btn-verdict-open-loader');
+
+    if (verdictUploadBtn) {
+      verdictUploadBtn.hidden = !isEmpty;
+    }
 
     if (isEmpty) {
       if (stamp) {
@@ -782,7 +787,7 @@
       }
       if (astPill) astPill.textContent = 'AST & Schema Check: IDLE (0 Loaded)';
       if (title) {
-        title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded · Click <button type="button" class="state-pill" data-open-loader="open">+ Load / Upload Files</button> to evaluate plans';
+        title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded';
       }
       if (desc) {
         desc.textContent = 'No Terraform plan snapshots or Rego policies are currently loaded. Upload your own plan.json and .rego files from the browser, configure local workspace paths, or load the 3-cloud sample corpus.';
@@ -897,14 +902,14 @@
       const patchKeys = Object.keys(livePatches);
       if (patchKeys.length > 0) {
         patchSelectorGroup.innerHTML =
-          '<span class="filter-label">Repository Target:</span>' +
+          '<span class="kv-label">Repository Target:</span>' +
           patchKeys.map(function (k, idx) {
             const p = livePatches[k];
-            return '<button type="button" class="filter-btn" data-select-patch="' + escapeHtml(k) + '" aria-pressed="' + (idx === 0 ? 'true' : 'false') + '">' + escapeHtml(k) + ' (' + escapeHtml(p.addr || 'main.tf') + ')</button>';
+            return '<button type="button" class="deep-link-btn" data-select-patch="' + escapeHtml(k) + '" aria-pressed="' + (idx === 0 ? 'true' : 'false') + '">' + escapeHtml(k) + ' (' + escapeHtml(p.addr || 'main.tf') + ')</button>';
           }).join('');
         bindPatchSelectButtons();
       } else {
-        patchSelectorGroup.innerHTML = '<span class="filter-label">Repository Target: None Staged</span>';
+        patchSelectorGroup.innerHTML = '<span class="kv-label">Repository Target: None Staged</span>';
       }
     }
 
@@ -944,6 +949,10 @@
     const title = document.getElementById('verdict-title');
     const desc = document.getElementById('verdict-desc');
     const polPill = document.getElementById('active-policy-pill');
+    const verdictUploadBtn = document.getElementById('btn-verdict-open-loader');
+    if (verdictUploadBtn) {
+      verdictUploadBtn.hidden = true;
+    }
 
     if (stateName === 'fail-open-caught') {
       activePolicyFile = 'broken_fail_open.rego';
