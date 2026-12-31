@@ -482,3 +482,87 @@ func TestLoadPolicies_OversizedPolicyFile_ReturnsSizeLimitError(t *testing.T) {
 		}
 	})
 }
+
+func TestListPackRules_AllAndFiltered(t *testing.T) {
+	t.Parallel()
+
+	allRules, err := policy.ListPackRules(nil)
+	if err != nil {
+		t.Fatalf("ListPackRules(nil) unexpected error: %v", err)
+	}
+	if len(allRules) != 28 {
+		t.Fatalf("expected 28 total bundled rules, got %d", len(allRules))
+	}
+
+	// Verify deterministic sorting by Pack ASC, RuleID ASC and non-empty extracted metadata.
+	seenIDs := make(map[string]bool, len(allRules))
+	byID := make(map[string]policy.PackRuleInfo, len(allRules))
+	for i, r := range allRules {
+		if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {
+			t.Errorf("rule[%d] has incomplete metadata: %+v", i, r)
+		}
+		if seenIDs[r.RuleID] {
+			t.Errorf("duplicate rule_id %q in bundled packs", r.RuleID)
+		}
+		seenIDs[r.RuleID] = true
+		byID[r.RuleID] = r
+		if i > 0 {
+			prev := allRules[i-1]
+			if prev.Pack > r.Pack || (prev.Pack == r.Pack && prev.RuleID >= r.RuleID) {
+				t.Errorf("rules not sorted deterministically at index %d: prev=%+v curr=%+v", i, prev, r)
+			}
+		}
+	}
+
+	// Spot-check rule with remediation.description and rule without remediation block (fallback to sprintf message).
+	s3Pab := byID["aws-s3-pab-acls"]
+	if s3Pab.Pack != "aws" || s3Pab.Severity != "HIGH" || s3Pab.ResourceType != "aws_s3_bucket_public_access_block" {
+		t.Errorf("unexpected metadata for aws-s3-pab-acls: %+v", s3Pab)
+	}
+	if !strings.Contains(s3Pab.Description, "block_public_acls = true") {
+		t.Errorf("unexpected description for aws-s3-pab-acls: %q", s3Pab.Description)
+	}
+
+	gcpSQL := byID["gcp-sql-ssl"]
+	if gcpSQL.Pack != "gcp" || gcpSQL.Severity != "HIGH" || gcpSQL.ResourceType != "google_sql_database_instance" {
+		t.Errorf("unexpected metadata for gcp-sql-ssl: %+v", gcpSQL)
+	}
+	if !strings.Contains(gcpSQL.Description, "ssl_mode") {
+		t.Errorf("unexpected description for gcp-sql-ssl: %q", gcpSQL.Description)
+	}
+
+	// Filter by single and multiple packs.
+	for _, tc := range []struct {
+		name      string
+		packs     []string
+		wantCount int
+	}{
+		{name: "AWS", packs: []string{"aws"}, wantCount: 12},
+		{name: "Azure", packs: []string{"azure"}, wantCount: 8},
+		{name: "GCP", packs: []string{"gcp"}, wantCount: 8},
+		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 20},
+		{name: "All", packs: []string{"all"}, wantCount: 28},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := policy.ListPackRules(tc.packs)
+			if err != nil {
+				t.Fatalf("ListPackRules(%v) unexpected error: %v", tc.packs, err)
+			}
+			if len(got) != tc.wantCount {
+				t.Errorf("ListPackRules(%v) count = %d, want %d", tc.packs, len(got), tc.wantCount)
+			}
+		})
+	}
+
+	// Invalid / empty pack names must fail.
+	for _, bad := range [][]string{{"unknown"}, {"aws,oracle"}, {""}, {"aws,"}, {" , "}} {
+		if _, err := policy.ListPackRules(bad); err == nil {
+			t.Errorf("ListPackRules(%v) expected error, got nil", bad)
+		}
+		if _, err := policy.ListPacksFiltered(bad); err == nil {
+			t.Errorf("ListPacksFiltered(%v) expected error, got nil", bad)
+		}
+	}
+}
+

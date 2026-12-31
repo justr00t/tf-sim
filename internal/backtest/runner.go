@@ -31,6 +31,8 @@ type Runner struct {
 	failOnSeverity   string
 	failOnWarn       bool
 	exceptions       *policy.ExceptionSet
+	data             map[string]any
+	ruleFilter       *policy.RuleFilter
 	nowFn            func() time.Time
 }
 
@@ -87,12 +89,26 @@ func WithExceptions(exceptions *policy.ExceptionSet) Option {
 	}
 }
 
+// WithRuleFilter configures include/exclude rule_id glob filtering applied across all backtested snapshots.
+func WithRuleFilter(filter *policy.RuleFilter) Option {
+	return func(r *Runner) {
+		r.ruleFilter = filter
+	}
+}
+
 // WithNowFunc overrides the UTC clock used for waiver expiration checks during backtesting (defaults to time.Now).
 func WithNowFunc(nowFn func() time.Time) Option {
 	return func(r *Runner) {
 		if nowFn != nil {
 			r.nowFn = nowFn
 		}
+	}
+}
+
+// WithData configures an external OPA data document tree (data.*) forwarded to the default evaluator.
+func WithData(data map[string]any) Option {
+	return func(r *Runner) {
+		r.data = data
 	}
 }
 
@@ -119,6 +135,8 @@ func NewRunner(opts ...Option) *Runner {
 			engine.WithFailOnSeverity(r.failOnSeverity),
 			engine.WithFailOnWarn(r.failOnWarn),
 			engine.WithExceptions(r.exceptions),
+			engine.WithData(r.data),
+			engine.WithRuleFilter(r.ruleFilter),
 			engine.WithNowFunc(r.nowFn),
 		)
 		r.defaultEvaluator = true
@@ -283,6 +301,12 @@ func (r *Runner) runBacktestWithEvalFn(
 				return fmt.Errorf("evaluating plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
 			}
 			if !r.defaultEvaluator {
+				if r.ruleFilter != nil {
+					filtered := *res
+					filtered.Violations = r.ruleFilter.FilterViolations(res.Violations)
+					filtered.Warnings = r.ruleFilter.FilterViolations(res.Warnings)
+					res = &filtered
+				}
 				res, err = policy.ApplyEvalGovernanceWithOptions(res, canonicalThreshold, r.failOnWarn, r.exceptions, evalNow)
 				if err != nil {
 					return fmt.Errorf("applying governance to plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)

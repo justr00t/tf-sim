@@ -1285,3 +1285,82 @@ exceptions:
 		t.Errorf("expected 1 warning, got %+v", resMixed.Warnings)
 	}
 }
+
+func TestEvaluator_WithRuleFilter_BeforeGovernanceAndCachePreserved(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	planPath := filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "fail", "aws_fail.json")
+	snapshot, err := p.ParsePlanFile(ctx, planPath, "aws-fail")
+	if err != nil {
+		t.Fatalf("ParsePlanFile failed: %v", err)
+	}
+	awsPolicies, err := policy.LoadPolicies(nil, []string{"aws"})
+	if err != nil {
+		t.Fatalf("LoadPolicies(aws) failed: %v", err)
+	}
+
+	// 1. Include aws-s3-* and exclude aws-s3-versioning: keeps 5 S3 rules x 2 resources = 10 violations.
+	filter, err := policy.NewRuleFilter([]string{"aws-s3-*"}, []string{"aws-s3-versioning"})
+	if err != nil {
+		t.Fatalf("NewRuleFilter failed: %v", err)
+	}
+
+	compileCount := 0
+	ev := engine.NewEvaluator(engine.WithRuleFilter(filter))
+	ev.SetCompileHookForTest(func() {
+		compileCount++
+	})
+
+	res1, err := ev.EvaluatePlanContents(ctx, awsPolicies, snapshot)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents failed: %v", err)
+	}
+	if res1.Passed {
+		t.Error("expected Passed=false for filtered S3 violations")
+	}
+	if len(res1.Violations) != 10 {
+		t.Fatalf("expected 10 violations (5 S3 rules x 2), got %d", len(res1.Violations))
+	}
+	for _, v := range res1.Violations {
+		if !strings.HasPrefix(v.RuleID, "aws-s3-") {
+			t.Errorf("unexpected non-S3 violation %q", v.RuleID)
+		}
+		if v.RuleID == "aws-s3-versioning" {
+			t.Errorf("excluded rule aws-s3-versioning should have been filtered out")
+		}
+	}
+
+	// Re-evaluating with the same policies must hit the query cache (compileCount stays 1).
+	res2, err := ev.EvaluatePlanContents(ctx, awsPolicies, snapshot)
+	if err != nil {
+		t.Fatalf("second EvaluatePlanContents failed: %v", err)
+	}
+	if compileCount != 1 {
+		t.Errorf("expected 1 cold compile (cache hit on second call), got %d", compileCount)
+	}
+	if len(res2.Violations) != len(res1.Violations) {
+		t.Errorf("expected identical violation count on cached run, got %d vs %d", len(res2.Violations), len(res1.Violations))
+	}
+
+	// 2. Skip all HIGH/CRITICAL rules and set fail-on-severity HIGH -> Passed=true before exit calculation.
+	skipHighCrit, err := policy.NewRuleFilter(nil, []string{"aws-rds-encrypt", "aws-rds-public", "aws-s3-pab-*", "aws-s3-sse-kms", "aws-ebs-encrypt"})
+	if err != nil {
+		t.Fatalf("NewRuleFilter failed: %v", err)
+	}
+	evGovernance := engine.NewEvaluator(
+		engine.WithRuleFilter(skipHighCrit),
+		engine.WithFailOnSeverity(model.SeverityHigh),
+	)
+	resGov, err := evGovernance.EvaluatePlanContents(ctx, awsPolicies, snapshot)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents with governance failed: %v", err)
+	}
+	if !resGov.Passed {
+		t.Errorf("expected Passed=true when all HIGH/CRITICAL rules are skipped, got Passed=false with %d violations", len(resGov.Violations))
+	}
+	if len(resGov.Violations) == 0 {
+		t.Error("expected remaining LOW/MEDIUM violations to still be reported")
+	}
+}

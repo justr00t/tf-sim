@@ -17,6 +17,8 @@ import (
 	"github.com/justr00t/tf-sim/internal/policy"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
+	"github.com/open-policy-agent/opa/v1/storage"
+	"github.com/open-policy-agent/opa/v1/storage/inmem"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -43,6 +45,10 @@ type Evaluator struct {
 	failOnSeverity string
 	failOnWarn     bool
 	exceptions     *policy.ExceptionSet
+	ruleFilter     *policy.RuleFilter
+	data           map[string]any
+	dataDigest     string
+	dataErr        error
 	nowFn          func() time.Time
 	compileHook    func()
 }
@@ -72,12 +78,100 @@ func WithExceptions(exceptions *policy.ExceptionSet) Option {
 	}
 }
 
+// WithRuleFilter configures include/exclude rule_id glob filtering applied after OPA query evaluation
+// and before policy governance without altering the compiled query cache key.
+func WithRuleFilter(filter *policy.RuleFilter) Option {
+	return func(e *Evaluator) {
+		e.ruleFilter = filter
+	}
+}
+
 // WithNowFunc overrides the UTC clock used for waiver expiration checks (defaults to time.Now).
 func WithNowFunc(nowFn func() time.Time) Option {
 	return func(e *Evaluator) {
 		if nowFn != nil {
 			e.nowFn = nowFn
 		}
+	}
+}
+
+// WithData configures an external data document tree injected into OPA's in-memory store (data.*).
+// The provided map is deep-cloned so subsequent caller mutations cannot affect evaluation or caching.
+func WithData(data map[string]any) Option {
+	return func(e *Evaluator) {
+		e.applyDataLocked(data)
+	}
+}
+
+// SetData updates the external OPA data document tree on an existing Evaluator instance.
+// Queries prepared with previous data payloads remain isolated via the data digest in the cache key.
+func (e *Evaluator) SetData(data map[string]any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.applyDataLocked(data)
+}
+
+func (e *Evaluator) applyDataLocked(data map[string]any) {
+	if len(data) == 0 {
+		e.data = nil
+		e.dataDigest = ""
+		e.dataErr = nil
+		return
+	}
+	cloned := deepCloneMap(data)
+	digest, err := canonicalDataDigest(cloned)
+	if err != nil {
+		e.data = nil
+		e.dataDigest = ""
+		e.dataErr = err
+		return
+	}
+	e.data = cloned
+	e.dataDigest = digest
+	e.dataErr = nil
+}
+
+func (e *Evaluator) snapshotData() (map[string]any, string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.data, e.dataDigest, e.dataErr
+}
+
+func canonicalDataDigest(data map[string]any) (string, error) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return "", fmt.Errorf("marshaling external data for cache key: %w", err)
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func deepCloneMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = deepCloneValue(v)
+	}
+	return out
+}
+
+func deepCloneValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return deepCloneMap(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = deepCloneValue(elem)
+		}
+		return out
+	default:
+		return val
 	}
 }
 
@@ -286,6 +380,11 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 		}
 	}
 
+	if e.ruleFilter != nil {
+		violations = e.ruleFilter.FilterViolations(violations)
+		warnings = e.ruleFilter.FilterViolations(warnings)
+	}
+
 	// 4. Deterministic sort: ResourceAddress ASC, RuleID ASC
 	slices.SortFunc(violations, func(a, b model.PolicyViolation) int {
 		return cmp.Or(
@@ -339,6 +438,11 @@ func (e *Evaluator) lookupCache(cacheKey string) ([]preparedEntrypoint, bool) {
 }
 
 func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.PolicyContent) ([]preparedEntrypoint, error) {
+	extData, dataDigest, dataErr := e.snapshotData()
+	if dataErr != nil {
+		return nil, dataErr
+	}
+
 	hasher := sha256.New()
 
 	for i, p := range policies {
@@ -352,6 +456,7 @@ func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.Po
 		fmt.Fprintf(hasher, "%d:%s:%d:", len(name), name, len(p.Content))
 		hasher.Write(p.Content)
 	}
+	fmt.Fprintf(hasher, "|data:%d:%s", len(dataDigest), dataDigest)
 
 	cacheKey := hex.EncodeToString(hasher.Sum(nil))
 
@@ -369,7 +474,7 @@ func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.Po
 			return cached, nil
 		}
 
-		prepared, err := e.compilePolicies(compileCtx, policies)
+		prepared, err := e.compilePolicies(compileCtx, policies, extData)
 		if err != nil {
 			return nil, err
 		}
@@ -411,7 +516,7 @@ func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.Po
 	}
 }
 
-func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.PolicyContent) ([]preparedEntrypoint, error) {
+func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.PolicyContent, extData map[string]any) ([]preparedEntrypoint, error) {
 	if e.compileHook != nil {
 		e.compileHook()
 	}
@@ -502,16 +607,26 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 			return nil, fmt.Errorf("compile policy modules: %w", compiler.Errors)
 		}
 
+		var store storage.Store
+		if len(extData) > 0 {
+			store = inmem.NewFromObject(extData)
+		}
+
 		for _, ep := range entrypoints {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 
-			r := rego.New(
-				rego.Query("data."+ep.pkg+"."+ep.entrypoint),
+			regoOpts := []func(*rego.Rego){
+				rego.Query("data." + ep.pkg + "." + ep.entrypoint),
 				rego.Compiler(compiler),
 				rego.Capabilities(caps),
-			)
+			}
+			if store != nil {
+				regoOpts = append(regoOpts, rego.Store(store))
+			}
+
+			r := rego.New(regoOpts...)
 			pq, err := r.PrepareForEval(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("prepare query for %s.%s: %w", ep.pkg, ep.entrypoint, err)

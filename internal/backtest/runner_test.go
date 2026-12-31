@@ -1554,3 +1554,46 @@ exceptions:
 			repWaived.BlockedPlansCount, repWaived.TotalWarnings, repWaived.WaivedWarningsCount)
 	}
 }
+
+func TestRunBacktestContents_WithRuleFilter(t *testing.T) {
+	ctx := context.Background()
+	failDir := filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "fail")
+
+	allPolicies, err := policy.LoadPolicies(nil, []string{"all"})
+	if err != nil {
+		t.Fatalf("LoadPolicies(all) failed: %v", err)
+	}
+	filter, err := policy.NewRuleFilter([]string{"aws-s3-*"}, []string{"aws-s3-versioning"})
+	if err != nil {
+		t.Fatalf("NewRuleFilter failed: %v", err)
+	}
+
+	runner := NewRunner(WithRuleFilter(filter), WithConcurrency(2))
+	snapshots, err := runner.LoadSnapshotsFromDir(ctx, failDir)
+	if err != nil {
+		t.Fatalf("LoadSnapshotsFromDir failed: %v", err)
+	}
+
+	rep, err := runner.RunBacktestContents(ctx, allPolicies, snapshots)
+	if err != nil {
+		t.Fatalf("RunBacktestContents failed: %v", err)
+	}
+
+	// Only the AWS plan should be blocked (5 S3 rules x 2 resources = 10 violations); Azure and GCP plans pass.
+	if rep.TotalPlansAnalyzed != 3 {
+		t.Errorf("TotalPlansAnalyzed = %d, want 3", rep.TotalPlansAnalyzed)
+	}
+	if rep.BlockedPlansCount != 1 {
+		t.Errorf("BlockedPlansCount = %d, want 1", rep.BlockedPlansCount)
+	}
+	if rep.TotalViolations != 10 {
+		t.Errorf("TotalViolations = %d, want 10", rep.TotalViolations)
+	}
+	for _, impact := range rep.RepoImpacts {
+		for _, v := range impact.Violations {
+			if !strings.HasPrefix(v.RuleID, "aws-s3-") || v.RuleID == "aws-s3-versioning" {
+				t.Errorf("unexpected violation %q in repo %q", v.RuleID, impact.RepoName)
+			}
+		}
+	}
+}

@@ -17,11 +17,29 @@ import (
 )
 
 // Verifier implements static Rego AST schema verification.
-type Verifier struct{}
+type Verifier struct {
+	data map[string]any
+}
 
-// NewVerifier creates a new ASTVerifier instance.
-func NewVerifier() *Verifier {
-	return &Verifier{}
+// Option configures Verifier instances.
+type Option func(*Verifier)
+
+// WithData configures an external OPA data document tree (data.*) used when evaluating pass/fail fixtures.
+func WithData(data map[string]any) Option {
+	return func(v *Verifier) {
+		v.data = data
+	}
+}
+
+// NewVerifier creates a new ASTVerifier instance with optional configuration.
+func NewVerifier(opts ...Option) *Verifier {
+	v := &Verifier{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(v)
+		}
+	}
+	return v
 }
 
 var _ model.ASTVerifier = (*Verifier)(nil)
@@ -1325,7 +1343,7 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 		return res, nil
 	}
 
-	ev := engine.NewEvaluator()
+	ev := engine.NewEvaluator(engine.WithData(v.data))
 	policyFileLabel := policies[0].Path
 	if policyFileLabel == "" {
 		policyFileLabel = "policy_0.rego"
