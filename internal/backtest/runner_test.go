@@ -538,6 +538,127 @@ func TestLoadSnapshotsFromDir_Errors(t *testing.T) {
 	}
 }
 
+// TestLoadSnapshotsFromDir_SymlinkContainment verifies that LoadSnapshotsFromDir rejects symlinked
+// root directories and skips symlinked files, symlinked subdirectories, and dangling symlinks.
+func TestLoadSnapshotsFromDir_SymlinkContainment(t *testing.T) {
+	ctx := context.Background()
+	runner := NewRunner()
+
+	origPlanPath := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+	planData, err := os.ReadFile(origPlanPath)
+	if err != nil {
+		t.Fatalf("failed to read test plan: %v", err)
+	}
+
+	t.Run("SkipsSymlinkedPlanFilesSubdirsAndDanglingLinks", func(t *testing.T) {
+		baseDir := t.TempDir()
+		corpusDir := filepath.Join(baseDir, "corpus")
+		outsideDir := filepath.Join(baseDir, "outside")
+		if err := os.MkdirAll(corpusDir, 0o755); err != nil {
+			t.Fatalf("mkdir corpus: %v", err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatalf("mkdir outside: %v", err)
+		}
+
+		// Regular in-corpus plan file.
+		inCorpusPlan := filepath.Join(corpusDir, "inside_plan.json")
+		if err := os.WriteFile(inCorpusPlan, planData, 0o600); err != nil {
+			t.Fatalf("write inside_plan.json: %v", err)
+		}
+
+		// Outside plan file referenced via file symlink and dir symlink.
+		outsidePlan := filepath.Join(outsideDir, "outside_plan.json")
+		if err := os.WriteFile(outsidePlan, planData, 0o600); err != nil {
+			t.Fatalf("write outside_plan.json: %v", err)
+		}
+
+		linkedFile := filepath.Join(corpusDir, "linked_outside.json")
+		if err := os.Symlink(outsidePlan, linkedFile); err != nil {
+			t.Skipf("os.Symlink not permitted in this environment: %v", err)
+		}
+
+		linkedDir := filepath.Join(corpusDir, "linked_dir")
+		if err := os.Symlink(outsideDir, linkedDir); err != nil {
+			t.Skipf("os.Symlink not permitted in this environment: %v", err)
+		}
+
+		danglingLink := filepath.Join(corpusDir, "dangling.json")
+		if err := os.Symlink(filepath.Join(outsideDir, "does_not_exist.json"), danglingLink); err != nil {
+			t.Skipf("os.Symlink not permitted in this environment: %v", err)
+		}
+
+		snapshots, err := runner.LoadSnapshotsFromDir(ctx, corpusDir)
+		if err != nil {
+			t.Fatalf("LoadSnapshotsFromDir failed: %v", err)
+		}
+		if len(snapshots) != 1 {
+			t.Fatalf("expected 1 regular snapshot loaded, got %d", len(snapshots))
+		}
+		if snapshots[0].RepoName != "inside_plan" {
+			t.Errorf("expected RepoName %q, got %q", "inside_plan", snapshots[0].RepoName)
+		}
+	})
+
+	t.Run("OnlySymlinkedPlansReturnsEmptySliceWithoutError", func(t *testing.T) {
+		baseDir := t.TempDir()
+		corpusDir := filepath.Join(baseDir, "corpus")
+		outsideDir := filepath.Join(baseDir, "outside")
+		if err := os.MkdirAll(corpusDir, 0o755); err != nil {
+			t.Fatalf("mkdir corpus: %v", err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatalf("mkdir outside: %v", err)
+		}
+
+		outsidePlan := filepath.Join(outsideDir, "outside_plan.json")
+		if err := os.WriteFile(outsidePlan, planData, 0o600); err != nil {
+			t.Fatalf("write outside_plan.json: %v", err)
+		}
+
+		linkedFile := filepath.Join(corpusDir, "linked_outside.json")
+		if err := os.Symlink(outsidePlan, linkedFile); err != nil {
+			t.Skipf("os.Symlink not permitted in this environment: %v", err)
+		}
+
+		snapshots, err := runner.LoadSnapshotsFromDir(ctx, corpusDir)
+		if err != nil {
+			t.Fatalf("expected nil error for symlink-only corpus, got: %v", err)
+		}
+		if snapshots == nil {
+			t.Fatal("expected non-nil empty snapshot slice")
+		}
+		if len(snapshots) != 0 {
+			t.Fatalf("expected 0 snapshots, got %d", len(snapshots))
+		}
+	})
+
+	t.Run("SymlinkedRootDirectoryReturnsError", func(t *testing.T) {
+		baseDir := t.TempDir()
+		realDir := filepath.Join(baseDir, "real_corpus")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatalf("mkdir real_corpus: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "inside.json"), planData, 0o600); err != nil {
+			t.Fatalf("write inside.json: %v", err)
+		}
+
+		symRoot := filepath.Join(baseDir, "sym_corpus")
+		if err := os.Symlink(realDir, symRoot); err != nil {
+			t.Skipf("os.Symlink not permitted in this environment: %v", err)
+		}
+
+		for _, target := range []string{symRoot, symRoot + string(filepath.Separator)} {
+			_, err := runner.LoadSnapshotsFromDir(ctx, target)
+			if err == nil {
+				t.Errorf("expected error for symlinked root directory %q, got nil", target)
+			} else if !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+				t.Errorf("expected error mentioning 'symlink' for %q, got: %v", target, err)
+			}
+		}
+	})
+}
+
 // TestRunner_WithParser_IncludeNoOp verifies that WithParser(parser.NewParser(parser.WithIncludeNoOp(true)))
 // retains no-op resources during LoadSnapshotsFromDir and evaluates them in RunBacktest.
 func TestRunner_WithParser_IncludeNoOp(t *testing.T) {

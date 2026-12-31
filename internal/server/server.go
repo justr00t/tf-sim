@@ -18,9 +18,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/justr00t/tf-sim/internal/backtest"
 	"github.com/justr00t/tf-sim/internal/engine"
@@ -67,6 +69,7 @@ type Config struct {
 	FailFixtures []string
 	Workers      int
 	AllowWrite   bool
+	AllowedHosts []string
 }
 
 // PolicyLine represents a single numbered line of Rego source code annotated with AST diagnostics.
@@ -465,11 +468,17 @@ func (s *Server) Addr() string {
 	return s.boundAddr
 }
 
-// ServeHTTP implements http.Handler with defensive security headers.
+// ServeHTTP implements http.Handler with defensive security headers and Host header validation.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	if !s.isAllowedHost(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "forbidden: invalid or untrusted Host header",
+		})
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -2643,6 +2652,153 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 			"error": err.Error(),
 		})
 	}
+}
+
+func isValidPort(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func parseHostHeader(hostHeader string) (string, string, bool) {
+	if hostHeader == "" {
+		return "", "", false
+	}
+	for _, r := range hostHeader {
+		if unicode.IsSpace(r) {
+			return "", "", false
+		}
+	}
+	if strings.ContainsAny(hostHeader, "/\\?#@") {
+		return "", "", false
+	}
+
+	if strings.HasPrefix(hostHeader, "[") {
+		if strings.HasSuffix(hostHeader, "]") {
+			inner := hostHeader[1 : len(hostHeader)-1]
+			if inner == "" || !strings.Contains(inner, ":") || net.ParseIP(inner) == nil {
+				return "", "", false
+			}
+			return inner, "", true
+		}
+		h, p, err := net.SplitHostPort(hostHeader)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		if !strings.Contains(h, ":") || net.ParseIP(h) == nil {
+			return "", "", false
+		}
+		if !isValidPort(p) {
+			return "", "", false
+		}
+		return h, p, true
+	}
+
+	if strings.Contains(hostHeader, ":") {
+		h, p, err := net.SplitHostPort(hostHeader)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		if strings.ContainsAny(h, "[]") {
+			return "", "", false
+		}
+		if !isValidPort(p) {
+			return "", "", false
+		}
+		return h, p, true
+	}
+
+	if strings.ContainsAny(hostHeader, "[]") {
+		return "", "", false
+	}
+	return hostHeader, "", true
+}
+
+func isWildcardHost(host string) bool {
+	if host == "" || host == "*" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		return true
+	}
+	return false
+}
+
+func hostMatches(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	ipA := net.ParseIP(a)
+	ipB := net.ParseIP(b)
+	return ipA != nil && ipB != nil && ipA.Equal(ipB)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *Server) isAllowedHost(hostHeader string) bool {
+	reqHost, reqPort, ok := parseHostHeader(hostHeader)
+	if !ok {
+		return false
+	}
+
+	boundAddr := s.Addr()
+	boundHost, boundPort, _ := net.SplitHostPort(boundAddr)
+	cfgHost, cfgPort, _ := net.SplitHostPort(s.cfg.Addr)
+	if boundPort == "" {
+		boundPort = cfgPort
+	}
+
+	portMatchesBound := func() bool {
+		if reqPort == "" {
+			return true
+		}
+		if boundPort == "" || boundPort == "0" {
+			return true
+		}
+		return reqPort == boundPort
+	}
+
+	if isLoopbackHost(reqHost) {
+		return portMatchesBound()
+	}
+
+	if !isWildcardHost(cfgHost) && hostMatches(reqHost, cfgHost) {
+		return portMatchesBound()
+	}
+	if !isWildcardHost(boundHost) && hostMatches(reqHost, boundHost) {
+		return portMatchesBound()
+	}
+
+	for _, allowed := range s.cfg.AllowedHosts {
+		allowed = strings.TrimSpace(allowed)
+		if allowed == "" {
+			continue
+		}
+		allowedHost, allowedPort, valid := parseHostHeader(allowed)
+		if !valid || isWildcardHost(allowedHost) {
+			continue
+		}
+		if hostMatches(reqHost, allowedHost) {
+			if allowedPort == "" || reqPort == allowedPort {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func isLoopbackOrigin(originStr string) bool {
