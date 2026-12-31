@@ -1340,14 +1340,7 @@ func (s *Server) handlePostVerify(w http.ResponseWriter, r *http.Request) {
 		diags = []model.SchemaDiagnostic{}
 	}
 
-	var respSchemas model.ProviderSchemaMap
-	if includeSchemas {
-		respSchemas = schemas
-	}
-	var policySource string
-	if includePolicySource {
-		policySource = rawSource
-	}
+	respSchemas, policySource := gateOptionalWorkspacePayloads(schemas, rawSource, includeSchemas, includePolicySource)
 
 	resp := VerifyResponse{
 		State:            state,
@@ -1869,12 +1862,145 @@ func (s *Server) applyPatchesInternal(
 	return writtenToDisk, nil
 }
 
+type workspacePaths struct {
+	schemaAbs, schemaRelSlash string
+	corpusAbs, corpusRelSlash string
+	reposAbs, reposRelSlash   string
+}
+
+type workspaceResponseParams struct {
+	state, activePolicy, policyDirAbs, rawSource string
+	paths                                        workspacePaths
+	elapsedMs                                    float64
+	verification                                 *model.VerificationResult
+	policyLines                                  []PolicyLine
+	schemas                                      model.ProviderSchemaMap
+	backtest                                     *model.BlastRadiusReport
+	snapshotRows                                 []SnapshotRow
+	patches                                      []PatchView
+	skipped                                      []model.RemediationDiagnostic
+	opts                                         workspaceResponseOptions
+}
+
+func clampElapsedMs(elapsedMs float64) float64 {
+	if elapsedMs < 0.1 {
+		return 0.1
+	}
+	return elapsedMs
+}
+
+func newEmptyBlastRadiusReport(policyPath string, snapshotCount int) *model.BlastRadiusReport {
+	return &model.BlastRadiusReport{
+		PolicyPath:          policyPath,
+		TotalReposAnalyzed:  snapshotCount,
+		TotalPlansAnalyzed:  snapshotCount,
+		BreakdownByProvider: map[string]int{},
+		RepoImpacts:         []model.RepoImpact{},
+	}
+}
+
+func gateOptionalWorkspacePayloads(schemas model.ProviderSchemaMap, rawSource string, includeSchemas, includePolicySource bool) (model.ProviderSchemaMap, string) {
+	var respSchemas model.ProviderSchemaMap
+	if includeSchemas {
+		respSchemas = schemas
+	}
+	var policySource string
+	if includePolicySource {
+		policySource = rawSource
+	}
+	return respSchemas, policySource
+}
+
+func writeTempRegoFile(pattern, content string) (string, func(), error) {
+	tmpFile, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", nil, fmt.Errorf("creating temporary policy file: %w", err)
+	}
+	return finalizeTempRegoFile(tmpFile, content)
+}
+
+func finalizeTempRegoFile(tmpFile *os.File, content string) (string, func(), error) {
+	tmpPath := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmpFile.WriteString(content); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("writing temporary policy file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("closing temporary policy file: %w", err)
+	}
+	return tmpPath, cleanup, nil
+}
+
+func (s *Server) resolveWorkspacePaths(corpusRel, reposRel string) (workspacePaths, error) {
+	if strings.TrimSpace(reposRel) == "" {
+		reposRel = s.defaultReposDir()
+	}
+	var p workspacePaths
+	var err error
+	if p.schemaAbs, p.schemaRelSlash, err = s.ResolveWorkspaceRel(s.defaultSchemaPath()); err != nil {
+		return workspacePaths{}, err
+	}
+	if p.corpusAbs, p.corpusRelSlash, err = s.ResolveWorkspaceRel(corpusRel); err != nil {
+		return workspacePaths{}, err
+	}
+	if p.reposAbs, p.reposRelSlash, err = s.ResolveWorkspaceRel(reposRel); err != nil {
+		return workspacePaths{}, err
+	}
+	return p, nil
+}
+
+func (s *Server) loadWorkspaceSchemas(ctx context.Context, schemaAbs string) (model.ProviderSchemaMap, error) {
+	schemas, err := s.parser.LoadProviderSchemas(ctx, schemaAbs)
+	if err != nil {
+		return nil, fmt.Errorf("loading provider schemas: %w", err)
+	}
+	return schemas, nil
+}
+
+func (s *Server) loadCorpusSnapshotsOrEmpty(ctx context.Context, corpusAbs string, applySandboxRemediation bool) ([]*model.PlanSnapshot, error) {
+	snapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, applySandboxRemediation)
+	if err != nil {
+		if s.isCustomUploaded() {
+			return []*model.PlanSnapshot{}, nil
+		}
+		return nil, err
+	}
+	return snapshots, nil
+}
+
+func (s *Server) buildWorkspaceResponse(params workspaceResponseParams) *WorkspaceResponse {
+	respSchemas, policySource := gateOptionalWorkspacePayloads(params.schemas, params.rawSource, params.opts.includeSchemas, params.opts.includePolicySource)
+	return &WorkspaceResponse{
+		State:             params.state,
+		EmptyWorkspace:    false,
+		CustomUploaded:    s.isCustomUploaded(),
+		ActivePolicy:      params.activePolicy,
+		ActivePolicyName:  filepath.Base(params.activePolicy),
+		AvailablePolicies: s.discoverAvailablePolicies(params.policyDirAbs),
+		CorpusDir:         params.paths.corpusRelSlash,
+		SchemaPath:        params.paths.schemaRelSlash,
+		ReposDir:          params.paths.reposRelSlash,
+		Workers:           s.cfg.Workers,
+		EvalDurationMs:    clampElapsedMs(params.elapsedMs),
+		Verification:      params.verification,
+		PolicyLines:       params.policyLines,
+		RawPolicySource:   params.rawSource,
+		PolicySource:      policySource,
+		Schemas:           respSchemas,
+		Backtest:          params.backtest,
+		SnapshotRows:      params.snapshotRows,
+		Patches:           params.patches,
+		Skipped:           nonNilDiagnostics(params.skipped),
+		AllowWrite:        s.cfg.AllowWrite,
+	}
+}
+
 // buildEmptyWorkspaceResponse returns a clean 0-loaded WorkspaceResponse when no files are loaded yet
 // or when the user explicitly selects the empty workspace state.
 func (s *Server) buildEmptyWorkspaceResponse(elapsedMs float64) *WorkspaceResponse {
-	if elapsedMs < 0.1 {
-		elapsedMs = 0.1
-	}
 	return &WorkspaceResponse{
 		State:             StateEmpty,
 		EmptyWorkspace:    true,
@@ -1886,7 +2012,7 @@ func (s *Server) buildEmptyWorkspaceResponse(elapsedMs float64) *WorkspaceRespon
 		SchemaPath:        "",
 		ReposDir:          "",
 		Workers:           s.cfg.Workers,
-		EvalDurationMs:    elapsedMs,
+		EvalDurationMs:    clampElapsedMs(elapsedMs),
 		Verification: &model.VerificationResult{
 			PolicyPath:  "",
 			PackageName: "terraform.guardrails",
@@ -1894,21 +2020,11 @@ func (s *Server) buildEmptyWorkspaceResponse(elapsedMs float64) *WorkspaceRespon
 			Diagnostics: []model.SchemaDiagnostic{},
 		},
 		RawPolicySource: "",
-		Backtest: &model.BlastRadiusReport{
-			PolicyPath:          "",
-			TotalReposAnalyzed:  0,
-			ImpactedReposCount:  0,
-			TotalPlansAnalyzed:  0,
-			BlockedPlansCount:   0,
-			TotalResources:      0,
-			TotalViolations:     0,
-			BreakdownByProvider: map[string]int{},
-			RepoImpacts:         []model.RepoImpact{},
-		},
-		SnapshotRows: []SnapshotRow{},
-		Patches:      []PatchView{},
-		Skipped:      []model.RemediationDiagnostic{},
-		AllowWrite:   s.cfg.AllowWrite,
+		Backtest:        newEmptyBlastRadiusReport("", 0),
+		SnapshotRows:    []SnapshotRow{},
+		Patches:         []PatchView{},
+		Skipped:         []model.RemediationDiagnostic{},
+		AllowWrite:      s.cfg.AllowWrite,
 	}
 }
 
@@ -1959,24 +2075,11 @@ func (s *Server) assembleWorkspaceState(
 	if strings.TrimSpace(corpusRelOverride) != "" {
 		corpusRel = corpusRelOverride
 	}
-	_, corpusRelSlash, err := s.ResolveWorkspaceRel(corpusRel)
-	if err != nil {
-		return nil, err
-	}
-
-	schemaAbs, schemaRelSlash, err := s.ResolveWorkspaceRel(s.defaultSchemaPath())
-	if err != nil {
-		return nil, err
-	}
 	reposRel := s.defaultReposDir()
 	if pre != nil && strings.TrimSpace(pre.reposRel) != "" {
 		reposRel = pre.reposRel
 	}
-	reposAbs, reposRelSlash, err := s.ResolveWorkspaceRel(reposRel)
-	if err != nil {
-		return nil, err
-	}
-	corpusAbs, _, err := s.ResolveWorkspaceRel(corpusRelSlash)
+	paths, err := s.resolveWorkspacePaths(corpusRel, reposRel)
 	if err != nil {
 		return nil, err
 	}
@@ -1989,17 +2092,17 @@ func (s *Server) assembleWorkspaceState(
 	// (e.g. a freshly cloned or empty repository without testdata/), return the clean 0-loaded empty state.
 	if pre == nil && strings.TrimSpace(policyRelOverride) == "" && strings.TrimSpace(corpusRelOverride) == "" && !s.isCustomUploaded() {
 		_, policyStatErr := os.Stat(policyAbs)
-		_, schemaStatErr := os.Stat(schemaAbs)
-		_, corpusStatErr := os.Stat(corpusAbs)
+		_, schemaStatErr := os.Stat(paths.schemaAbs)
+		_, corpusStatErr := os.Stat(paths.corpusAbs)
 		if errors.Is(policyStatErr, os.ErrNotExist) || errors.Is(schemaStatErr, os.ErrNotExist) || errors.Is(corpusStatErr, os.ErrNotExist) {
 			elapsedMs := float64(time.Since(startTime).Microseconds()) / 1000.0
 			return s.buildEmptyWorkspaceResponse(elapsedMs), nil
 		}
 	}
 
-	schemas, err := s.parser.LoadProviderSchemas(ctx, schemaAbs)
+	schemas, err := s.loadWorkspaceSchemas(ctx, paths.schemaAbs)
 	if err != nil {
-		return nil, fmt.Errorf("loading provider schemas: %w", err)
+		return nil, err
 	}
 
 	var passFixtures, failFixtures []string
@@ -2032,27 +2135,13 @@ func (s *Server) assembleWorkspaceState(
 		allViolations = pre.allViolations
 	} else {
 		// Load unremediated snapshots; if an uploaded workspace only uploaded a policy without plans, allow 0 snapshots.
-		rawSnapshots, err = s.loadCorpusSnapshots(ctx, corpusAbs, false)
+		rawSnapshots, err = s.loadCorpusSnapshotsOrEmpty(ctx, paths.corpusAbs, false)
 		if err != nil {
-			if s.isCustomUploaded() {
-				rawSnapshots = []*model.PlanSnapshot{}
-			} else {
-				return nil, err
-			}
+			return nil, err
 		}
 
 		if len(rawSnapshots) == 0 {
-			rawBacktest = &model.BlastRadiusReport{
-				PolicyPath:          policyRelSlash,
-				TotalReposAnalyzed:  0,
-				ImpactedReposCount:  0,
-				TotalPlansAnalyzed:  0,
-				BlockedPlansCount:   0,
-				TotalResources:      0,
-				TotalViolations:     0,
-				BreakdownByProvider: map[string]int{},
-				RepoImpacts:         []model.RepoImpact{},
-			}
+			rawBacktest = newEmptyBlastRadiusReport(policyRelSlash, 0)
 		} else {
 			rawBacktest, err = s.runner.RunBacktest(ctx, []string{policyAbs}, rawSnapshots)
 			if err != nil {
@@ -2061,7 +2150,7 @@ func (s *Server) assembleWorkspaceState(
 			rawBacktest.PolicyPath = policyRelSlash
 		}
 
-		patchViews, _, skipped, allViolations, err = s.generateCorpusPatches(ctx, reposAbs, rawBacktest, opts.includeOriginalHCL)
+		patchViews, _, skipped, allViolations, err = s.generateCorpusPatches(ctx, paths.reposAbs, rawBacktest, opts.includeOriginalHCL)
 		if err != nil {
 			return nil, err
 		}
@@ -2110,63 +2199,34 @@ func (s *Server) assembleWorkspaceState(
 		state = StateEnforceReady
 	}
 
-	elapsedMs := float64(time.Since(startTime).Microseconds()) / 1000.0
-	if elapsedMs < 0.1 {
-		elapsedMs = 0.1
-	}
-
-	var respSchemas model.ProviderSchemaMap
-	if opts.includeSchemas {
-		respSchemas = schemas
-	}
-	var policySource string
-	if opts.includePolicySource {
-		policySource = rawSource
-	}
-
-	return &WorkspaceResponse{
-		State:             state,
-		EmptyWorkspace:    false,
-		CustomUploaded:    s.isCustomUploaded(),
-		ActivePolicy:      policyRelSlash,
-		ActivePolicyName:  filepath.Base(policyRelSlash),
-		AvailablePolicies: s.discoverAvailablePolicies(filepath.Dir(policyAbs)),
-		CorpusDir:         corpusRelSlash,
-		SchemaPath:        schemaRelSlash,
-		ReposDir:          reposRelSlash,
-		Workers:           s.cfg.Workers,
-		EvalDurationMs:    elapsedMs,
-		Verification:      verRes,
-		PolicyLines:       policyLines,
-		RawPolicySource:   rawSource,
-		PolicySource:      policySource,
-		Schemas:           respSchemas,
-		Backtest:          activeBacktest,
-		SnapshotRows:      snapshotRows,
-		Patches:           patchViews,
-		Skipped:           nonNilDiagnostics(skipped),
-		AllowWrite:        s.cfg.AllowWrite,
-	}, nil
+	return s.buildWorkspaceResponse(workspaceResponseParams{
+		state:        state,
+		activePolicy: policyRelSlash,
+		policyDirAbs: filepath.Dir(policyAbs),
+		paths:        paths,
+		elapsedMs:    float64(time.Since(startTime).Microseconds()) / 1000.0,
+		verification: verRes,
+		policyLines:  policyLines,
+		rawSource:    rawSource,
+		schemas:      schemas,
+		backtest:     activeBacktest,
+		snapshotRows: snapshotRows,
+		patches:      patchViews,
+		skipped:      skipped,
+		opts:         opts,
+	}), nil
 }
 
 // evaluateLivePolicyWorkspace runs AST verification and corpus backtesting against in-memory Rego content.
 func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, policyContent, corpusRel string, opts workspaceResponseOptions) (*WorkspaceResponse, error) {
 	startTime := time.Now()
 
-	schemaAbs, schemaRelSlash, err := s.ResolveWorkspaceRel(s.defaultSchemaPath())
-	if err != nil {
-		return nil, err
-	}
-	corpusAbs, corpusRelSlash, err := s.ResolveWorkspaceRel(corpusRel)
-	if err != nil {
-		return nil, err
-	}
-	reposAbs, reposRelSlash, err := s.ResolveWorkspaceRel(s.defaultReposDir())
+	paths, err := s.resolveWorkspacePaths(corpusRel, "")
 	if err != nil {
 		return nil, err
 	}
 
-	schemas, err := s.parser.LoadProviderSchemas(ctx, schemaAbs)
+	schemas, err := s.loadWorkspaceSchemas(ctx, paths.schemaAbs)
 	if err != nil {
 		return nil, err
 	}
@@ -2176,26 +2236,15 @@ func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, pol
 		return nil, err
 	}
 
-	tmpFile, err := os.CreateTemp("", "tfsim-live-*.rego")
+	tmpPath, cleanupTmp, err := writeTempRegoFile("tfsim-live-*.rego", policyContent)
 	if err != nil {
-		return nil, fmt.Errorf("creating temporary policy file: %w", err)
+		return nil, err
 	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	defer cleanupTmp()
 
-	if _, err := tmpFile.WriteString(policyContent); err != nil {
-		_ = tmpFile.Close()
-		return nil, fmt.Errorf("writing temporary policy file: %w", err)
-	}
-	_ = tmpFile.Close()
-
-	snapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, s.isEnforceReady())
+	snapshots, err := s.loadCorpusSnapshotsOrEmpty(ctx, paths.corpusAbs, s.isEnforceReady())
 	if err != nil {
-		if s.isCustomUploaded() {
-			snapshots = []*model.PlanSnapshot{}
-		} else {
-			return nil, err
-		}
+		return nil, err
 	}
 
 	var backtestRep *model.BlastRadiusReport
@@ -2203,27 +2252,15 @@ func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, pol
 		backtestRep, err = s.runner.RunBacktest(ctx, []string{tmpPath}, snapshots)
 		if err != nil {
 			// If policy fails evaluation, surface empty report with fail-open state.
-			backtestRep = &model.BlastRadiusReport{
-				PolicyPath:          policyRel,
-				TotalReposAnalyzed:  len(snapshots),
-				TotalPlansAnalyzed:  len(snapshots),
-				BreakdownByProvider: map[string]int{},
-				RepoImpacts:         []model.RepoImpact{},
-			}
+			backtestRep = newEmptyBlastRadiusReport(policyRel, len(snapshots))
 		} else {
 			backtestRep.PolicyPath = policyRel
 		}
 	} else {
-		backtestRep = &model.BlastRadiusReport{
-			PolicyPath:          policyRel,
-			TotalReposAnalyzed:  len(snapshots),
-			TotalPlansAnalyzed:  len(snapshots),
-			BreakdownByProvider: map[string]int{},
-			RepoImpacts:         []model.RepoImpact{},
-		}
+		backtestRep = newEmptyBlastRadiusReport(policyRel, len(snapshots))
 	}
 
-	patchViews, _, skipped, _, _ := s.generateCorpusPatches(ctx, reposAbs, backtestRep, opts.includeOriginalHCL)
+	patchViews, _, skipped, _, _ := s.generateCorpusPatches(ctx, paths.reposAbs, backtestRep, opts.includeOriginalHCL)
 	snapshotRows := s.buildSnapshotRows(snapshots, backtestRep, patchViews)
 
 	state := StateViolationsDetected
@@ -2233,43 +2270,22 @@ func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, pol
 		state = StateEnforceReady
 	}
 
-	elapsedMs := float64(time.Since(startTime).Microseconds()) / 1000.0
-	if elapsedMs < 0.1 {
-		elapsedMs = 0.1
-	}
-
-	var respSchemas model.ProviderSchemaMap
-	if opts.includeSchemas {
-		respSchemas = schemas
-	}
-	var policySource string
-	if opts.includePolicySource {
-		policySource = rawSource
-	}
-
-	return &WorkspaceResponse{
-		State:             state,
-		EmptyWorkspace:    false,
-		CustomUploaded:    s.isCustomUploaded(),
-		ActivePolicy:      policyRel,
-		ActivePolicyName:  filepath.Base(policyRel),
-		AvailablePolicies: s.discoverAvailablePolicies(filepath.Join(s.activeWorkspaceAbs(), filepath.FromSlash(filepath.Dir(policyRel)))),
-		CorpusDir:         corpusRelSlash,
-		SchemaPath:        schemaRelSlash,
-		ReposDir:          reposRelSlash,
-		Workers:           s.cfg.Workers,
-		EvalDurationMs:    elapsedMs,
-		Verification:      verRes,
-		PolicyLines:       policyLines,
-		RawPolicySource:   rawSource,
-		PolicySource:      policySource,
-		Schemas:           respSchemas,
-		Backtest:          backtestRep,
-		SnapshotRows:      snapshotRows,
-		Patches:           patchViews,
-		Skipped:           nonNilDiagnostics(skipped),
-		AllowWrite:        s.cfg.AllowWrite,
-	}, nil
+	return s.buildWorkspaceResponse(workspaceResponseParams{
+		state:        state,
+		activePolicy: policyRel,
+		policyDirAbs: filepath.Join(s.activeWorkspaceAbs(), filepath.FromSlash(filepath.Dir(policyRel))),
+		paths:        paths,
+		elapsedMs:    float64(time.Since(startTime).Microseconds()) / 1000.0,
+		verification: verRes,
+		policyLines:  policyLines,
+		rawSource:    rawSource,
+		schemas:      schemas,
+		backtest:     backtestRep,
+		snapshotRows: snapshotRows,
+		patches:      patchViews,
+		skipped:      skipped,
+		opts:         opts,
+	}), nil
 }
 
 // verifyPolicyOrContent verifies either a workspace policy file or live in-memory policy_content
@@ -2288,18 +2304,13 @@ func (s *Server) verifyPolicyOrContent(
 
 	if strings.TrimSpace(policyContent) != "" {
 		rawSource = strings.ReplaceAll(policyContent, "\r\n", "\n")
-		tmpFile, err := os.CreateTemp("", "tfsim-verify-*.rego")
+		var cleanupTmp func()
+		var err error
+		targetPath, cleanupTmp, err = writeTempRegoFile("tfsim-verify-*.rego", rawSource)
 		if err != nil {
-			return nil, "", nil, fmt.Errorf("creating temporary policy file: %w", err)
+			return nil, "", nil, err
 		}
-		targetPath = tmpFile.Name()
-		defer os.Remove(targetPath)
-
-		if _, err := tmpFile.WriteString(rawSource); err != nil {
-			_ = tmpFile.Close()
-			return nil, "", nil, fmt.Errorf("writing temporary policy file: %w", err)
-		}
-		_ = tmpFile.Close()
+		defer cleanupTmp()
 	} else {
 		policyAbs, _, err := s.resolvePolicyFileRel(policyRel)
 		if err != nil {
