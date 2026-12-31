@@ -185,7 +185,7 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 	}
 
 	// 1. Dual-envelope input map construction (supporting rc.change.{before,after,after_unknown} and rc.{before,after,after_unknown})
-	rcList := make([]map[string]any, 0, len(snapshot.ResourceChanges))
+	rcList := make([]any, 0, len(snapshot.ResourceChanges))
 	for _, rc := range snapshot.ResourceChanges {
 		rcMap := map[string]any{
 			"address":        rc.Address,
@@ -221,33 +221,40 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 
 	violations := make([]model.PolicyViolation, 0)
 
-	// 3. Query execution per prepared entrypoint using EvalInput
-	for _, pe := range preparedQueries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		rs, err := pe.query.Eval(ctx, rego.EvalInput(input))
+	if len(preparedQueries) > 0 {
+		parsedInput, err := ast.InterfaceToValue(input)
 		if err != nil {
-			return nil, fmt.Errorf("evaluate query for %s.%s: %w", pe.pkg, pe.entrypoint, err)
+			return nil, fmt.Errorf("convert plan input to OPA value: %w", err)
 		}
 
-		for _, res := range rs {
-			for _, expr := range res.Expressions {
-				if expr.Value == nil {
-					continue
-				}
-				if slice, ok := expr.Value.([]any); ok {
-					for _, item := range slice {
-						v, ok := unmarshalViolation(item)
+		// 3. Query execution per prepared entrypoint using pre-converted EvalParsedInput
+		for _, pe := range preparedQueries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+
+			rs, err := pe.query.Eval(ctx, rego.EvalParsedInput(parsedInput))
+			if err != nil {
+				return nil, fmt.Errorf("evaluate query for %s.%s: %w", pe.pkg, pe.entrypoint, err)
+			}
+
+			for _, res := range rs {
+				for _, expr := range res.Expressions {
+					if expr.Value == nil {
+						continue
+					}
+					if slice, ok := expr.Value.([]any); ok {
+						for _, item := range slice {
+							v, ok := unmarshalViolation(item)
+							if ok {
+								violations = append(violations, v)
+							}
+						}
+					} else if itemMap, ok := expr.Value.(map[string]any); ok {
+						v, ok := unmarshalViolation(itemMap)
 						if ok {
 							violations = append(violations, v)
 						}
-					}
-				} else if itemMap, ok := expr.Value.(map[string]any); ok {
-					v, ok := unmarshalViolation(itemMap)
-					if ok {
-						violations = append(violations, v)
 					}
 				}
 			}
@@ -390,6 +397,7 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 	}
 
 	packages := make(map[string]map[string]bool) // pkgName -> set of entrypoint rule heads ("deny", "violation")
+	parsedModules := make(map[string]*ast.Module, len(rawFiles))
 	for _, rf := range rawFiles {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -398,6 +406,7 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 		if err != nil {
 			return nil, fmt.Errorf("parse policy file %s: %w", rf.path, err)
 		}
+		parsedModules[rf.path] = mod
 
 		pkgName := ""
 		if mod.Package != nil && mod.Package.Path != nil {
@@ -422,38 +431,60 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 	}
 	sort.Strings(pkgNames)
 
-	prepared := make([]preparedEntrypoint, 0)
+	type entrypointSpec struct {
+		pkg        string
+		entrypoint string
+	}
+	entrypoints := make([]entrypointSpec, 0)
 	for _, pkg := range pkgNames {
 		epMap := packages[pkg]
+		if len(epMap) == 0 {
+			continue
+		}
 		epNames := make([]string, 0, len(epMap))
 		for ep := range epMap {
 			epNames = append(epNames, ep)
 		}
 		sort.Strings(epNames)
-
 		for _, entrypoint := range epNames {
+			entrypoints = append(entrypoints, entrypointSpec{
+				pkg:        pkg,
+				entrypoint: entrypoint,
+			})
+		}
+	}
+
+	prepared := make([]preparedEntrypoint, 0, len(entrypoints))
+	if len(entrypoints) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		caps := SafeCapabilities()
+		compiler := ast.NewCompiler().WithCapabilities(caps)
+		compiler.Compile(parsedModules)
+		if compiler.Failed() {
+			return nil, fmt.Errorf("compile policy modules: %w", compiler.Errors)
+		}
+
+		for _, ep := range entrypoints {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 
-			regoOpts := make([]func(*rego.Rego), 0, 2+len(rawFiles))
-			regoOpts = append(regoOpts,
-				rego.Query("data."+pkg+"."+entrypoint),
-				rego.Capabilities(SafeCapabilities()),
+			r := rego.New(
+				rego.Query("data."+ep.pkg+"."+ep.entrypoint),
+				rego.Compiler(compiler),
+				rego.Capabilities(caps),
 			)
-			for _, rf := range rawFiles {
-				regoOpts = append(regoOpts, rego.Module(rf.path, rf.content))
-			}
-
-			r := rego.New(regoOpts...)
 			pq, err := r.PrepareForEval(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("prepare query for %s.%s: %w", pkg, entrypoint, err)
+				return nil, fmt.Errorf("prepare query for %s.%s: %w", ep.pkg, ep.entrypoint, err)
 			}
 
 			prepared = append(prepared, preparedEntrypoint{
-				pkg:        pkg,
-				entrypoint: entrypoint,
+				pkg:        ep.pkg,
+				entrypoint: ep.entrypoint,
 				query:      pq,
 			})
 		}
