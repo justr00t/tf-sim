@@ -95,7 +95,7 @@
         <div class="pane-right">
           <div class="pane-toolbar">
             <p class="pane-heading">2. Configure Local Workspace Paths or Presets</p>
-            <button type="button" class="filter-btn" id="btn-close-loader">Close Drawer &times;</button>
+            <button type="button" class="tactile-btn" id="btn-close-loader">Close Drawer &times;</button>
           </div>
           <div class="drawer-form-stack">
             <div class="form-field">
@@ -147,7 +147,7 @@
             Historical backtest across 3 cloud providers surfaced 3 non-compliant storage resources. Surgical hclwrite remediation patches are staged and verified to preserve existing HCL comments.
           </p>
           <div class="verdict-actions">
-            <button type="button" class="tactile-btn cta-primary" id="btn-verdict-open-loader" data-open-loader="open" hidden>
+            <button type="button" class="tactile-btn cta-primary" id="btn-verdict-open-loader" data-open-loader="open" aria-expanded="false" aria-controls="workspace-loader-drawer" hidden>
               + Load / Upload Files
             </button>
             <button type="button" class="tactile-btn cta-primary" id="btn-run-sim">
@@ -188,14 +188,14 @@
 
       <!-- STAGE NAVIGATION SPINE -->
       <nav class="stage-nav-bar" aria-label="Policy Lifecycle Stage">
-        <div class="stage-tab-group" role="tablist">
-          <button type="button" class="stage-tab" role="tab" data-set-view="backtest" aria-selected="true">
+        <div class="stage-tab-group" role="tablist" aria-label="Policy Lifecycle Stages">
+          <button type="button" class="stage-tab" role="tab" id="tab-backtest" data-set-view="backtest" aria-controls="panel-backtest" aria-selected="true" tabindex="0">
             <span class="stage-tab-num">STAGE A</span> Blast-Radius Backtest Matrix
           </button>
-          <button type="button" class="stage-tab" role="tab" data-set-view="verify" aria-selected="false">
+          <button type="button" class="stage-tab" role="tab" id="tab-verify" data-set-view="verify" aria-controls="panel-verify" aria-selected="false" tabindex="-1">
             <span class="stage-tab-num">STAGE B</span> Live Policy &amp; Schema Studio
           </button>
-          <button type="button" class="stage-tab" role="tab" data-set-view="remediate" aria-selected="false">
+          <button type="button" class="stage-tab" role="tab" id="tab-remediate" data-set-view="remediate" aria-controls="panel-remediate" aria-selected="false" tabindex="-1">
             <span class="stage-tab-num">STAGE C</span> Surgical HCL Remediation Reviewer
           </button>
         </div>
@@ -208,7 +208,7 @@
       <!-- =========================================================
            STAGE A: BLAST-RADIUS BACKTEST MATRIX (data-view="backtest")
            ========================================================= -->
-      <section id="panel-backtest" class="stage-panel" aria-labelledby="heading-backtest">
+      <section id="panel-backtest" class="stage-panel" role="tabpanel" aria-labelledby="tab-backtest">
         <section class="provider-strip" aria-label="Cloud Provider Breakdown">
           <div class="provider-cell">
             <div class="provider-cell-top">
@@ -244,7 +244,7 @@
 
         <div class="section-header-bar">
           <div>
-            <h2 class="section-title" id="heading-backtest">Multi-Repository Blast-Radius Ledger</h2>
+            <h2 class="section-title" id="heading-backtest" tabindex="-1">Multi-Repository Blast-Radius Ledger</h2>
             <p class="provider-meta">Deterministic evaluation across historical Terraform plan JSON snapshots (`format_version: 1.2`).</p>
           </div>
           <div class="kv-item" role="group" aria-label="Filter Provider">
@@ -260,22 +260,22 @@
           <table class="swiss-matrix" aria-label="Repository Backtest Results">
             <thead>
               <tr>
-                <th>Repository &amp; Plan Snapshot</th>
-                <th>Provider</th>
-                <th>Evaluated</th>
-                <th>CI/CD Gate Verdict</th>
-                <th>Triggered Rule &amp; Resource</th>
-                <th>Remediation Action</th>
+                <th scope="col">Repository &amp; Plan Snapshot</th>
+                <th scope="col">Provider</th>
+                <th scope="col">Evaluated</th>
+                <th scope="col">CI/CD Gate Verdict</th>
+                <th scope="col">Triggered Rule &amp; Resource</th>
+                <th scope="col">Remediation Action</th>
               </tr>
             </thead>
             <tbody id="backtest-tbody">
-              <tr data-provider="aws" data-row-patch="payments-aws" tabindex="0">
-                <td>
+              <tr data-provider="aws" data-row-patch="payments-aws">
+                <th scope="row">
                   <div class="cell-stack">
                     <strong>repo_payments_aws</strong>
                     <span class="code-inline">testdata/plans/repo_payments_aws.json</span>
                   </div>
-                </td>
+                </th>
                 <td><span class="code-inline">hashicorp/aws</span></td>
                 <td class="tabular">
                   <div class="cell-stack">
@@ -292,18 +292,18 @@
                 </td>
                 <td>
                   <div class="cell-actions">
-                    <button type="button" class="deep-link-btn" data-open-patch="payments-aws">Preview HCL Patch &rarr;</button>
-                    <button type="button" class="deep-link-btn" data-goto-view="verify">Inspect Rule</button>
+                    <button type="button" class="deep-link-btn" data-open-patch="payments-aws" aria-label="Preview HCL Patch for repo_payments_aws">Preview HCL Patch &rarr;</button>
+                    <button type="button" class="deep-link-btn" data-goto-view="verify" aria-label="Inspect Rule for repo_payments_aws">Inspect Rule</button>
                   </div>
                 </td>
               </tr>
-              <tr data-provider="azurerm" data-row-patch="data-azure" tabindex="0">
-                <td>
+              <tr data-provider="azurerm" data-row-patch="data-azure">
+                <th scope="row">
                   <div class="cell-stack">
                     <strong>repo_data_azure</strong>
                     <span class="code-inline">testdata/plans/repo_data_azure.json</span>
                   </div>
-                </td>
+                </th>
                 <td><span class="code-inline">hashicorp/azurerm</span></td>
                 <td class="tabular">
                   <div class="cell-stack">
@@ -320,18 +320,18 @@
                 </td>
                 <td>
                   <div class="cell-actions">
-                    <button type="button" class="deep-link-btn" data-open-patch="data-azure">Preview HCL Patch &rarr;</button>
-                    <button type="button" class="deep-link-btn" data-goto-view="verify">Inspect Rule</button>
+                    <button type="button" class="deep-link-btn" data-open-patch="data-azure" aria-label="Preview HCL Patch for repo_data_azure">Preview HCL Patch &rarr;</button>
+                    <button type="button" class="deep-link-btn" data-goto-view="verify" aria-label="Inspect Rule for repo_data_azure">Inspect Rule</button>
                   </div>
                 </td>
               </tr>
-              <tr data-provider="google" data-row-patch="ml-gcp" tabindex="0">
-                <td>
+              <tr data-provider="google" data-row-patch="ml-gcp">
+                <th scope="row">
                   <div class="cell-stack">
                     <strong>repo_ml_gcp</strong>
                     <span class="code-inline">testdata/plans/repo_ml_gcp.json</span>
                   </div>
-                </td>
+                </th>
                 <td><span class="code-inline">hashicorp/google</span></td>
                 <td class="tabular">
                   <div class="cell-stack">
@@ -348,8 +348,8 @@
                 </td>
                 <td>
                   <div class="cell-actions">
-                    <button type="button" class="deep-link-btn" data-open-patch="ml-gcp">Preview HCL Patch &rarr;</button>
-                    <button type="button" class="deep-link-btn" data-goto-view="verify">Inspect Rule</button>
+                    <button type="button" class="deep-link-btn" data-open-patch="ml-gcp" aria-label="Preview HCL Patch for repo_ml_gcp">Preview HCL Patch &rarr;</button>
+                    <button type="button" class="deep-link-btn" data-goto-view="verify" aria-label="Inspect Rule for repo_ml_gcp">Inspect Rule</button>
                   </div>
                 </td>
               </tr>
@@ -361,10 +361,10 @@
       <!-- =========================================================
            STAGE B: LIVE POLICY & SCHEMA STUDIO (data-view="verify")
            ========================================================= -->
-      <section id="panel-verify" class="stage-panel" aria-labelledby="heading-verify">
+      <section id="panel-verify" class="stage-panel" role="tabpanel" aria-labelledby="tab-verify" hidden>
         <div class="section-header-bar">
           <div>
-            <h2 class="section-title" id="heading-verify">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
+            <h2 class="section-title" id="heading-verify" tabindex="-1">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
             <p class="provider-meta">Static walk of `rc.change.after.&lt;attr&gt;` references against `testdata/schemas/multicloud_schema.json` to prevent silent fail-open rules.</p>
           </div>
           <div class="kv-item" role="group" aria-label="Inspect Policy File">
@@ -375,7 +375,7 @@
             <button type="button" class="deep-link-btn" id="btn-pol-broken" data-select-policy="broken_fail_open.rego" aria-pressed="false">
               broken_fail_open.rego (2 FAIL-OPEN BUGS)
             </button>
-            <button type="button" class="deep-link-btn" id="btn-toggle-editor" aria-pressed="false">
+            <button type="button" class="deep-link-btn" id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap">
               Edit Rego Source
             </button>
           </div>
@@ -472,10 +472,10 @@
       <!-- =========================================================
            STAGE C: SURGICAL HCL REMEDIATION REVIEWER (data-view="remediate")
            ========================================================= -->
-      <section id="panel-remediate" class="stage-panel" aria-labelledby="heading-remediate">
+      <section id="panel-remediate" class="stage-panel" role="tabpanel" aria-labelledby="tab-remediate" hidden>
         <div class="section-header-bar">
           <div>
-            <h2 class="section-title" id="heading-remediate">Surgical HCL AST Remediation Reviewer (`hclwrite`)</h2>
+            <h2 class="section-title" id="heading-remediate" tabindex="-1">Surgical HCL AST Remediation Reviewer (`hclwrite`)</h2>
             <p class="provider-meta">In-place AST mutation preserves existing developer comments and formatting while resolving policy violations.</p>
           </div>
           <div class="kv-item" role="group" aria-label="Select Repository Patch">

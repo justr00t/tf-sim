@@ -3,6 +3,7 @@
 
   const root = document.documentElement;
   const stageTabs = document.querySelectorAll('[data-set-view]');
+  const stagePanels = document.querySelectorAll('section.stage-panel[role="tabpanel"]');
   const statePills = document.querySelectorAll('[data-set-state]');
   const filterBtns = document.querySelectorAll('[data-filter-provider]');
 
@@ -15,6 +16,7 @@
   let activeFilterProvider = 'all';
   let workspaceAllowWrite = false;
   let policySources = {};
+  let lastLoaderTrigger = null;
 
   const fallbackPatches = {
     'payments-aws': {
@@ -206,12 +208,48 @@
     }
   }
 
-  function setView(viewName) {
+  function setView(viewName, options) {
+    const opts = options || {};
+    const targetPanelId = 'panel-' + viewName;
+    const activeEl = document.activeElement;
+    let activeElementInHidingPanel = false;
+
+    if (activeEl) {
+      stagePanels.forEach(function (panel) {
+        if (panel.id !== targetPanelId && panel.contains(activeEl)) {
+          activeElementInHidingPanel = true;
+        }
+      });
+    }
+
     root.setAttribute('data-view', viewName);
+
+    let activeTab = null;
     stageTabs.forEach(function (btn) {
-      btn.setAttribute('aria-selected', btn.getAttribute('data-set-view') === viewName ? 'true' : 'false');
+      const isSelected = btn.getAttribute('data-set-view') === viewName;
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      btn.setAttribute('tabindex', isSelected ? '0' : '-1');
+      if (isSelected) {
+        activeTab = btn;
+      }
     });
+
+    stagePanels.forEach(function (panel) {
+      panel.hidden = panel.id !== targetPanelId;
+    });
+
     updateCliPreview(viewName);
+
+    if (opts.focusTarget === 'tab') {
+      if (activeTab && typeof activeTab.focus === 'function') {
+        activeTab.focus();
+      }
+    } else if (opts.focusTarget === 'panel-heading' || activeElementInHidingPanel) {
+      const heading = document.getElementById('heading-' + viewName);
+      if (heading && typeof heading.focus === 'function') {
+        heading.focus();
+      }
+    }
   }
 
   function parseUnifiedDiffLines(unifiedDiff) {
@@ -502,19 +540,41 @@
     }
   }
 
-  function setLoaderDrawerOpen(open) {
+  function setLoaderDrawerOpen(open, triggerEl) {
     const loaderDrawer = document.getElementById('workspace-loader-drawer');
     const openLoaderBtn = document.getElementById('btn-open-loader');
     if (!loaderDrawer) return;
+    const wasOpen = !loaderDrawer.hidden;
     const isOpen = open === undefined ? loaderDrawer.hidden : Boolean(open);
+    if (isOpen) {
+      if (triggerEl) {
+        lastLoaderTrigger = triggerEl;
+      } else if (!wasOpen) {
+        lastLoaderTrigger = openLoaderBtn || null;
+      }
+    }
     loaderDrawer.hidden = !isOpen;
     loaderDrawer.style.display = isOpen ? 'block' : 'none';
-    if (openLoaderBtn) {
-      openLoaderBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-      openLoaderBtn.setAttribute('aria-pressed', isOpen ? 'true' : 'false');
-    }
-    if (isOpen && typeof loaderDrawer.scrollIntoView === 'function') {
-      loaderDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    document.querySelectorAll('[data-open-loader]').forEach(function (el) {
+      el.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+    if (isOpen) {
+      if (typeof loaderDrawer.scrollIntoView === 'function') {
+        loaderDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      const focusTarget =
+        document.getElementById('upload-plan-files') ||
+        loaderDrawer.querySelector('input, button, select, textarea, a[href], [tabindex]:not([tabindex="-1"])');
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        focusTarget.focus({ preventScroll: false });
+      }
+    } else if (wasOpen) {
+      const returnFocusTarget =
+        (lastLoaderTrigger && lastLoaderTrigger.isConnected && !lastLoaderTrigger.hidden) ? lastLoaderTrigger : openLoaderBtn;
+      lastLoaderTrigger = null;
+      if (returnFocusTarget && returnFocusTarget.isConnected && typeof returnFocusTarget.focus === 'function') {
+        returnFocusTarget.focus();
+      }
     }
   }
 
@@ -523,42 +583,15 @@
       btn.onclick = function (ev) {
         ev.stopPropagation();
         renderPatch(btn.getAttribute('data-open-patch'));
-        setView('remediate');
+        setView('remediate', { focusTarget: 'panel-heading' });
       };
     });
     document.querySelectorAll('#backtest-tbody [data-goto-view]').forEach(function (btn) {
       btn.onclick = function (ev) {
         ev.stopPropagation();
-        setView(btn.getAttribute('data-goto-view'));
+        setView(btn.getAttribute('data-goto-view'), { focusTarget: 'panel-heading' });
       };
     });
-    document.querySelectorAll('#backtest-tbody tr[data-row-patch]').forEach(function (row) {
-      row.onclick = function (ev) {
-        if (ev.target && ev.target.closest('button')) return;
-        const patchKey = row.getAttribute('data-row-patch');
-        if (patchKey) {
-          renderPatch(patchKey);
-          setView('remediate');
-        }
-      };
-      row.onkeydown = function (ev) {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          if (ev.target && ev.target.tagName === 'BUTTON') return;
-          ev.preventDefault();
-          const patchKey = row.getAttribute('data-row-patch');
-          if (patchKey) {
-            renderPatch(patchKey);
-            setView('remediate');
-          }
-        }
-      };
-    });
-    const emptyLoadBtn = document.getElementById('btn-empty-open-loader');
-    if (emptyLoadBtn) {
-      emptyLoadBtn.onclick = function () {
-        setLoaderDrawerOpen(true);
-      };
-    }
     const emptyDemoBtn = document.getElementById('btn-empty-load-demo');
     if (emptyDemoBtn) {
       emptyDemoBtn.onclick = function () {
@@ -578,7 +611,7 @@
             '<div><strong>0 Terraform Plan Snapshots Loaded</strong></div>' +
             '<div style="margin-top:0.35rem;">Pass your own <code>plan.json</code>, <code>.rego</code>, and <code>.tf</code> files using the browser uploader, or load the 3-cloud sample corpus.</div>' +
             '<div class="verdict-actions" style="justify-content:center; margin-top:0.85rem;">' +
-              '<button type="button" class="tactile-btn cta-primary" id="btn-empty-open-loader" data-open-loader="open">+ Upload / Configure Files</button>' +
+              '<button type="button" class="tactile-btn cta-primary" id="btn-empty-open-loader" data-open-loader="open" aria-expanded="false" aria-controls="workspace-loader-drawer">+ Upload / Configure Files</button>' +
               '<button type="button" class="tactile-btn" id="btn-empty-load-demo">Load Sample 3-Cloud Corpus (testdata/)</button>' +
             '</div>' +
           '</td>' +
@@ -623,11 +656,11 @@
       const patchKey = r.patch_key || r.repo_name;
 
       return (
-        '<tr data-provider="' + escapeHtml(provShort) + '" data-row-patch="' + escapeHtml(patchKey) + '" tabindex="0" aria-label="Repository ' + escapeHtml(r.repo_name) + ' · Click to preview HCL remediation patch">' +
-          '<td class="sticky-repo-col">' +
+        '<tr data-provider="' + escapeHtml(provShort) + '" data-row-patch="' + escapeHtml(patchKey) + '">' +
+          '<th scope="row" class="sticky-repo-col">' +
             '<div class="repo-name">' + escapeHtml(r.repo_name) + '</div>' +
             '<span class="repo-path">' + escapeHtml(r.source_path) + '</span>' +
-          '</td>' +
+          '</th>' +
           '<td><span class="code-inline">' + escapeHtml(provBadgeLabel) + '</span></td>' +
           '<td class="tabular">' +
             '<div>' + totalRes + ' resource' + (totalRes === 1 ? '' : 's') + '</div>' +
@@ -640,8 +673,8 @@
           '</td>' +
           '<td>' +
             '<div class="row-actions">' +
-              '<button type="button" class="tactile-btn" data-open-patch="' + escapeHtml(patchKey) + '">Preview HCL Patch &rarr;</button>' +
-              '<button type="button" class="tactile-btn" data-goto-view="verify">Inspect Rule</button>' +
+              '<button type="button" class="tactile-btn" data-open-patch="' + escapeHtml(patchKey) + '" aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '">Preview HCL Patch &rarr;</button>' +
+              '<button type="button" class="tactile-btn" data-goto-view="verify" aria-label="Inspect Rule for ' + escapeHtml(r.repo_name) + '">Inspect Rule</button>' +
             '</div>' +
           '</td>' +
         '</tr>'
@@ -1049,9 +1082,27 @@
   }
 
   // Stage navigation tabs
-  stageTabs.forEach(function (btn) {
+  stageTabs.forEach(function (btn, index) {
     btn.addEventListener('click', function () {
       setView(btn.getAttribute('data-set-view'));
+    });
+    btn.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      let nextIndex = -1;
+      if (ev.key === 'ArrowRight') {
+        nextIndex = (index + 1) % stageTabs.length;
+      } else if (ev.key === 'ArrowLeft') {
+        nextIndex = (index - 1 + stageTabs.length) % stageTabs.length;
+      } else if (ev.key === 'Home') {
+        nextIndex = 0;
+      } else if (ev.key === 'End') {
+        nextIndex = stageTabs.length - 1;
+      }
+      if (nextIndex !== -1) {
+        ev.preventDefault();
+        const targetTab = stageTabs[nextIndex];
+        setView(targetTab.getAttribute('data-set-view'), { focusTarget: 'tab' });
+      }
     });
   });
 
@@ -1067,7 +1118,7 @@
   document.querySelectorAll('[data-goto-view]').forEach(function (btn) {
     btn.addEventListener('click', function (ev) {
       ev.stopPropagation();
-      setView(btn.getAttribute('data-goto-view'));
+      setView(btn.getAttribute('data-goto-view'), { focusTarget: 'panel-heading' });
     });
   });
 
@@ -1108,11 +1159,20 @@
     ev.preventDefault();
     const mode = trigger.getAttribute('data-open-loader');
     if (mode === 'open') {
-      setLoaderDrawerOpen(true);
+      setLoaderDrawerOpen(true, trigger);
     } else if (mode === 'close') {
       setLoaderDrawerOpen(false);
     } else {
-      setLoaderDrawerOpen();
+      setLoaderDrawerOpen(undefined, trigger);
+    }
+  });
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape') return;
+    const loaderDrawer = document.getElementById('workspace-loader-drawer');
+    if (loaderDrawer && !loaderDrawer.hidden) {
+      ev.preventDefault();
+      setLoaderDrawerOpen(false);
     }
   });
 
@@ -1320,9 +1380,14 @@
     toggleEditorBtn.addEventListener('click', function () {
       const nextHidden = !editorWrap.hidden;
       editorWrap.hidden = nextHidden;
-      toggleEditorBtn.setAttribute('aria-pressed', nextHidden ? 'false' : 'true');
-      if (!nextHidden && liveTextarea && !liveTextarea.value) {
-        liveTextarea.value = policySources[activePolicyFile] || '';
+      toggleEditorBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
+      if (!nextHidden && liveTextarea) {
+        if (!liveTextarea.value) {
+          liveTextarea.value = policySources[activePolicyFile] || '';
+        }
+        if (typeof liveTextarea.focus === 'function') {
+          liveTextarea.focus();
+        }
       }
     });
   }
@@ -1414,7 +1479,7 @@
         if (res.ok) {
           const ws = await res.json();
           renderFullWorkspaceFromAPI(ws);
-          setView('backtest');
+          setView('backtest', { focusTarget: 'panel-heading' });
           announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
           return;
         }
@@ -1424,7 +1489,7 @@
         applyPatchBtn.removeAttribute('aria-busy');
       }
       const ws = await syncFromServerState('enforce-ready');
-      setView('backtest');
+      setView('backtest', { focusTarget: 'panel-heading' });
       announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
     });
   }
