@@ -163,9 +163,17 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			`id="heading-remediate" tabindex="-1"`,
 			`class="tactile-btn" id="btn-close-loader"`,
 			`id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap"`,
+			`--plans-dir`,
+			`id="btn-copy-cli"`,
+			`aria-label="Copy CLI command"`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{"--corpus", "-&#45;corpus", "--hcl-dir"} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("expected index.html NOT to contain invalid CLI flag %q", forbidden)
 			}
 		}
 	})
@@ -239,7 +247,94 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 				t.Errorf("expected app.js to reference endpoint %q", endpoint)
 			}
 		}
+		for _, want := range []string{"--plans-dir", "--tf-dir", "btn-copy-cli"} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{"--corpus", "--hcl-dir"} {
+			if strings.Contains(js, forbidden) {
+				t.Errorf("expected app.js NOT to contain invalid CLI flag %q", forbidden)
+			}
+		}
 	})
+}
+
+// TestServer_CLIPreviewFlagsMatchCobraDefinitions verifies that Stage A, Stage B, and Stage C
+// CLI preview flags emitted by the embedded frontend match the Cobra flag definitions in cmd/tf-sim/main.go.
+func TestServer_CLIPreviewFlagsMatchCobraDefinitions(t *testing.T) {
+	srv := newTestServer(t)
+	wsRoot := resolveTestWorkspaceRoot(t)
+
+	mainGoBytes, err := os.ReadFile(filepath.Join(wsRoot, "cmd", "tf-sim", "main.go"))
+	if err != nil {
+		t.Fatalf("reading cmd/tf-sim/main.go: %v", err)
+	}
+	mainGo := string(mainGoBytes)
+
+	// Verify Cobra flag definitions exist in cmd/tf-sim/main.go for all three stages.
+	for _, flagDef := range []string{
+		`StringVar(&plansDir, "plans-dir"`,
+		`StringSliceVar(&policyPaths, "policy"`,
+		`StringVar(&schemaPath, "schema"`,
+		`StringVar(&planPath, "plan"`,
+		`StringVar(&tfDir, "tf-dir"`,
+	} {
+		if !strings.Contains(mainGo, flagDef) {
+			t.Errorf("expected cmd/tf-sim/main.go to define Cobra flag %q", flagDef)
+		}
+	}
+
+	// Verify GET / and GET /app.js emit only valid Cobra flags and include the copy button.
+	htmlRec := httptest.NewRecorder()
+	srv.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil))
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", htmlRec.Code)
+	}
+	htmlBody := htmlRec.Body.String()
+	for _, want := range []string{
+		"tf-sim backtest --policy",
+		"--plans-dir",
+		`id="btn-copy-cli"`,
+		`class="tactile-btn cli-copy-btn"`,
+		`aria-label="Copy CLI command"`,
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Errorf("GET / missing expected CLI preview markup %q", want)
+		}
+	}
+	for _, forbidden := range []string{"--corpus", "-&#45;corpus", "--hcl-dir"} {
+		if strings.Contains(htmlBody, forbidden) {
+			t.Errorf("GET / unexpectedly contains invalid CLI flag %q", forbidden)
+		}
+	}
+
+	jsRec := httptest.NewRecorder()
+	srv.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil))
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js returned %d", jsRec.Code)
+	}
+	jsBody := jsRec.Body.String()
+	for _, want := range []string{
+		"tf-sim backtest --policy ",
+		" --plans-dir ",
+		"tf-sim verify --policy ",
+		" --schema ",
+		"tf-sim remediate --policy ",
+		" --plan ",
+		" --tf-dir ",
+		"btn-copy-cli",
+		"navigator.clipboard",
+	} {
+		if !strings.Contains(jsBody, want) {
+			t.Errorf("GET /app.js missing expected CLI preview logic %q", want)
+		}
+	}
+	for _, forbidden := range []string{"--corpus", "--hcl-dir"} {
+		if strings.Contains(jsBody, forbidden) {
+			t.Errorf("GET /app.js unexpectedly contains invalid CLI flag %q", forbidden)
+		}
+	}
 }
 
 // TestServer_AccessibilityLiveAnnouncersAndFieldErrors verifies persistent ARIA live regions,
