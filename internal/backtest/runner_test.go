@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -859,5 +861,312 @@ deny contains violation if {
 	}
 	if defaultRep.FailOnSeverity != "" {
 		t.Errorf("expected empty FailOnSeverity for LOW threshold, got %q", defaultRep.FailOnSeverity)
+	}
+}
+
+type mockPlanParser struct {
+	parseFn func(ctx context.Context, path string, repoName string) (*model.PlanSnapshot, error)
+}
+
+func (m *mockPlanParser) ParsePlanFile(ctx context.Context, path string, repoName string) (*model.PlanSnapshot, error) {
+	return m.parseFn(ctx, path, repoName)
+}
+
+func (m *mockPlanParser) LoadProviderSchemas(ctx context.Context, schemaPath string) (model.ProviderSchemaMap, error) {
+	return nil, nil
+}
+
+// TestLoadSnapshotsFromDir_ConcurrentDeterministicOrdering verifies that concurrent loading
+// preserves deterministic alphabetical ordering and repo name inference even when files finish out of order.
+func TestLoadSnapshotsFromDir_ConcurrentDeterministicOrdering(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+
+	origPlanPath := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+	planData, err := os.ReadFile(origPlanPath)
+	if err != nil {
+		t.Fatalf("failed to read test plan: %v", err)
+	}
+
+	// Create a mix of flat files and nested subdirectory files.
+	relPaths := make([]string, 0, 20)
+	for i := 0; i < 10; i++ {
+		rel := fmt.Sprintf("flat_%02d.json", i)
+		relPaths = append(relPaths, rel)
+		if err := os.WriteFile(filepath.Join(tempDir, rel), planData, 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		subDir := filepath.Join(tempDir, fmt.Sprintf("nested_%02d", i), "env")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", subDir, err)
+		}
+		rel := filepath.Join(fmt.Sprintf("nested_%02d", i), "env", "plan.json")
+		relPaths = append(relPaths, rel)
+		if err := os.WriteFile(filepath.Join(tempDir, rel), planData, 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	realParser := parser.NewParser()
+	var counter atomic.Int32
+	delayedParser := &mockPlanParser{
+		parseFn: func(ctx context.Context, path string, repoName string) (*model.PlanSnapshot, error) {
+			// Introduce varying delays so earlier files tend to finish after later ones.
+			n := counter.Add(1)
+			delay := time.Duration((21-n)%5) * 2 * time.Millisecond
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return realParser.ParsePlanFile(ctx, path, repoName)
+		},
+	}
+
+	runner := NewRunner(WithParser(delayedParser), WithConcurrency(4))
+	snapshots, err := runner.LoadSnapshotsFromDir(ctx, tempDir)
+	if err != nil {
+		t.Fatalf("LoadSnapshotsFromDir failed: %v", err)
+	}
+
+	if len(snapshots) != len(relPaths) {
+		t.Fatalf("expected %d snapshots, got %d", len(relPaths), len(snapshots))
+	}
+
+	for i, snap := range snapshots {
+		expectedPath := filepath.Join(tempDir, relPaths[i])
+		if snap.SourcePath != expectedPath {
+			t.Errorf("snapshots[%d].SourcePath = %q, expected %q", i, snap.SourcePath, expectedPath)
+		}
+		var expectedRepo string
+		if i < 10 {
+			expectedRepo = fmt.Sprintf("flat_%02d", i)
+		} else {
+			expectedRepo = fmt.Sprintf("nested_%02d", i-10)
+		}
+		if snap.RepoName != expectedRepo {
+			t.Errorf("snapshots[%d].RepoName = %q, expected %q", i, snap.RepoName, expectedRepo)
+		}
+	}
+}
+
+// TestLoadSnapshotsFromDir_ConcurrencyLimitEnforced verifies that LoadSnapshotsFromDir respects r.concurrency.
+func TestLoadSnapshotsFromDir_ConcurrencyLimitEnforced(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+
+	for i := 0; i < 12; i++ {
+		p := filepath.Join(tempDir, fmt.Sprintf("plan_%02d.json", i))
+		if err := os.WriteFile(p, []byte(`{"resource_changes":[]}`), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	for _, limit := range []int{1, 3} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			var inFlight atomic.Int32
+			var maxInFlight atomic.Int32
+
+			mp := &mockPlanParser{
+				parseFn: func(ctx context.Context, path string, repoName string) (*model.PlanSnapshot, error) {
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					defer inFlight.Add(-1)
+
+					select {
+					case <-time.After(15 * time.Millisecond):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return &model.PlanSnapshot{
+						SnapshotID: repoName,
+						RepoName:   repoName,
+						SourcePath: path,
+					}, nil
+				},
+			}
+
+			runner := NewRunner(WithParser(mp), WithConcurrency(limit))
+			snapshots, err := runner.LoadSnapshotsFromDir(ctx, tempDir)
+			if err != nil {
+				t.Fatalf("LoadSnapshotsFromDir failed: %v", err)
+			}
+			if len(snapshots) != 12 {
+				t.Fatalf("expected 12 snapshots, got %d", len(snapshots))
+			}
+
+			peak := maxInFlight.Load()
+			if peak > int32(limit) {
+				t.Errorf("peak in-flight parses = %d, exceeded concurrency limit %d", peak, limit)
+			}
+			if limit > 1 && peak < 2 {
+				t.Errorf("expected parallel execution (peak >= 2) for limit=%d, got peak=%d", limit, peak)
+			}
+			if limit == 1 && peak != 1 {
+				t.Errorf("expected peak == 1 for limit=1, got %d", peak)
+			}
+		})
+	}
+}
+
+// TestLoadSnapshotsFromDir_MidLoadParseErrorCancelsSiblings verifies that a parse error
+// returns a wrapped error and cancels sibling worker contexts.
+func TestLoadSnapshotsFromDir_MidLoadParseErrorCancelsSiblings(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+
+	for i := 0; i < 10; i++ {
+		p := filepath.Join(tempDir, fmt.Sprintf("plan_%02d.json", i))
+		if err := os.WriteFile(p, []byte(`{"resource_changes":[]}`), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	sentinelErr := errors.New("synthetic parse failure")
+	siblingStarted := make(chan struct{}, 10)
+	var siblingCanceled atomic.Bool
+
+	mp := &mockPlanParser{
+		parseFn: func(ctx context.Context, path string, repoName string) (*model.PlanSnapshot, error) {
+			if filepath.Base(path) == "plan_01.json" {
+				// Wait briefly for at least one sibling to start so cancellation propagation is exercised.
+				select {
+				case <-siblingStarted:
+				case <-time.After(500 * time.Millisecond):
+				}
+				return nil, sentinelErr
+			}
+
+			select {
+			case siblingStarted <- struct{}{}:
+			default:
+			}
+
+			select {
+			case <-ctx.Done():
+				siblingCanceled.Store(true)
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return &model.PlanSnapshot{SnapshotID: repoName, RepoName: repoName, SourcePath: path}, nil
+			}
+		},
+	}
+
+	runner := NewRunner(WithParser(mp), WithConcurrency(4))
+	_, err := runner.LoadSnapshotsFromDir(ctx, tempDir)
+	if err == nil {
+		t.Fatal("expected parse error, got nil")
+	}
+	if !errors.Is(err, sentinelErr) {
+		t.Errorf("expected error wrapping sentinelErr, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "plan_01.json") {
+		t.Errorf("expected error mentioning failing file plan_01.json, got: %v", err)
+	}
+	if !siblingCanceled.Load() {
+		t.Error("expected at least one sibling worker to observe context cancellation")
+	}
+}
+
+// TestLoadSnapshotsFromDir_MidLoadContextCancellation verifies that canceling ctx mid-load
+// aborts in-flight workers and returns context.Canceled.
+func TestLoadSnapshotsFromDir_MidLoadContextCancellation(t *testing.T) {
+	tempDir := t.TempDir()
+
+	for i := 0; i < 10; i++ {
+		p := filepath.Join(tempDir, fmt.Sprintf("plan_%02d.json", i))
+		if err := os.WriteFile(p, []byte(`{"resource_changes":[]}`), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	started := make(chan struct{}, 10)
+	mp := &mockPlanParser{
+		parseFn: func(ctx context.Context, path string, repoName string) (*model.PlanSnapshot, error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	runner := NewRunner(WithParser(mp), WithConcurrency(4))
+	_, err := runner.LoadSnapshotsFromDir(ctx, tempDir)
+	if err == nil {
+		t.Fatal("expected context cancellation error, got nil")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled, got: %v", err)
+	}
+}
+
+// BenchmarkLoadSnapshotsFromDir compares sequential (concurrency=1) vs parallel (default NumCPU)
+// plan loading across a multi-plan corpus.
+func BenchmarkLoadSnapshotsFromDir(b *testing.B) {
+	tempDir := b.TempDir()
+
+	// Build a realistic ~300 KB plan JSON with 250 resource changes and write 50 plan files (~15 MB total).
+	var sb strings.Builder
+	sb.WriteString(`{"format_version":"1.2","terraform_version":"1.8.0","resource_changes":[`)
+	for i := 0; i < 250; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"address":"aws_s3_bucket.bucket_%03d","mode":"managed","type":"aws_s3_bucket","name":"bucket_%03d","provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"before":null,"after":{"bucket":"corp-data-bucket-%03d","acl":"private","force_destroy":false,"tags":{"env":"prod","team":"platform","cost_center":"cc-100","service":"analytics-%03d"},"versioning":[{"enabled":true}],"server_side_encryption_configuration":[{"rule":[{"apply_server_side_encryption_by_default":[{"sse_algorithm":"aws:kms"}]}]}]},"after_unknown":{"arn":true,"id":true}}}`, i, i, i, i)
+	}
+	sb.WriteString(`]}`)
+	planBytes := []byte(sb.String())
+
+	const numPlans = 50
+	for i := 0; i < numPlans; i++ {
+		repoDir := filepath.Join(tempDir, fmt.Sprintf("repo_%02d", i))
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			b.Fatalf("mkdir %s: %v", repoDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "plan.json"), planBytes, 0o600); err != nil {
+			b.Fatalf("write plan %d: %v", i, err)
+		}
+	}
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		concurrency int
+	}{
+		{name: "Concurrency1", concurrency: 1},
+		{name: fmt.Sprintf("Concurrency%d", runtime.NumCPU()), concurrency: runtime.NumCPU()},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			runner := NewRunner(WithConcurrency(tc.concurrency))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				snaps, err := runner.LoadSnapshotsFromDir(ctx, tempDir)
+				if err != nil {
+					b.Fatalf("LoadSnapshotsFromDir failed: %v", err)
+				}
+				if len(snaps) != numPlans {
+					b.Fatalf("expected %d snapshots, got %d", numPlans, len(snaps))
+				}
+			}
+		})
 	}
 }
