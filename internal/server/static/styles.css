@@ -382,6 +382,14 @@ button.tactile-btn[hidden] {
   display: none;
 }
 
+button.tactile-btn:disabled,
+button.tactile-btn[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: 1px 1px 0 var(--border-strong);
+}
+
 /* === PRIMARY FOCAL POINT: ENFORCE READINESS VERDICT HEADER === */
 section.verdict-ledger {
   display: grid;
@@ -439,6 +447,12 @@ span.badge-stamp.stamp-pass {
   background-color: var(--success-3);
   color: var(--success-11);
   border-color: var(--success-11);
+}
+
+span.badge-stamp.stamp-info {
+  background-color: var(--info-3);
+  color: var(--info-11);
+  border-color: var(--info-11);
 }
 
 h1.verdict-headline {
@@ -787,6 +801,10 @@ span.code-inline {
   overflow-wrap: anywhere;
 }
 
+span.code-inline[hidden] {
+  display: none;
+}
+
 /* === VIEW 2 & 3: TWO-COLUMN SWISS WORKBENCH === */
 .split-workbench {
   display: grid;
@@ -939,6 +957,59 @@ span.code-inline {
   background-color: var(--accent-bg-subtle);
   outline: 1px solid var(--error-11);
   padding: 0.15rem 0.35rem;
+}
+
+.inline-feedback-banner {
+  margin-top: 0.65rem;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.inline-feedback-banner[hidden] {
+  display: none;
+}
+
+.inline-feedback-banner.feedback-error {
+  background-color: var(--error-3);
+  color: var(--error-11);
+  border-color: var(--border);
+  border-left-color: var(--error-11);
+}
+
+.inline-feedback-banner.feedback-success {
+  background-color: var(--success-3);
+  color: var(--success-11);
+  border-color: var(--border);
+  border-left-color: var(--success-11);
+}
+
+.inline-feedback-banner.feedback-info {
+  background-color: var(--info-3);
+  color: var(--info-11);
+  border-color: var(--border);
+  border-left-color: var(--info-11);
+}
+
+.inline-feedback-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.rego-editor-drawer .inline-feedback-banner {
+  margin: 0;
+  border-left-width: 4px;
+  border-right: none;
+  border-top: none;
 }
 
 .diagnostic-jump-btn {

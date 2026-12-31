@@ -15,6 +15,7 @@
   let activePatchKey = 'data-azure';
   let activeFilterProvider = 'all';
   let workspaceAllowWrite = false;
+  let stageCApplyInFlight = false;
   let activeAvailablePolicies = [];
   let activeCustomUploaded = false;
   let activeWorkspaceEmpty = false;
@@ -181,6 +182,123 @@
       if (defaultText !== undefined) {
         statusEl.textContent = defaultText;
       }
+    }
+  }
+
+  async function requestJSON(url, options) {
+    let res;
+    try {
+      res = await fetch(url, options);
+    } catch (err) {
+      const rawMsg = err && err.message ? String(err.message).trim() : '';
+      const networkError = new Error(rawMsg || 'Network request failed. Check that the server is running and try again.');
+      networkError.isNetworkError = true;
+      networkError.status = 0;
+      networkError.code = 'network_error';
+      throw networkError;
+    }
+
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_parseErr) {
+      data = {};
+    }
+
+    if (!res.ok) {
+      const serverMsg = (data && typeof data.error === 'string' && data.error.trim())
+        ? data.error.trim()
+        : ('Request failed (HTTP ' + res.status + ').');
+      const code = (data && typeof data.code === 'string' && data.code.trim())
+        ? data.code.trim()
+        : '';
+      const httpError = new Error(serverMsg);
+      httpError.status = res.status;
+      httpError.code = code;
+      httpError.payload = data;
+      throw httpError;
+    }
+
+    return data;
+  }
+
+  function formatRequestError(err) {
+    const baseMsg = (err && err.message) ? String(err.message).trim() : 'Unexpected error occurred.';
+    if (err && err.code && err.code !== 'network_error') {
+      return baseMsg + ' [' + err.code + ']';
+    }
+    return baseMsg;
+  }
+
+  function ensureSentence(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return '';
+    return /[.!?]$/.test(trimmed) ? trimmed : (trimmed + '.');
+  }
+
+  function showFeedbackBanner(bannerEl, variant, heading, detail, actionConfig) {
+    if (!bannerEl) return;
+    const toneClass = variant === 'success'
+      ? 'feedback-success'
+      : (variant === 'info' ? 'feedback-info' : 'feedback-error');
+    bannerEl.className = 'inline-feedback-banner ' + toneClass;
+    bannerEl.hidden = false;
+
+    let html = '<div><strong>' + escapeHtml(heading) + '</strong> ' + escapeHtml(detail) + '</div>';
+    if (actionConfig && actionConfig.label) {
+      const btnIdAttr = actionConfig.id ? (' id="' + escapeHtml(actionConfig.id) + '"') : '';
+      html += '<div class="inline-feedback-actions"><button type="button" class="tactile-btn"' + btnIdAttr + '>' + escapeHtml(actionConfig.label) + '</button></div>';
+    }
+    bannerEl.innerHTML = html;
+
+    if (actionConfig && typeof actionConfig.onClick === 'function') {
+      const actionBtn = bannerEl.querySelector('.inline-feedback-actions button');
+      if (actionBtn) {
+        actionBtn.addEventListener('click', actionConfig.onClick);
+      }
+    }
+  }
+
+  function hideFeedbackBanner(bannerEl) {
+    if (!bannerEl) return;
+    bannerEl.hidden = true;
+    bannerEl.innerHTML = '';
+  }
+
+  function updateStageCApplyControls() {
+    const modeBadge = document.getElementById('stage-c-write-mode-badge');
+    const modeHint = document.getElementById('stage-c-mode-hint');
+    const selectedBtn = document.getElementById('btn-apply-patch');
+    const allBtn = document.getElementById('btn-apply-all-patches');
+    const hasPatches = Object.keys(livePatches).length > 0;
+    const hasSelectedPatch = Boolean(activePatchKey && (activePatchKey in livePatches));
+    const allowWrite = Boolean(workspaceAllowWrite);
+
+    if (modeBadge) {
+      if (allowWrite) {
+        modeBadge.className = 'badge-stamp stamp-warn';
+        modeBadge.textContent = 'DISK WRITE ENABLED (--allow-write)';
+      } else {
+        modeBadge.className = 'badge-stamp stamp-info';
+        modeBadge.textContent = 'READ-ONLY SANDBOX (IN-MEMORY)';
+      }
+    }
+    if (modeHint) {
+      modeHint.textContent = allowWrite
+        ? 'Disk write mode enabled (--allow-write): applying patches mutates .tf files on disk and re-verifies the corpus.'
+        : 'In-memory sandbox mode: patches update backtest verification without modifying files on disk.';
+    }
+    if (selectedBtn) {
+      selectedBtn.textContent = allowWrite
+        ? 'Apply Selected Patch to Disk (--write)'
+        : 'Simulate Selected Patch (In-Memory)';
+      selectedBtn.disabled = stageCApplyInFlight || !hasSelectedPatch;
+    }
+    if (allBtn) {
+      allBtn.textContent = allowWrite
+        ? 'Apply All Patches to Disk (--write)'
+        : 'Simulate All Patches (In-Memory)';
+      allBtn.disabled = stageCApplyInFlight || !hasPatches;
     }
   }
 
@@ -396,6 +514,7 @@
           container.innerHTML = '<div class="code-line"><span class="code-ln">1</span><span class="code-src"># No surgical HCL patches are currently staged. Upload .tf files alongside violating plan.json files to generate hclwrite diffs.</span></div>';
         }
       }
+      updateStageCApplyControls();
       updateCliPreview(root.getAttribute('data-view') || 'backtest');
       return;
     }
@@ -422,6 +541,7 @@
         return '<div class="code-line' + clsAttr + '"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + srCue + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     }
+    updateStageCApplyControls();
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
@@ -1517,8 +1637,11 @@
       }
     }
 
+    hideFeedbackBanner(document.getElementById('stage-c-error-banner'));
+    hideFeedbackBanner(document.getElementById('stage-c-status-banner'));
     renderSkippedDiagnosticsPanel();
     renderPatch(activePatchKey);
+    updateStageCApplyControls();
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
@@ -1593,6 +1716,7 @@
     } else {
       renderPolicySourceLines('storage_encryption.rego', policySources['storage_encryption.rego'] || null, []);
     }
+    updateStageCApplyControls();
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
@@ -1750,6 +1874,7 @@
       const tfInput = document.getElementById('upload-tf-files');
 
       clearFieldError(uploadErrorInputs, statusEl);
+      submitUploadBtn.disabled = true;
       submitUploadBtn.setAttribute('aria-busy', 'true');
 
       try {
@@ -1783,7 +1908,7 @@
         const uploadingMsg = 'Uploading & evaluating in local sandbox...';
         if (statusEl) statusEl.textContent = uploadingMsg;
         announceStatus(uploadingMsg, 'polite');
-        const res = await fetch('/api/workspace/upload', {
+        const data = await requestJSON('/api/workspace/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1794,16 +1919,6 @@
             tf_files: tfFiles
           })
         });
-        let data = {};
-        try {
-          data = await res.json();
-        } catch (_parseErr) {
-          data = {};
-        }
-        if (!res.ok) {
-          setFieldError(uploadErrorInputs, statusEl, 'Error: ' + (data.error || ('Upload failed (HTTP ' + res.status + ')')));
-          return;
-        }
         const successMsg = 'Loaded ' + planFiles.length + ' plan(s) into local sandbox.';
         if (statusEl) {
           statusEl.textContent = successMsg;
@@ -1813,8 +1928,9 @@
         renderFullWorkspaceFromAPI(data);
         setLoaderDrawerOpen(false);
       } catch (err) {
-        setFieldError(uploadErrorInputs, statusEl, 'Upload failed: ' + (err && err.message ? err.message : 'network error'));
+        setFieldError(uploadErrorInputs, statusEl, 'Upload failed: ' + formatRequestError(err));
       } finally {
+        submitUploadBtn.disabled = false;
         submitUploadBtn.removeAttribute('aria-busy');
       }
     });
@@ -1822,6 +1938,7 @@
 
   const applyPathsBtn = document.getElementById('btn-apply-paths');
   const pathStatusEl = document.getElementById('cfg-paths-status-msg');
+  const pathErrorBanner = document.getElementById('cfg-paths-error-banner');
   const cfgCorpusInput = document.getElementById('cfg-corpus-dir');
   const cfgPolicyInput = document.getElementById('cfg-policy-path');
   const cfgSchemaInput = document.getElementById('cfg-schema-path');
@@ -1831,7 +1948,16 @@
   pathInputs.forEach(function (input) {
     if (!input) return;
     input.addEventListener('input', function () {
-      if (input.getAttribute('aria-invalid') === 'true' || (pathStatusEl && pathStatusEl.classList.contains('status-msg-error'))) {
+      if (
+        input.getAttribute('aria-invalid') === 'true' ||
+        (pathStatusEl && pathStatusEl.classList.contains('status-msg-error')) ||
+        (pathErrorBanner && !pathErrorBanner.hidden)
+      ) {
+        hideFeedbackBanner(pathErrorBanner);
+        pathInputs.forEach(function (field) {
+          if (field) removeDescribedBy(field, 'cfg-paths-error-banner');
+        });
+        if (pathStatusEl) pathStatusEl.hidden = false;
         clearFieldError(pathInputs, pathStatusEl, 'Ready to load workspace paths');
       }
     });
@@ -1844,11 +1970,17 @@
       const schemaVal = (cfgSchemaInput || {}).value || '';
       const reposVal = (cfgReposInput || {}).value || '';
 
+      hideFeedbackBanner(pathErrorBanner);
+      pathInputs.forEach(function (field) {
+        if (field) removeDescribedBy(field, 'cfg-paths-error-banner');
+      });
+      if (pathStatusEl) pathStatusEl.hidden = false;
       clearFieldError(pathInputs, pathStatusEl, 'Loading workspace paths...');
+      applyPathsBtn.disabled = true;
       applyPathsBtn.setAttribute('aria-busy', 'true');
 
       try {
-        const res = await fetch('/api/workspace/configure', {
+        const payload = await requestJSON('/api/workspace/configure', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1859,20 +1991,8 @@
             repos_dir: reposVal
           })
         });
-        let payload = {};
-        try {
-          payload = await res.json();
-        } catch (_parseErr) {
-          payload = {};
-        }
-        if (!res.ok) {
-          const errMsg = payload.error
-            ? ('Workspace path error: ' + payload.error)
-            : ('Failed to load workspace paths (HTTP ' + res.status + ').');
-          setFieldError(pathInputs, pathStatusEl, errMsg);
-          return;
-        }
         if (pathStatusEl) {
+          pathStatusEl.hidden = false;
           pathStatusEl.textContent = 'Workspace paths loaded.';
         }
         announceStatus('Workspace paths loaded. ' + getVerdictAnnouncement(payload), 'polite');
@@ -1880,12 +2000,27 @@
         renderFullWorkspaceFromAPI(payload);
         setLoaderDrawerOpen(false);
       } catch (err) {
-        setFieldError(
-          pathInputs,
-          pathStatusEl,
-          'Workspace path request failed: ' + (err && err.message ? err.message : 'network error')
+        const errMsg = formatRequestError(err);
+        setFieldError(pathInputs, pathStatusEl, 'Workspace path error: ' + errMsg);
+        if (pathStatusEl) pathStatusEl.hidden = true;
+        pathInputs.forEach(function (field) {
+          if (field) addDescribedBy(field, 'cfg-paths-error-banner');
+        });
+        showFeedbackBanner(
+          pathErrorBanner,
+          'error',
+          'Workspace Path Error:',
+          ensureSentence(errMsg) + ' Edit the path above and retry.',
+          {
+            id: 'btn-retry-apply-paths',
+            label: 'Retry Loading Paths',
+            onClick: function () {
+              applyPathsBtn.click();
+            }
+          }
         );
       } finally {
+        applyPathsBtn.disabled = false;
         applyPathsBtn.removeAttribute('aria-busy');
       }
     });
@@ -1915,6 +2050,18 @@
   const verifyLiveBtn = document.getElementById('btn-verify-live');
   const resetEditorBtn = document.getElementById('btn-reset-editor');
   const liveTextarea = document.getElementById('rego-live-textarea');
+  const regoEditorErrorEl = document.getElementById('rego-editor-error');
+  const regoEditorStatusEl = document.getElementById('rego-editor-status');
+
+  if (liveTextarea) {
+    liveTextarea.addEventListener('input', function () {
+      if (liveTextarea.getAttribute('aria-invalid') === 'true' || (regoEditorErrorEl && !regoEditorErrorEl.hidden)) {
+        liveTextarea.removeAttribute('aria-invalid');
+        removeDescribedBy(liveTextarea, 'rego-editor-error');
+        hideFeedbackBanner(regoEditorErrorEl);
+      }
+    });
+  }
 
   if (toggleEditorBtn && editorWrap) {
     toggleEditorBtn.addEventListener('click', function () {
@@ -1935,9 +2082,14 @@
   if (verifyLiveBtn && liveTextarea) {
     verifyLiveBtn.addEventListener('click', async function () {
       const content = liveTextarea.value;
+      hideFeedbackBanner(regoEditorErrorEl);
+      hideFeedbackBanner(regoEditorStatusEl);
+      liveTextarea.removeAttribute('aria-invalid');
+      removeDescribedBy(liveTextarea, 'rego-editor-error');
+      verifyLiveBtn.disabled = true;
       verifyLiveBtn.setAttribute('aria-busy', 'true');
       try {
-        const res = await fetch('/api/backtest', {
+        const data = await requestJSON('/api/backtest', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1945,58 +2097,71 @@
             policy_content: content
           })
         });
-        if (res.ok) {
-          const data = await res.json();
-          const diags = data.diagnostics || [];
-          activeDiagnostics = diags;
-          renderFixtureAssertions(diags);
-          if (activeSchemaPath && Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
-            renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], diags);
-          }
-          if (diags.length > 0) {
-            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
-            applyDomState('fail-open-caught', { diagCount: diags.length, diagnostics: diags });
-          } else if (data.blocked_plans_count === 0) {
-            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
-            applyDomState('enforce-ready');
-            announceStatus('Live verification complete: 0 repositories blocked, safe to enforce.', 'polite');
-          } else {
-            const totalRepos = data.total_repos_analyzed || 3;
-            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
-            applyDomState('violations-detected', {
-              totalRepos: totalRepos,
-              blockedRepos: data.blocked_plans_count,
-              totalViolations: data.total_violations
-            });
-            announceStatus(
-              'Live verification complete: ' +
-                data.blocked_plans_count +
-                ' of ' +
-                totalRepos +
-                ' repositories blocked with ' +
-                data.total_violations +
-                ' violation' +
-                (data.total_violations === 1 ? '' : 's') +
-                '.',
-              'polite'
-            );
-          }
-        } else {
-          let errData = {};
-          try {
-            errData = await res.json();
-          } catch (_parseErr) {
-            errData = {};
-          }
-          announceStatus(
-            'Live verification failed: ' + (errData.error || ('HTTP ' + res.status)),
-            'assertive'
-          );
+        const diags = data.diagnostics || [];
+        activeDiagnostics = diags;
+        renderFixtureAssertions(diags);
+        if (activeSchemaPath && Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
+          renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], diags);
         }
-      } catch (_err) {
-        renderPolicySourceLines(activePolicyFile, content, [], { announce: false });
-        announceStatus('Live verification failed due to a network error.', 'assertive');
+        if (diags.length > 0) {
+          renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
+          applyDomState('fail-open-caught', { diagCount: diags.length, diagnostics: diags });
+          showFeedbackBanner(
+            regoEditorStatusEl,
+            'info',
+            'Schema check complete:',
+            diags.length + ' undefined schema attribute' + (diags.length === 1 ? '' : 's') + ' detected. Review diagnostics above.'
+          );
+        } else if (data.blocked_plans_count === 0) {
+          renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
+          applyDomState('enforce-ready');
+          showFeedbackBanner(
+            regoEditorStatusEl,
+            'success',
+            'Live verification complete:',
+            '0 repositories blocked across corpus (safe to enforce).'
+          );
+          announceStatus('Live verification complete: 0 repositories blocked, safe to enforce.', 'polite');
+        } else {
+          const totalRepos = data.total_repos_analyzed || 3;
+          renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
+          applyDomState('violations-detected', {
+            totalRepos: totalRepos,
+            blockedRepos: data.blocked_plans_count,
+            totalViolations: data.total_violations
+          });
+          const summaryMsg =
+            data.blocked_plans_count +
+            ' of ' +
+            totalRepos +
+            ' repositories blocked with ' +
+            data.total_violations +
+            ' violation' +
+            (data.total_violations === 1 ? '' : 's') +
+            '.';
+          showFeedbackBanner(regoEditorStatusEl, 'info', 'Live verification complete:', summaryMsg);
+          announceStatus('Live verification complete: ' + summaryMsg, 'polite');
+        }
+      } catch (err) {
+        const errMsg = formatRequestError(err);
+        liveTextarea.setAttribute('aria-invalid', 'true');
+        addDescribedBy(liveTextarea, 'rego-editor-error');
+        showFeedbackBanner(
+          regoEditorErrorEl,
+          'error',
+          'Live Verification Failed:',
+          ensureSentence(errMsg) + ' Previous AST status preserved.',
+          {
+            id: 'btn-retry-verify-live',
+            label: 'Retry Verification',
+            onClick: function () {
+              verifyLiveBtn.click();
+            }
+          }
+        );
+        announceStatus('Live verification failed: ' + errMsg, 'assertive');
       } finally {
+        verifyLiveBtn.disabled = false;
         verifyLiveBtn.removeAttribute('aria-busy');
       }
     });
@@ -2006,36 +2171,107 @@
     resetEditorBtn.addEventListener('click', function () {
       const orig = policySources[activePolicyFile] || '';
       liveTextarea.value = orig;
+      liveTextarea.removeAttribute('aria-invalid');
+      removeDescribedBy(liveTextarea, 'rego-editor-error');
+      hideFeedbackBanner(regoEditorErrorEl);
+      hideFeedbackBanner(regoEditorStatusEl);
       selectAndVerifyPolicy(activePolicyFile);
     });
   }
 
-  // Stage C Apply Patch button
+  // Stage C Apply Patch buttons (selected repository vs. all repositories)
   const applyPatchBtn = document.getElementById('btn-apply-patch');
-  if (applyPatchBtn) {
-    applyPatchBtn.addEventListener('click', async function () {
-      applyPatchBtn.setAttribute('aria-busy', 'true');
-      try {
-        const res = await fetch('/api/apply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo: 'all', write: Boolean(workspaceAllowWrite) })
-        });
-        if (res.ok) {
-          const ws = await res.json();
-          renderFullWorkspaceFromAPI(ws);
-          setView('backtest', { focusTarget: 'panel-heading' });
-          announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
-          return;
+  const applyAllPatchesBtn = document.getElementById('btn-apply-all-patches');
+  const stageCErrorBanner = document.getElementById('stage-c-error-banner');
+  const stageCStatusBanner = document.getElementById('stage-c-status-banner');
+
+  async function runStageCApply(scope, triggerBtn) {
+    const targetRepo = scope === 'all' ? 'all' : activePatchKey;
+    if (scope !== 'all' && !targetRepo) {
+      showFeedbackBanner(
+        stageCErrorBanner,
+        'error',
+        'No Patch Selected:',
+        'Select a staged repository patch before applying.'
+      );
+      announceStatus('Select a staged repository patch before applying.', 'assertive');
+      return;
+    }
+
+    hideFeedbackBanner(stageCErrorBanner);
+    hideFeedbackBanner(stageCStatusBanner);
+    stageCApplyInFlight = true;
+    updateStageCApplyControls();
+    if (triggerBtn) triggerBtn.setAttribute('aria-busy', 'true');
+
+    try {
+      const ws = await requestJSON('/api/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: targetRepo, write: Boolean(workspaceAllowWrite) })
+      });
+      renderFullWorkspaceFromAPI(ws);
+      const appliedCount = typeof ws.applied_count === 'number' ? ws.applied_count : 0;
+      const scopeLabel = targetRepo === 'all' ? 'all repositories' : targetRepo;
+      const modeLabel = ws.written_to_disk
+        ? 'written to disk (--write)'
+        : 'in-memory sandbox (no disk files modified)';
+      const summaryText =
+        'Applied ' +
+        appliedCount +
+        ' patch' +
+        (appliedCount === 1 ? '' : 'es') +
+        ' for ' +
+        scopeLabel +
+        ' (' +
+        modeLabel +
+        ').';
+      showFeedbackBanner(
+        stageCStatusBanner,
+        'success',
+        'Remediation Complete:',
+        summaryText,
+        {
+          id: 'btn-stage-c-goto-backtest',
+          label: 'View Updated Stage A Matrix →',
+          onClick: function () {
+            setView('backtest', { focusTarget: 'panel-heading' });
+          }
         }
-      } catch (_err) {
-        // Fallback
-      } finally {
-        applyPatchBtn.removeAttribute('aria-busy');
-      }
-      const ws = await syncFromServerState('enforce-ready');
-      setView('backtest', { focusTarget: 'panel-heading' });
-      announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
+      );
+      announceStatus(summaryText + ' ' + getVerdictAnnouncement(ws), 'polite');
+    } catch (err) {
+      const errMsg = formatRequestError(err);
+      showFeedbackBanner(
+        stageCErrorBanner,
+        'error',
+        'Remediation Failed:',
+        errMsg,
+        {
+          id: 'btn-retry-stage-c-apply',
+          label: 'Retry',
+          onClick: function () {
+            runStageCApply(scope, triggerBtn);
+          }
+        }
+      );
+      announceStatus('Remediation failed: ' + errMsg, 'assertive');
+    } finally {
+      stageCApplyInFlight = false;
+      if (triggerBtn) triggerBtn.removeAttribute('aria-busy');
+      updateStageCApplyControls();
+    }
+  }
+
+  if (applyPatchBtn) {
+    applyPatchBtn.addEventListener('click', function () {
+      runStageCApply('selected', applyPatchBtn);
+    });
+  }
+
+  if (applyAllPatchesBtn) {
+    applyAllPatchesBtn.addEventListener('click', function () {
+      runStageCApply('all', applyAllPatchesBtn);
     });
   }
 
