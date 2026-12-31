@@ -656,6 +656,107 @@ func TestServer_PostRemediateAndApply_SandboxVsDisk(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("PostApply_AllowWriteTrue_WriteFalse_DoesNotMutateDisk", func(t *testing.T) {
+		tmpWs := copyWorkspaceToTemp(t)
+		beforeSnapshots := snapshotTestdataRepos(t, tmpWs)
+
+		writableSrv, err := NewServer(Config{
+			Addr:         "127.0.0.1:0",
+			WorkspaceDir: tmpWs,
+			PolicyPath:   "testdata/policies/storage_encryption.rego",
+			SchemaPath:   "testdata/schemas/multicloud_schema.json",
+			CorpusDir:    "testdata/plans",
+			ReposDir:     "testdata/repos",
+			Workers:      2,
+			AllowWrite:   true,
+		})
+		if err != nil {
+			t.Fatalf("NewServer with AllowWrite=true failed: %v", err)
+		}
+
+		applyBody, _ := json.Marshal(ApplyRequest{
+			Write: false,
+		})
+		req := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader(applyBody))
+		rec := httptest.NewRecorder()
+		writableSrv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for apply with write=false, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var applyResp ApplyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &applyResp); err != nil {
+			t.Fatalf("unmarshaling ApplyResponse: %v", err)
+		}
+		if !applyResp.Applied {
+			t.Error("expected Applied == true")
+		}
+		if applyResp.WrittenToDisk {
+			t.Error("expected WrittenToDisk == false when AllowWrite=true and write=false")
+		}
+		if applyResp.State != StateEnforceReady {
+			t.Errorf("expected state %q after in-memory apply, got %q", StateEnforceReady, applyResp.State)
+		}
+
+		afterSnapshots := snapshotTestdataRepos(t, tmpWs)
+		for path, before := range beforeSnapshots {
+			if !bytes.Equal(before, afterSnapshots[path]) {
+				t.Errorf("POST /api/apply with write=false mutated file on disk: %s", path)
+			}
+		}
+	})
+
+	t.Run("PostRemediate_AllowWriteTrue_WriteFalse_DoesNotMutateDisk", func(t *testing.T) {
+		tmpWs := copyWorkspaceToTemp(t)
+		beforeSnapshots := snapshotTestdataRepos(t, tmpWs)
+
+		writableSrv, err := NewServer(Config{
+			Addr:         "127.0.0.1:0",
+			WorkspaceDir: tmpWs,
+			PolicyPath:   "testdata/policies/storage_encryption.rego",
+			SchemaPath:   "testdata/schemas/multicloud_schema.json",
+			CorpusDir:    "testdata/plans",
+			ReposDir:     "testdata/repos",
+			Workers:      2,
+			AllowWrite:   true,
+		})
+		if err != nil {
+			t.Fatalf("NewServer with AllowWrite=true failed: %v", err)
+		}
+
+		remBody, _ := json.Marshal(RemediateRequest{
+			PolicyPath: "testdata/policies/storage_encryption.rego",
+			Apply:      true,
+			Write:      false,
+		})
+		req := newJSONRequest(http.MethodPost, "/api/remediate", bytes.NewReader(remBody))
+		rec := httptest.NewRecorder()
+		writableSrv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for remediate with apply=true write=false, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var remResp RemediateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &remResp); err != nil {
+			t.Fatalf("unmarshaling RemediateResponse: %v", err)
+		}
+		if !remResp.Applied {
+			t.Error("expected Applied == true")
+		}
+		if remResp.WrittenToDisk {
+			t.Error("expected WrittenToDisk == false when AllowWrite=true and write=false")
+		}
+
+		afterSnapshots := snapshotTestdataRepos(t, tmpWs)
+		for path, before := range beforeSnapshots {
+			if !bytes.Equal(before, afterSnapshots[path]) {
+				t.Errorf("POST /api/remediate with apply=true write=false mutated file on disk: %s", path)
+			}
+		}
+	})
 }
 
 // TestServer_PassCompliantExcludedFromCorpus verifies that pass_compliant.json is excluded from multi-repo corpus runs.
