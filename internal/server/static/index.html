@@ -12,13 +12,14 @@
 </head>
 <body>
   <div class="workbench-frame">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
     <!-- TOP CONTROL BAR -->
     <header class="top-ledger-bar">
       <div class="brand-cell">
         <span class="brand-mark">tf-sim // control-plane</span>
         <span class="brand-rev">v0.4.2 · OPA v1</span>
       </div>
-      <div class="context-strip" aria-label="Active Workspace Corpus">
+      <div class="context-strip" role="group" aria-label="Active Workspace Corpus">
         <div class="kv-item">
           <span class="kv-label">Corpus</span>
           <span class="kv-val" id="corpus-pill">testdata/plans/ (3 repos · 6 resources)</span>
@@ -57,7 +58,7 @@
       <div class="split-workbench">
         <div class="pane-left">
           <div class="pane-toolbar">
-            <h3 class="pane-heading">1. Upload Files from Browser (Local Sandbox)</h3>
+            <p class="pane-heading">1. Upload Files from Browser (Local Sandbox)</p>
             <span class="code-inline">POST /api/workspace/upload</span>
           </div>
           <div class="drawer-form-stack">
@@ -91,7 +92,7 @@
         </div>
         <div class="pane-right">
           <div class="pane-toolbar">
-            <h3 class="pane-heading">2. Configure Local Workspace Paths or Presets</h3>
+            <p class="pane-heading">2. Configure Local Workspace Paths or Presets</p>
             <button type="button" class="filter-btn" id="btn-close-loader">Close Drawer &times;</button>
           </div>
           <div class="drawer-form-stack">
@@ -127,82 +128,85 @@
       </div>
     </section>
 
-    <!-- PRIMARY FOCAL POINT: ENFORCE READINESS VERDICT HEADER -->
-    <section class="verdict-ledger" aria-labelledby="verdict-title">
-      <div class="verdict-main-col">
-        <div class="verdict-overline">
-          <span class="badge-stamp stamp-blocked" id="verdict-stamp">[BLOCKED] DO NOT FLIP TO DENY</span>
-          <span class="code-inline" id="verdict-ast-pill">AST &amp; Schema Check: VALID (0 Typos)</span>
-          <span class="code-inline" id="verdict-eval-time">Eval: 14.2ms · 8 Workers</span>
+    <main class="stage-viewport" id="main-content" tabindex="-1">
+      <!-- PRIMARY FOCAL POINT: ENFORCE READINESS VERDICT HEADER -->
+      <section class="verdict-ledger" aria-labelledby="verdict-title">
+        <div class="verdict-main-col">
+          <div class="verdict-overline">
+            <span class="badge-stamp stamp-blocked" id="verdict-stamp">[BLOCKED] DO NOT FLIP TO DENY</span>
+            <span class="code-inline" id="verdict-ast-pill">AST &amp; Schema Check: VALID (0 Typos)</span>
+            <span class="code-inline" id="verdict-eval-time">Eval: 14.2ms · 8 Workers</span>
+          </div>
+          <h1 class="verdict-headline" id="verdict-title">
+            Enforce Readiness: <em>3 of 3 repositories</em> would fail CI/CD under <span id="verdict-policy-name">storage_encryption.rego</span>
+          </h1>
+          <p class="verdict-summary" id="verdict-desc">
+            Historical backtest across 3 cloud providers surfaced 3 non-compliant storage resources. Surgical hclwrite remediation patches are staged and verified to preserve existing HCL comments.
+          </p>
+          <div class="verdict-actions">
+            <button type="button" class="tactile-btn cta-primary" id="btn-verdict-open-loader" data-open-loader="open" hidden>
+              + Load / Upload Files
+            </button>
+            <button type="button" class="tactile-btn cta-primary" id="btn-run-sim">
+              &#9654; Run Full Corpus Simulation
+            </button>
+            <button type="button" class="tactile-btn" data-goto-view="verify">
+              Inspect Rego AST &amp; Schema
+            </button>
+            <button type="button" class="tactile-btn" data-goto-view="remediate">
+              Review 3 Surgical HCL Patches
+            </button>
+          </div>
         </div>
-        <h1 class="verdict-headline" id="verdict-title">
-          Enforce Readiness: <em>3 of 3 repositories</em> would fail CI/CD under <span id="verdict-policy-name">storage_encryption.rego</span>
-        </h1>
-        <p class="verdict-summary" id="verdict-desc">
-          Historical backtest across 3 cloud providers surfaced 3 non-compliant storage resources. Surgical hclwrite remediation patches are staged and verified to preserve existing HCL comments.
-        </p>
-        <div class="verdict-actions">
-          <button type="button" class="tactile-btn cta-primary" id="btn-run-sim">
-            &#9654; Run Full Corpus Simulation
-          </button>
-          <button type="button" class="tactile-btn" data-goto-view="verify">
-            Inspect Rego AST &amp; Schema
-          </button>
-          <button type="button" class="tactile-btn" data-goto-view="remediate">
-            Review 3 Surgical HCL Patches
-          </button>
-        </div>
-      </div>
 
-      <div class="verdict-telemetry-col" aria-label="Corpus Blast-Radius Telemetry">
-        <div class="telemetry-cell">
-          <span class="telemetry-label">Impacted Repositories</span>
-          <div class="telemetry-val tabular" id="metric-repos">3 / 3</div>
-          <span class="telemetry-sub" id="metric-repos-sub">100.0% corpus blast radius</span>
-        </div>
-        <div class="telemetry-cell">
-          <span class="telemetry-label">Total Violations</span>
-          <div class="telemetry-val tabular" id="metric-violations">3</div>
-          <span class="telemetry-sub" id="metric-violations-sub">2 HIGH · 1 MEDIUM severity</span>
-        </div>
-        <div class="telemetry-cell">
-          <span class="telemetry-label">AST Schema Diagnostics</span>
-          <div class="telemetry-val tabular" id="metric-schema">0 Errors</div>
-          <span class="telemetry-sub" id="metric-schema-sub">3 resource types verified</span>
-        </div>
-        <div class="telemetry-cell">
-          <span class="telemetry-label">HCL Auto-Fixes Ready</span>
-          <div class="telemetry-val tabular" id="metric-patches">3 .patch</div>
-          <span class="telemetry-sub" id="metric-patches-sub">hclwrite comment-safe</span>
-        </div>
-      </div>
-    </section>
+        <section class="verdict-telemetry-col" aria-label="Corpus Blast-Radius Telemetry">
+          <div class="telemetry-cell">
+            <span class="telemetry-label">Impacted Repositories</span>
+            <div class="telemetry-val tabular" id="metric-repos">3 / 3</div>
+            <span class="telemetry-sub" id="metric-repos-sub">100.0% corpus blast radius</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">Total Violations</span>
+            <div class="telemetry-val tabular" id="metric-violations">3</div>
+            <span class="telemetry-sub" id="metric-violations-sub">2 HIGH · 1 MEDIUM severity</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">AST Schema Diagnostics</span>
+            <div class="telemetry-val tabular" id="metric-schema">0 Errors</div>
+            <span class="telemetry-sub" id="metric-schema-sub">3 resource types verified</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">HCL Auto-Fixes Ready</span>
+            <div class="telemetry-val tabular" id="metric-patches">3 .patch</div>
+            <span class="telemetry-sub" id="metric-patches-sub">hclwrite comment-safe</span>
+          </div>
+        </section>
+      </section>
 
-    <!-- STAGE NAVIGATION SPINE -->
-    <nav class="stage-nav-bar" aria-label="Policy Lifecycle Stage">
-      <div class="stage-tab-group" role="tablist">
-        <button type="button" class="stage-tab" role="tab" data-set-view="backtest" aria-selected="true">
-          <span class="stage-tab-num">STAGE A</span> Blast-Radius Backtest Matrix
-        </button>
-        <button type="button" class="stage-tab" role="tab" data-set-view="verify" aria-selected="false">
-          <span class="stage-tab-num">STAGE B</span> Live Policy &amp; Schema Studio
-        </button>
-        <button type="button" class="stage-tab" role="tab" data-set-view="remediate" aria-selected="false">
-          <span class="stage-tab-num">STAGE C</span> Surgical HCL Remediation Reviewer
-        </button>
-      </div>
-      <div class="kv-item">
-        <span class="kv-label">CLI Equivalent:</span>
-        <span class="kv-val" id="cli-cmd-preview">tf-sim backtest -&#45;policy testdata/policies/storage_encryption.rego -&#45;corpus testdata/plans/</span>
-      </div>
-    </nav>
+      <!-- STAGE NAVIGATION SPINE -->
+      <nav class="stage-nav-bar" aria-label="Policy Lifecycle Stage">
+        <div class="stage-tab-group" role="tablist">
+          <button type="button" class="stage-tab" role="tab" data-set-view="backtest" aria-selected="true">
+            <span class="stage-tab-num">STAGE A</span> Blast-Radius Backtest Matrix
+          </button>
+          <button type="button" class="stage-tab" role="tab" data-set-view="verify" aria-selected="false">
+            <span class="stage-tab-num">STAGE B</span> Live Policy &amp; Schema Studio
+          </button>
+          <button type="button" class="stage-tab" role="tab" data-set-view="remediate" aria-selected="false">
+            <span class="stage-tab-num">STAGE C</span> Surgical HCL Remediation Reviewer
+          </button>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">CLI Equivalent:</span>
+          <span class="kv-val" id="cli-cmd-preview">tf-sim backtest -&#45;policy testdata/policies/storage_encryption.rego -&#45;corpus testdata/plans/</span>
+        </div>
+      </nav>
 
-    <main class="stage-viewport">
       <!-- =========================================================
            STAGE A: BLAST-RADIUS BACKTEST MATRIX (data-view="backtest")
            ========================================================= -->
       <section id="panel-backtest" class="stage-panel" aria-labelledby="heading-backtest">
-        <div class="provider-strip" aria-label="Cloud Provider Breakdown">
+        <section class="provider-strip" aria-label="Cloud Provider Breakdown">
           <div class="provider-cell">
             <div class="provider-cell-top">
               <span class="provider-kicker">AWS · S3 Storage</span>
@@ -233,14 +237,14 @@
               <div class="provider-meta" id="prov-gcp-meta">Resource type: google_storage_bucket · 2 evaluated</div>
             </div>
           </div>
-        </div>
+        </section>
 
         <div class="section-header-bar">
           <div>
             <h2 class="section-title" id="heading-backtest">Multi-Repository Blast-Radius Ledger</h2>
             <p class="provider-meta">Deterministic evaluation across historical Terraform plan JSON snapshots (`format_version: 1.2`).</p>
           </div>
-          <div class="kv-item">
+          <div class="kv-item" role="group" aria-label="Filter Provider">
             <span class="kv-label">Filter Provider:</span>
             <button type="button" class="deep-link-btn" data-filter-provider="all" aria-pressed="true">All (3)</button>
             <button type="button" class="deep-link-btn" data-filter-provider="aws" aria-pressed="false">AWS (1)</button>
@@ -360,7 +364,7 @@
             <h2 class="section-title" id="heading-verify">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
             <p class="provider-meta">Static walk of `rc.change.after.&lt;attr&gt;` references against `testdata/schemas/multicloud_schema.json` to prevent silent fail-open rules.</p>
           </div>
-          <div class="kv-item">
+          <div class="kv-item" role="group" aria-label="Inspect Policy File">
             <span class="kv-label">Inspect Policy File:</span>
             <button type="button" class="deep-link-btn" id="btn-pol-valid" data-select-policy="storage_encryption.rego" aria-pressed="true">
               storage_encryption.rego (VALID)
@@ -471,7 +475,7 @@
             <h2 class="section-title" id="heading-remediate">Surgical HCL AST Remediation Reviewer (`hclwrite`)</h2>
             <p class="provider-meta">In-place AST mutation preserves existing developer comments and formatting while resolving policy violations.</p>
           </div>
-          <div class="kv-item">
+          <div class="kv-item" role="group" aria-label="Select Repository Patch">
             <span class="kv-label">Select Repository Patch:</span>
             <button type="button" class="deep-link-btn" data-select-patch="payments-aws" aria-pressed="false">payments-aws/main.tf</button>
             <button type="button" class="deep-link-btn" data-select-patch="data-azure" aria-pressed="true">data-azure/main.tf</button>
