@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -3552,6 +3553,238 @@ func TestServer_StaticAccessibilityStructure(t *testing.T) {
 		}
 		if !strings.Contains(js, `<span class="kv-label">Repository Target:</span>`) || !strings.Contains(js, `class="deep-link-btn" data-select-patch="`) {
 			t.Error("expected app.js Stage C patch rebuild to emit .kv-label and .deep-link-btn")
+		}
+	})
+}
+
+func TestClampElapsedMs(t *testing.T) {
+	cases := []struct {
+		name string
+		in   float64
+		want float64
+	}{
+		{name: "Negative", in: -5.0, want: 0.1},
+		{name: "Zero", in: 0.0, want: 0.1},
+		{name: "BelowFloor", in: 0.05, want: 0.1},
+		{name: "ExactFloor", in: 0.1, want: 0.1},
+		{name: "AboveFloor", in: 12.34, want: 12.34},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := clampElapsedMs(tc.in); got != tc.want {
+				t.Errorf("clampElapsedMs(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewEmptyBlastRadiusReport(t *testing.T) {
+	rep := newEmptyBlastRadiusReport("policies/test.rego", 3)
+	if rep.PolicyPath != "policies/test.rego" {
+		t.Errorf("PolicyPath = %q, want %q", rep.PolicyPath, "policies/test.rego")
+	}
+	if rep.TotalReposAnalyzed != 3 || rep.TotalPlansAnalyzed != 3 {
+		t.Errorf("TotalReposAnalyzed=%d TotalPlansAnalyzed=%d, want 3/3", rep.TotalReposAnalyzed, rep.TotalPlansAnalyzed)
+	}
+	if rep.ImpactedReposCount != 0 || rep.BlockedPlansCount != 0 || rep.TotalResources != 0 || rep.TotalViolations != 0 {
+		t.Errorf("expected zero impact/violation counters, got %+v", rep)
+	}
+	if rep.BreakdownByProvider == nil || len(rep.BreakdownByProvider) != 0 {
+		t.Errorf("expected empty non-nil BreakdownByProvider, got %#v", rep.BreakdownByProvider)
+	}
+	if rep.RepoImpacts == nil || len(rep.RepoImpacts) != 0 {
+		t.Errorf("expected empty non-nil RepoImpacts, got %#v", rep.RepoImpacts)
+	}
+}
+
+func TestGateOptionalWorkspacePayloads(t *testing.T) {
+	sampleSchemas := model.ProviderSchemaMap{
+		"aws_s3_bucket": {ResourceType: "aws_s3_bucket"},
+	}
+	const sampleSource = "package terraform.guardrails\n"
+
+	cases := []struct {
+		name                string
+		includeSchemas      bool
+		includePolicySource bool
+		wantSchemas         bool
+		wantSource          string
+	}{
+		{name: "Neither", includeSchemas: false, includePolicySource: false, wantSchemas: false, wantSource: ""},
+		{name: "SchemasOnly", includeSchemas: true, includePolicySource: false, wantSchemas: true, wantSource: ""},
+		{name: "SourceOnly", includeSchemas: false, includePolicySource: true, wantSchemas: false, wantSource: sampleSource},
+		{name: "Both", includeSchemas: true, includePolicySource: true, wantSchemas: true, wantSource: sampleSource},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSchemas, gotSource := gateOptionalWorkspacePayloads(sampleSchemas, sampleSource, tc.includeSchemas, tc.includePolicySource)
+			if tc.wantSchemas {
+				if len(gotSchemas) != len(sampleSchemas) {
+					t.Errorf("expected schemas to be included, got %#v", gotSchemas)
+				}
+			} else if gotSchemas != nil {
+				t.Errorf("expected nil schemas when excluded, got %#v", gotSchemas)
+			}
+			if gotSource != tc.wantSource {
+				t.Errorf("policySource = %q, want %q", gotSource, tc.wantSource)
+			}
+		})
+	}
+}
+
+func TestWriteTempRegoFile(t *testing.T) {
+	t.Run("SuccessAndCleanup", func(t *testing.T) {
+		const content = "package terraform.guardrails\n"
+		path, cleanup, err := writeTempRegoFile("tfsim-helper-test-*.rego", content)
+		if err != nil {
+			t.Fatalf("writeTempRegoFile failed: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("reading temp rego file: %v", err)
+		}
+		if string(got) != content {
+			t.Errorf("content = %q, want %q", string(got), content)
+		}
+		cleanup()
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected temp file %q to be removed after cleanup, stat err = %v", path, err)
+		}
+	})
+
+	t.Run("CreateError", func(t *testing.T) {
+		path, cleanup, err := writeTempRegoFile("invalid/dir/pattern-*.rego", "package test\n")
+		if err == nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			t.Fatalf("expected error for invalid temp file pattern, got path %q", path)
+		}
+		if !strings.Contains(err.Error(), "creating temporary policy file") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
+
+	t.Run("WriteErrorCleansUpTempFile", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "tfsim-write-err-*.rego")
+		if err != nil {
+			t.Fatalf("CreateTemp: %v", err)
+		}
+		tmpPath := f.Name()
+		// Close before writing so WriteString fails deterministically on all platforms.
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		path, cleanup, err := finalizeTempRegoFile(f, "package terraform.guardrails\n")
+		if err == nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			t.Fatalf("expected write error, got path %q", path)
+		}
+		if !strings.Contains(err.Error(), "writing temporary policy file") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+		if _, statErr := os.Stat(tmpPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected temp file %q to be cleaned up on write error, stat err = %v", tmpPath, statErr)
+		}
+	})
+}
+
+func TestWorkspaceHelpers_ResolveLoadAndBuildResponse(t *testing.T) {
+	srv := newTestServer(t)
+	ctx := context.Background()
+
+	t.Run("ResolveWorkspacePathsAndSchemas", func(t *testing.T) {
+		paths, err := srv.resolveWorkspacePaths(srv.defaultCorpusDir(), "")
+		if err != nil {
+			t.Fatalf("resolveWorkspacePaths failed: %v", err)
+		}
+		if paths.schemaAbs == "" || paths.corpusAbs == "" || paths.reposAbs == "" {
+			t.Errorf("expected non-empty resolved absolute paths, got %+v", paths)
+		}
+		if paths.schemaRelSlash == "" || paths.corpusRelSlash == "" || paths.reposRelSlash == "" {
+			t.Errorf("expected non-empty resolved relative paths, got %+v", paths)
+		}
+		schemas, err := srv.loadWorkspaceSchemas(ctx, paths.schemaAbs)
+		if err != nil {
+			t.Fatalf("loadWorkspaceSchemas failed: %v", err)
+		}
+		if len(schemas) == 0 {
+			t.Errorf("expected non-empty loaded provider schemas")
+		}
+		if _, err := srv.resolveWorkspacePaths("../outside", ""); err == nil {
+			t.Errorf("expected error for path traversal in corpusRel")
+		}
+	})
+
+	t.Run("LoadCorpusSnapshotsOrEmpty", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		if _, err := srv.loadCorpusSnapshotsOrEmpty(ctx, missingDir, false); err == nil {
+			t.Errorf("expected error for missing corpus dir when not custom uploaded")
+		}
+
+		srv.mu.Lock()
+		origUploaded := srv.uploadDirAbs
+		srv.uploadDirAbs = t.TempDir()
+		srv.mu.Unlock()
+		t.Cleanup(func() {
+			srv.mu.Lock()
+			srv.uploadDirAbs = origUploaded
+			srv.mu.Unlock()
+		})
+
+		snaps, err := srv.loadCorpusSnapshotsOrEmpty(ctx, missingDir, false)
+		if err != nil {
+			t.Fatalf("expected empty fallback for custom uploaded workspace, got err: %v", err)
+		}
+		if snaps == nil || len(snaps) != 0 {
+			t.Errorf("expected empty non-nil snapshot slice, got %#v", snaps)
+		}
+	})
+
+	t.Run("BuildWorkspaceResponse", func(t *testing.T) {
+		sampleSchemas := model.ProviderSchemaMap{
+			"aws_s3_bucket": {ResourceType: "aws_s3_bucket"},
+		}
+		paths := workspacePaths{
+			corpusRelSlash: "testdata/corpus",
+			schemaRelSlash: "testdata/schemas/providers.json",
+			reposRelSlash:  "testdata/repos",
+		}
+		resp := srv.buildWorkspaceResponse(workspaceResponseParams{
+			state:        StateEnforceReady,
+			activePolicy: "testdata/policies/storage_encryption.rego",
+			policyDirAbs: filepath.Join(srv.activeWorkspaceAbs(), "testdata", "policies"),
+			paths:        paths,
+			elapsedMs:    0.0,
+			verification: &model.VerificationResult{Valid: true},
+			rawSource:    "package terraform.guardrails\n",
+			schemas:      sampleSchemas,
+			backtest:     newEmptyBlastRadiusReport("testdata/policies/storage_encryption.rego", 0),
+			snapshotRows: []SnapshotRow{},
+			patches:      []PatchView{},
+			skipped:      nil,
+			opts:         workspaceResponseOptions{includeSchemas: false, includePolicySource: true},
+		})
+		if resp.EvalDurationMs != 0.1 {
+			t.Errorf("EvalDurationMs = %v, want 0.1", resp.EvalDurationMs)
+		}
+		if resp.ActivePolicyName != "storage_encryption.rego" {
+			t.Errorf("ActivePolicyName = %q, want %q", resp.ActivePolicyName, "storage_encryption.rego")
+		}
+		if resp.Schemas != nil {
+			t.Errorf("expected nil Schemas when includeSchemas is false, got %#v", resp.Schemas)
+		}
+		if resp.PolicySource != "package terraform.guardrails\n" {
+			t.Errorf("PolicySource = %q, want raw source", resp.PolicySource)
+		}
+		if resp.Skipped == nil {
+			t.Errorf("expected non-nil Skipped slice")
+		}
+		if resp.CorpusDir != paths.corpusRelSlash || resp.SchemaPath != paths.schemaRelSlash || resp.ReposDir != paths.reposRelSlash {
+			t.Errorf("unexpected workspace paths on response: %+v", resp)
 		}
 	})
 }
