@@ -1566,7 +1566,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 }
 
 // applyPatchesInternal records applied patches in the server's sandbox state and optionally writes
-// them to disk when Server.cfg.AllowWrite is true.
+// them to disk when both Server.cfg.AllowWrite and requestWrite are true.
 func (s *Server) applyPatchesInternal(
 	ctx context.Context,
 	reposAbs string,
@@ -1598,7 +1598,7 @@ func (s *Server) applyPatchesInternal(
 	s.mu.Unlock()
 
 	writtenToDisk := false
-	if s.cfg.AllowWrite && len(rawPatches) > 0 && (requestWrite || s.cfg.AllowWrite) {
+	if s.cfg.AllowWrite && requestWrite && len(rawPatches) > 0 {
 		if err := s.patcher.ApplyPatches(ctx, reposAbs, rawPatches); err != nil {
 			return false, fmt.Errorf("applying patches to disk: %w", err)
 		}
