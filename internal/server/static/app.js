@@ -412,27 +412,6 @@
         setView(btn.getAttribute('data-goto-view'));
       };
     });
-    document.querySelectorAll('#backtest-tbody tr[data-row-patch]').forEach(function (row) {
-      row.onclick = function (ev) {
-        if (ev.target && ev.target.closest('button')) return;
-        const patchKey = row.getAttribute('data-row-patch');
-        if (patchKey) {
-          renderPatch(patchKey);
-          setView('remediate');
-        }
-      };
-      row.onkeydown = function (ev) {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          if (ev.target && ev.target.tagName === 'BUTTON') return;
-          ev.preventDefault();
-          const patchKey = row.getAttribute('data-row-patch');
-          if (patchKey) {
-            renderPatch(patchKey);
-            setView('remediate');
-          }
-        }
-      };
-    });
     const emptyDemoBtn = document.getElementById('btn-empty-load-demo');
     if (emptyDemoBtn) {
       emptyDemoBtn.onclick = function () {
@@ -497,11 +476,11 @@
       const patchKey = r.patch_key || r.repo_name;
 
       return (
-        '<tr data-provider="' + escapeHtml(provShort) + '" data-row-patch="' + escapeHtml(patchKey) + '" tabindex="0" aria-label="Repository ' + escapeHtml(r.repo_name) + ' · Click to preview HCL remediation patch">' +
-          '<td class="sticky-repo-col">' +
+        '<tr data-provider="' + escapeHtml(provShort) + '" data-row-patch="' + escapeHtml(patchKey) + '">' +
+          '<th scope="row" class="sticky-repo-col">' +
             '<div class="repo-name">' + escapeHtml(r.repo_name) + '</div>' +
             '<span class="repo-path">' + escapeHtml(r.source_path) + '</span>' +
-          '</td>' +
+          '</th>' +
           '<td><span class="code-inline">' + escapeHtml(provBadgeLabel) + '</span></td>' +
           '<td class="tabular">' +
             '<div>' + totalRes + ' resource' + (totalRes === 1 ? '' : 's') + '</div>' +
@@ -514,8 +493,8 @@
           '</td>' +
           '<td>' +
             '<div class="row-actions">' +
-              '<button type="button" class="tactile-btn" data-open-patch="' + escapeHtml(patchKey) + '">Preview HCL Patch &rarr;</button>' +
-              '<button type="button" class="tactile-btn" data-goto-view="verify">Inspect Rule</button>' +
+              '<button type="button" class="tactile-btn" data-open-patch="' + escapeHtml(patchKey) + '" aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '">Preview HCL Patch &rarr;</button>' +
+              '<button type="button" class="tactile-btn" data-goto-view="verify" aria-label="Inspect Rule for ' + escapeHtml(r.repo_name) + '">Inspect Rule</button>' +
             '</div>' +
           '</td>' +
         '</tr>'

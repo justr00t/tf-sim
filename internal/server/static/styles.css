@@ -560,7 +560,7 @@ table.swiss-matrix {
   font-size: var(--text-sm);
 }
 
-table.swiss-matrix th {
+table.swiss-matrix thead th {
   font-size: var(--text-xs);
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -573,24 +573,27 @@ table.swiss-matrix th {
   line-height: 1.35;
 }
 
-table.swiss-matrix td {
+table.swiss-matrix td,
+table.swiss-matrix tbody th {
   padding: 0.9rem 0.9rem;
   border-bottom: 1px solid var(--border);
   border-right: 1px solid var(--border-subtle);
   vertical-align: middle;
   background-color: var(--background);
+  font-weight: 400;
+  text-align: left;
 }
 
 /* Sticky Column 1 (Repository & Plan Snapshot) fallback when horizontal scroll occurs */
-table.swiss-matrix th:first-child,
-table.swiss-matrix td:first-child {
+table.swiss-matrix thead th:first-child,
+table.swiss-matrix tbody th:first-child {
   position: sticky;
   left: 0;
   z-index: 2;
   box-shadow: 1px 0 0 var(--border);
 }
 
-table.swiss-matrix th:first-child {
+table.swiss-matrix thead th:first-child {
   z-index: 3;
   background-color: var(--surface);
 }
@@ -606,26 +609,32 @@ table.swiss-matrix td.verdict-cell {
   gap: 0.35rem;
 }
 
-.cell-actions {
+.cell-actions,
+.row-actions {
   display: flex;
   align-items: center;
   gap: 0.55rem;
   flex-wrap: wrap;
+  padding: 0.15rem;
 }
 
-table.swiss-matrix tr:hover td {
+table.swiss-matrix tbody tr:hover td,
+table.swiss-matrix tbody tr:hover th {
   background-color: var(--surface-hover);
 }
 
-table.swiss-matrix tbody tr[tabindex="0"] {
-  cursor: pointer;
+table.swiss-matrix tbody tr:focus-within td,
+table.swiss-matrix tbody tr:focus-within th {
+  background-color: var(--accent-bg-subtle);
 }
 
-table.swiss-matrix tbody tr:focus-visible td {
-  background-color: var(--surface-hover);
+table.swiss-matrix .cell-actions button:focus-visible,
+table.swiss-matrix .row-actions button:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 3px;
 }
 
-table.swiss-matrix th:last-child,
+table.swiss-matrix thead th:last-child,
 table.swiss-matrix td:last-child {
   border-right: none;
 }
