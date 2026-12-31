@@ -241,6 +241,83 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 	})
 }
 
+// TestServer_AccessibilityLiveAnnouncersAndFieldErrors verifies persistent ARIA live regions,
+// field error status containers, visually-hidden styles, and shared JS announcement/error helpers.
+func TestServer_AccessibilityLiveAnnouncersAndFieldErrors(t *testing.T) {
+	srv := newTestServer(t)
+
+	t.Run("IndexHTML_LiveRegionsAndStatusContainers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`id="a11y-status-announcer"`,
+			`role="status"`,
+			`aria-live="polite"`,
+			`id="a11y-alert-announcer"`,
+			`role="alert"`,
+			`aria-live="assertive"`,
+			`aria-atomic="true"`,
+			`id="cfg-paths-status-msg"`,
+			`id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+	})
+
+	t.Run("StylesCSS_SrOnlyAndErrorTokens", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/styles.css", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		css := rec.Body.String()
+		for _, want := range []string{
+			".sr-only",
+			`[aria-invalid="true"]`,
+			"#cfg-paths-status-msg.status-msg-error",
+			"var(--error-3)",
+			"var(--error-9)",
+			"var(--error-11)",
+			`button[aria-busy="true"]`,
+		} {
+			if !strings.Contains(css, want) {
+				t.Errorf("expected styles.css to contain %q", want)
+			}
+		}
+	})
+
+	t.Run("AppJS_SharedAnnouncerAndFieldErrorHelpers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		js := rec.Body.String()
+		for _, want := range []string{
+			"function announceStatus(",
+			"function setFieldError(",
+			"function clearFieldError(",
+			"aria-invalid",
+			"aria-describedby",
+			"aria-busy",
+			"cfg-paths-status-msg",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+	})
+}
+
 // TestServer_GetWorkspace_DefaultViolationsDetected tests GET /api/workspace default state and payload.
 func TestServer_GetWorkspace_DefaultViolationsDetected(t *testing.T) {
 	srv := newTestServer(t)
