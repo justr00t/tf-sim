@@ -372,7 +372,14 @@
     if (attrEl) attrEl.innerHTML = '<code>' + escapeHtml(p.attr) + '</code>';
     if (container) {
       container.innerHTML = p.lines.map(function (l) {
-        return '<div class="code-line ' + l[2] + '"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        let srCue = '';
+        if (l[2] === 'line-add') {
+          srCue = '<span class="sr-only">Added: </span>';
+        } else if (l[2] === 'line-del') {
+          srCue = '<span class="sr-only">Removed: </span>';
+        }
+        const clsAttr = l[2] ? (' ' + l[2]) : '';
+        return '<div class="code-line' + clsAttr + '"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + srCue + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     }
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
@@ -401,23 +408,37 @@
 
     if (diagnostics && diagnostics.length > 0) {
       const firstDiag = diagnostics[0];
-      const lineNum = firstDiag.line || 14;
-      const attrPath = firstDiag.attribute_path || 'https_only_enabled';
-      const resType = firstDiag.resource_type || 'azurerm_storage_account';
+      const lineNum = (firstDiag && firstDiag.line) || 14;
+      const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || 'https_only_enabled';
+      const resType = (firstDiag && firstDiag.resource_type) || 'azurerm_storage_account';
       if (banner) {
         banner.hidden = false;
+        const countLabel = diagnostics.length + ' schema error' + (diagnostics.length === 1 ? '' : 's');
+        const listItems = diagnostics.map(function (d, idx) {
+          const diagId = 'diag-item-' + (idx + 1);
+          const lineLabel = d && d.line ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
+          const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+          const resType = (d && d.resource_type) || '';
+          const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
+          let detailHtml = '<strong>' + lineLabel + '</strong>';
+          if (attrPath) {
+            detailHtml += ': <code>' + escapeHtml(attrPath) + '</code>';
+          }
+          if (resType) {
+            detailHtml += ' on <code>' + escapeHtml(resType) + '</code>';
+          }
+          detailHtml += ' &mdash; ' + escapeHtml(msg);
+          return '<li id="' + diagId + '" class="diagnostic-item">' + detailHtml + '</li>';
+        }).join('');
         banner.innerHTML =
-          '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> Line ' +
-          escapeHtml(lineNum) +
-          ' in <code>' +
-          escapeHtml(policyFile) +
-          '</code> references <code>rc.change.after.' +
-          escapeHtml(attrPath) +
-          '</code> on <code>' +
-          escapeHtml(resType) +
-          '</code>. ' +
-          escapeHtml(firstDiag.message || 'Attribute does not exist in provider schema.') +
-          ' Standard OPA silently evaluates undefined paths as <code>PASS</code>.';
+          '<div class="diagnostic-banner-heading">' +
+            '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> ' +
+            escapeHtml(countLabel) +
+            ' in <code>' +
+            escapeHtml(policyFile) +
+            '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
+          '</div>' +
+          '<ul class="diagnostic-list">' + listItems + '</ul>';
       }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
@@ -442,7 +463,19 @@
         );
       }
     } else if (isBroken) {
-      if (banner) banner.hidden = false;
+      if (banner) {
+        banner.hidden = false;
+        banner.innerHTML =
+          '<div class="diagnostic-banner-heading">' +
+            '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> 2 schema errors in <code>' +
+            escapeHtml(policyFile) +
+            '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
+          '</div>' +
+          '<ul class="diagnostic-list">' +
+            '<li id="diag-item-1" class="diagnostic-item"><strong>Line 14</strong>: <code>https_only_enabled</code> on <code>azurerm_storage_account</code> &mdash; Attribute does not exist in provider schema.</li>' +
+            '<li id="diag-item-2" class="diagnostic-item"><strong>Line 30</strong>: <code>invalid_encrypt</code> on <code>aws_s3_bucket</code> &mdash; Attribute does not exist in provider schema.</li>' +
+          '</ul>';
+      }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
         badge.textContent = '[SCHEMA ERROR] 2 UNDEFINED ATTRIBUTES';
@@ -454,7 +487,10 @@
         );
       }
     } else {
-      if (banner) banner.hidden = true;
+      if (banner) {
+        banner.hidden = true;
+        banner.innerHTML = '';
+      }
       if (badge) {
         badge.className = 'badge-stamp stamp-pass';
         badge.textContent = '[AST VALID] 0 SCHEMA TYPOS';
@@ -464,8 +500,11 @@
     if (sourceText && code) {
       const errLines = {};
       if (diagnostics) {
-        diagnostics.forEach(function (d) {
-          if (d.line) errLines[d.line] = true;
+        diagnostics.forEach(function (d, idx) {
+          if (d && d.line) {
+            if (!errLines[d.line]) errLines[d.line] = [];
+            errLines[d.line].push({ diag: d, diagId: 'diag-item-' + (idx + 1) });
+          }
         });
       }
       const rawLines = sourceText.replace(/\r\n/g, '\n').split('\n');
@@ -474,8 +513,25 @@
       }
       code.innerHTML = rawLines.map(function (lineText, idx) {
         const ln = idx + 1;
-        const cls = errLines[ln] ? 'line-error' : '';
-        return '<div class="code-line ' + cls + '"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
+        const lineDiags = errLines[ln];
+        if (lineDiags && lineDiags.length > 0) {
+          const summaryParts = lineDiags.map(function (entry) {
+            const d = entry.diag;
+            const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+            const resType = (d && d.resource_type) ? (' on ' + d.resource_type) : '';
+            const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
+            return (attrPath ? (attrPath + resType + ': ') : '') + msg;
+          });
+          const srText = 'Error on line ' + ln + ': ' + summaryParts.join('; ') + ' ';
+          const targetId = lineDiags[0].diagId;
+          const markerHtml =
+            '<a class="line-error-badge" href="#' + escapeHtml(targetId) + '">' +
+              '<span aria-hidden="true">[ERR]</span>' +
+              '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
+            '</a>';
+          return '<div class="code-line line-error"><span class="code-ln">' + ln + '</span><span class="code-src">' + markerHtml + escapeHtml(lineText) + '</span></div>';
+        }
+        return '<div class="code-line"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
       }).join('');
       return;
     }
@@ -487,20 +543,29 @@
     }
     if (isBroken) {
       code.innerHTML = [
-        ['1', 'package tfsim', ''],
-        ['3', 'import rego.v1', ''],
-        ['9', '# Silent Fail-Open Bug 1: Typo in attribute name (https_only_enabled)', ''],
-        ['10', 'deny contains violation if {', ''],
-        ['11', '  some rc in input.resource_changes', ''],
-        ['12', '  rc.type == "azurerm_storage_account"', 'line-error'],
-        ['13', '  not is_delete(rc)', ''],
-        ['14', '  rc.change.after.https_only_enabled == false  # <\x2d\x2d ERROR: attribute undefined in azurerm schema', 'line-error'],
-        ['15', '  violation := {"rule_id": "AZURE-STORAGE-BROKEN-001", "severity": "HIGH"}', ''],
-        ['23', '}', ''],
-        ['28', '  rc.type == "aws_s3_bucket"', 'line-error'],
-        ['30', '  rc.change.after.server_side_encryption_configuration[_].rule[_].invalid_encrypt == true', 'line-error']
+        ['1', 'package tfsim', '', ''],
+        ['3', 'import rego.v1', '', ''],
+        ['9', '# Silent Fail-Open Bug 1: Typo in attribute name (https_only_enabled)', '', ''],
+        ['10', 'deny contains violation if {', '', ''],
+        ['11', '  some rc in input.resource_changes', '', ''],
+        ['12', '  rc.type == "azurerm_storage_account"', 'line-error', 'diag-item-1'],
+        ['13', '  not is_delete(rc)', '', ''],
+        ['14', '  rc.change.after.https_only_enabled == false  # <\x2d\x2d ERROR: attribute undefined in azurerm schema', 'line-error', 'diag-item-1'],
+        ['15', '  violation := {"rule_id": "AZURE-STORAGE-BROKEN-001", "severity": "HIGH"}', '', ''],
+        ['23', '}', '', ''],
+        ['28', '  rc.type == "aws_s3_bucket"', 'line-error', 'diag-item-2'],
+        ['30', '  rc.change.after.server_side_encryption_configuration[_].rule[_].invalid_encrypt == true', 'line-error', 'diag-item-2']
       ].map(function (l) {
-        return '<div class="code-line ' + l[2] + '"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        if (l[2] === 'line-error') {
+          const srText = 'Error on line ' + l[0] + ': undefined schema attribute. ';
+          const markerHtml =
+            '<a class="line-error-badge" href="#' + escapeHtml(l[3] || 'diag-item-1') + '">' +
+              '<span aria-hidden="true">[ERR]</span>' +
+              '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
+            '</a>';
+          return '<div class="code-line line-error"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + markerHtml + escapeHtml(l[1]) + '</span></div>';
+        }
+        return '<div class="code-line"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     } else {
       code.innerHTML = [

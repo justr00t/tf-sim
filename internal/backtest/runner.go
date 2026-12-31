@@ -149,11 +149,6 @@ func ExtractProviderName(rcProviderName, resourceType string) string {
 	return "unknown"
 }
 
-// extractProviderName is an unexported alias delegating to ExtractProviderName.
-func extractProviderName(rcProviderName, resourceType string) string {
-	return ExtractProviderName(rcProviderName, resourceType)
-}
-
 // RunBacktest evaluates the given policy files concurrently across the provided plan snapshots.
 func (r *Runner) RunBacktest(ctx context.Context, policyPaths []string, snapshots []*model.PlanSnapshot) (*model.BlastRadiusReport, error) {
 	if err := ctx.Err(); err != nil {
