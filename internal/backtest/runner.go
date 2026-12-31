@@ -44,6 +44,7 @@ func WithEvaluator(eval model.PolicyEvaluator) Option {
 }
 
 // WithParser injects a custom PlanParser (defaults to parser.NewParser()).
+// When concurrency exceeds 1, the provided PlanParser must be safe for concurrent calls.
 func WithParser(p model.PlanParser) Option {
 	return func(r *Runner) {
 		if p != nil {
@@ -404,7 +405,8 @@ func sortViolationsDeterministic(violations []model.PolicyViolation) {
 
 // LoadSnapshotsFromDir recursively walks dirPath, discovers all regular .json files in alphabetical order
 // (skipping symlinks and non-regular files, and rejecting symlinked root directories),
-// parses each into a PlanSnapshot, and infers repoName from directory or filename stems.
+// parses each into a PlanSnapshot concurrently (bounded by r.concurrency) while preserving
+// alphabetical order, and infers repoName from directory or filename stems.
 func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*model.PlanSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -449,37 +451,66 @@ func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*m
 
 	sort.Strings(jsonPaths)
 
-	snapshots := make([]*model.PlanSnapshot, 0, len(jsonPaths))
-	for _, path := range jsonPaths {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		lfi, err := os.Lstat(path)
-		if err != nil {
-			return nil, fmt.Errorf("stat plan file %s: %w", path, err)
-		}
-		if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !lfi.Mode().IsRegular() {
-			continue
-		}
-		rel, err := filepath.Rel(dirPath, path)
-		if err != nil {
-			return nil, fmt.Errorf("resolving relative path for %s: %w", path, err)
-		}
-		relDir := filepath.Dir(rel)
-		var repoName string
-		if relDir != "." && relDir != "" {
-			parts := strings.Split(filepath.ToSlash(relDir), "/")
-			repoName = parts[0]
-		} else {
-			base := filepath.Base(path)
-			repoName = strings.TrimSuffix(base, filepath.Ext(base))
-		}
+	rawSnapshots := make([]*model.PlanSnapshot, len(jsonPaths))
+	g, gctx := errgroup.WithContext(ctx)
+	concurrency := r.concurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	g.SetLimit(concurrency)
 
-		snap, err := r.parser.ParsePlanFile(ctx, path, repoName)
-		if err != nil {
-			return nil, fmt.Errorf("parsing plan file %s: %w", path, err)
+	for i, p := range jsonPaths {
+		if gctx.Err() != nil {
+			break
 		}
-		snapshots = append(snapshots, snap)
+		idx := i
+		path := p
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			lfi, err := os.Lstat(path)
+			if err != nil {
+				return fmt.Errorf("stat plan file %s: %w", path, err)
+			}
+			if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !lfi.Mode().IsRegular() {
+				return nil
+			}
+			rel, err := filepath.Rel(dirPath, path)
+			if err != nil {
+				return fmt.Errorf("resolving relative path for %s: %w", path, err)
+			}
+			relDir := filepath.Dir(rel)
+			var repoName string
+			if relDir != "." && relDir != "" {
+				parts := strings.Split(filepath.ToSlash(relDir), "/")
+				repoName = parts[0]
+			} else {
+				base := filepath.Base(path)
+				repoName = strings.TrimSuffix(base, filepath.Ext(base))
+			}
+
+			snap, err := r.parser.ParsePlanFile(gctx, path, repoName)
+			if err != nil {
+				return fmt.Errorf("parsing plan file %s: %w", path, err)
+			}
+			rawSnapshots[idx] = snap
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	snapshots := rawSnapshots[:0]
+	for _, snap := range rawSnapshots {
+		if snap != nil {
+			snapshots = append(snapshots, snap)
+		}
 	}
 
 	return snapshots, nil
