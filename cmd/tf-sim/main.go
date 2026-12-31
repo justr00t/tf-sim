@@ -103,6 +103,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths  []string
 		packNames    []string
+		dataPaths    []string
 		schemaPath   string
 		passFixtures []string
 		failFixtures []string
@@ -119,6 +120,10 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
 			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
+			}
 
 			var schemas model.ProviderSchemaMap
 			if strings.TrimSpace(schemaPath) != "" {
@@ -130,7 +135,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 				schemas = loaded
 			}
 
-			v := verifier.NewVerifier()
+			v := verifier.NewVerifier(verifier.WithData(extData))
 			res, err := v.VerifyPoliciesContentsWithFixtures(ctx, loadedPolicies, schemas, passFixtures, failFixtures)
 			if err != nil {
 				return fmt.Errorf("verifying policy: %w", err)
@@ -151,6 +156,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringVar(&schemaPath, "schema", "", "Path to the Terraform provider schema JSON file")
 	cmd.Flags().StringSliceVar(&passFixtures, "pass-fixtures", nil, "Path(s) to compliant Terraform plan JSON file(s) or directory that must pass policy evaluation (0 violations)")
 	cmd.Flags().StringSliceVar(&failFixtures, "fail-fixtures", nil, "Path(s) to non-compliant Terraform plan JSON file(s) or directory that must trigger policy violations (>= 1 violation)")
@@ -163,6 +169,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths    []string
 		packNames      []string
+		dataPaths      []string
 		planPath       string
 		repoName       string
 		format         string
@@ -180,6 +187,10 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
+			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
 			}
 			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
 			if err != nil {
@@ -208,6 +219,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 			ev := engine.NewEvaluator(
 				engine.WithFailOnSeverity(threshold),
 				engine.WithExceptions(excSet),
+				engine.WithData(extData),
 			)
 			res, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
 			if err != nil {
@@ -229,6 +241,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file")
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem)")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
@@ -244,6 +257,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths    []string
 		packNames      []string
+		dataPaths      []string
 		plansDir       string
 		concurrency    int
 		format         string
@@ -262,6 +276,10 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
 			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
+			}
 			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
 			if err != nil {
 				return err
@@ -278,6 +296,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(includeNoOp))),
 				backtest.WithFailOnSeverity(threshold),
 				backtest.WithExceptions(excSet),
+				backtest.WithData(extData),
 			}
 			if concurrency > 0 {
 				opts = append(opts, backtest.WithConcurrency(concurrency))
@@ -309,6 +328,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringVar(&plansDir, "plans-dir", "", "Directory containing historical Terraform plan JSON files")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Worker pool concurrency (defaults to runtime.NumCPU())")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
@@ -324,6 +344,7 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths    []string
 		packNames      []string
+		dataPaths      []string
 		planPath       string
 		tfDir          string
 		repoRoot       string
@@ -344,6 +365,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
+			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
 			}
 			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
 			if err != nil {
@@ -368,7 +393,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("parsing plan file: %w", err)
 			}
 
-			ev := engine.NewEvaluator(engine.WithExceptions(excSet))
+			ev := engine.NewEvaluator(
+				engine.WithExceptions(excSet),
+				engine.WithData(extData),
+			)
 			evalRes, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
 			if err != nil {
 				return fmt.Errorf("evaluating plan: %w", err)
@@ -401,6 +429,7 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file")
 	cmd.Flags().StringVar(&tfDir, "tf-dir", "", "Directory containing Terraform (.tf) source files")
 	cmd.Flags().StringVar(&repoRoot, "repo-root", "", "Optional repository root boundary for resolving sibling local modules and emitting repo-relative diff paths (defaults to --tf-dir)")
@@ -615,6 +644,26 @@ func newServeCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&allowedHosts, "allowed-hosts", nil, "Additional allowed Host header values (host or host:port) for reverse-proxy or container access")
 
 	return cmd
+}
+
+func loadOptionalData(cmd *cobra.Command, dataPaths []string) (map[string]any, error) {
+	if !cmd.Flags().Changed("data") && len(dataPaths) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(dataPaths))
+	for _, p := range dataPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil, fmt.Errorf("--data path cannot be empty")
+	}
+	data, err := policy.LoadData(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("loading external data: %w", err)
+	}
+	return data, nil
 }
 
 func loadOptionalExceptions(cmd *cobra.Command, exceptionsPath string) (*policy.ExceptionSet, error) {
