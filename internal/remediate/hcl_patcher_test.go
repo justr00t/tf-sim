@@ -3050,7 +3050,9 @@ func TestComputeMyersEdits_EdgeCasesAndLargeFiles(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read large.tf: %v", err)
 			}
-			if string(got) != after {
+			// Normalize CRLF in case git apply runs with core.autocrlf=true (e.g. Windows).
+			gotNormalized := strings.ReplaceAll(string(got), "\r\n", "\n")
+			if gotNormalized != after {
 				t.Fatalf("git apply result did not match expected 3000-line output")
 			}
 		}
@@ -3130,7 +3132,9 @@ func TestGenerateRemediationReport_DeferredFormatAndDiffConsistency(t *testing.T
 			if err != nil {
 				t.Fatalf("read main.tf: %v", err)
 			}
-			if string(diskBytes) != wantPatched {
+			// Normalize CRLF in case git apply runs with core.autocrlf=true (e.g. Windows).
+			diskNormalized := strings.ReplaceAll(string(diskBytes), "\r\n", "\n")
+			if diskNormalized != wantPatched {
 				t.Fatalf("git apply output does not match PatchedHCL")
 			}
 		}
