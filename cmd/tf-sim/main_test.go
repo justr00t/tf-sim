@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1767,6 +1768,341 @@ func TestCLI_InvalidOutputTargets_ReturnExitError2(t *testing.T) {
 			}
 			if stderr.Len() == 0 {
 				t.Errorf("%s: expected non-empty stderr", tc.name)
+			}
+		})
+	}
+}
+
+func TestCLI_Eval_StdinPiping(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	violatingPlanBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json"))
+	if err != nil {
+		t.Fatalf("failed to read repo_payments_aws.json: %v", err)
+	}
+
+	t.Run("CompliantPlan_DefaultRepoStdin", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rootCmd := NewRootCmd(&stdout, &stderr)
+		rootCmd.SetIn(strings.NewReader(compliantPlanJSON))
+		rootCmd.SetArgs([]string{"eval", "--policy", policyPath, "--plan", "-", "--format", "json"})
+
+		if err := rootCmd.ExecuteContext(ctx); err != nil {
+			t.Fatalf("expected nil error for compliant stdin plan, got: %v; stderr: %s", err, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("expected empty stderr, got: %s", stderr.String())
+		}
+
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult JSON: %v\nOutput: %s", err, stdout.String())
+		}
+		if !res.Passed || len(res.Violations) != 0 {
+			t.Errorf("expected Passed == true and 0 violations, got: %+v", res)
+		}
+		if res.RepoName != "stdin" {
+			t.Errorf("expected default RepoName == %q, got %q", "stdin", res.RepoName)
+		}
+		if res.SnapshotID != "stdin-stdin" {
+			t.Errorf("expected SnapshotID == %q, got %q", "stdin-stdin", res.SnapshotID)
+		}
+	})
+
+	t.Run("ViolatingPlan_DefaultRepoStdin", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rootCmd := NewRootCmd(&stdout, &stderr)
+		rootCmd.SetIn(bytes.NewReader(violatingPlanBytes))
+		rootCmd.SetArgs([]string{"eval", "--policy", policyPath, "--plan", "-", "--format", "json"})
+
+		err := rootCmd.ExecuteContext(ctx)
+		if !errors.Is(err, errExitViolation) {
+			t.Fatalf("expected errExitViolation, got: %v; stderr: %s", err, stderr.String())
+		}
+
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult JSON: %v\nOutput: %s", err, stdout.String())
+		}
+		if res.Passed || len(res.Violations) == 0 {
+			t.Fatalf("expected Passed == false with violations, got: %+v", res)
+		}
+		if res.RepoName != "stdin" {
+			t.Errorf("expected default RepoName == %q, got %q", "stdin", res.RepoName)
+		}
+		if res.Violations[0].RuleID != "AWS-S3-ENCRYPT-001" {
+			t.Errorf("expected violation rule AWS-S3-ENCRYPT-001, got %q", res.Violations[0].RuleID)
+		}
+	})
+
+	t.Run("ViolatingPlan_ExplicitRepoOverride", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rootCmd := NewRootCmd(&stdout, &stderr)
+		rootCmd.SetIn(bytes.NewReader(violatingPlanBytes))
+		rootCmd.SetArgs([]string{"eval", "--policy", policyPath, "--plan", "-", "--repo", "payments-aws", "--format", "json"})
+
+		err := rootCmd.ExecuteContext(ctx)
+		if !errors.Is(err, errExitViolation) {
+			t.Fatalf("expected errExitViolation, got: %v; stderr: %s", err, stderr.String())
+		}
+
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult JSON: %v\nOutput: %s", err, stdout.String())
+		}
+		if res.RepoName != "payments-aws" {
+			t.Errorf("expected overridden RepoName == %q, got %q", "payments-aws", res.RepoName)
+		}
+		if res.SnapshotID != "payments-aws-stdin" {
+			t.Errorf("expected SnapshotID == %q, got %q", "payments-aws-stdin", res.SnapshotID)
+		}
+	})
+
+	t.Run("EmptyAndMalformedStdin_ReturnsParseError", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+		}{
+			{name: "EmptyStdin", input: ""},
+			{name: "MalformedJSON", input: "{not-valid-json"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				rootCmd := NewRootCmd(&stdout, &stderr)
+				rootCmd.SetIn(strings.NewReader(tc.input))
+				rootCmd.SetArgs([]string{"eval", "--policy", policyPath, "--plan", "-"})
+
+				err := rootCmd.ExecuteContext(ctx)
+				if err == nil {
+					t.Fatalf("expected parse error for %s, got nil", tc.name)
+				}
+				if errors.Is(err, errExitViolation) {
+					t.Fatalf("expected ExitError-mapped error, not errExitViolation, got: %v", err)
+				}
+				if !strings.Contains(err.Error(), "parsing plan from stdin:") {
+					t.Errorf("expected error to contain %q, got: %v", "parsing plan from stdin:", err)
+				}
+			})
+		}
+	})
+
+	t.Run("ChainedScrubToEval_ViaStdin", func(t *testing.T) {
+		rawPlanWithSecret := `{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "prior_state": {"secret": "super-secret-prior-state"},
+  "resource_changes": [
+    {
+      "address": "aws_s3_bucket.payments_archive",
+      "mode": "managed",
+      "type": "aws_s3_bucket",
+      "name": "payments_archive",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "bucket": "payments-archive-prod",
+          "password": "super-secret-password",
+          "server_side_encryption_configuration": []
+        }
+      }
+    }
+  ]
+}`
+
+		// Stage 1: scrub --plan - --out -
+		var scrubbedOut, scrubErr bytes.Buffer
+		scrubCmd := NewRootCmd(&scrubbedOut, &scrubErr)
+		scrubCmd.SetIn(strings.NewReader(rawPlanWithSecret))
+		scrubCmd.SetArgs([]string{"scrub", "--plan", "-", "--out", "-"})
+		if err := scrubCmd.ExecuteContext(ctx); err != nil {
+			t.Fatalf("scrub --plan - failed: %v; stderr: %s", err, scrubErr.String())
+		}
+		if strings.Contains(scrubbedOut.String(), "super-secret-prior-state") || strings.Contains(scrubbedOut.String(), "super-secret-password") {
+			t.Fatalf("scrubbed output leaked secrets: %s", scrubbedOut.String())
+		}
+
+		// Stage 2: pipe scrubbed output directly into eval --plan -
+		var evalOut, evalErr bytes.Buffer
+		evalCmd := NewRootCmd(&evalOut, &evalErr)
+		evalCmd.SetIn(bytes.NewReader(scrubbedOut.Bytes()))
+		evalCmd.SetArgs([]string{"eval", "--policy", policyPath, "--plan", "-", "--repo", "piped-payments", "--format", "json"})
+
+		err := evalCmd.ExecuteContext(ctx)
+		if !errors.Is(err, errExitViolation) {
+			t.Fatalf("expected errExitViolation from chained eval, got: %v; stderr: %s", err, evalErr.String())
+		}
+
+		var res model.EvalResult
+		if err := json.Unmarshal(evalOut.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal chained EvalResult JSON: %v\nOutput: %s", err, evalOut.String())
+		}
+		if res.RepoName != "piped-payments" {
+			t.Errorf("expected RepoName == %q, got %q", "piped-payments", res.RepoName)
+		}
+		if res.Passed || len(res.Violations) != 1 || res.Violations[0].RuleID != "AWS-S3-ENCRYPT-001" {
+			t.Errorf("expected 1 AWS-S3-ENCRYPT-001 violation, got: %+v", res)
+		}
+	})
+}
+
+func TestCLI_Remediate_StdinPiping(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	tfDir := filepath.Join("..", "..", "testdata", "repos", "payments-aws")
+	tfFile := filepath.Join(tfDir, "main.tf")
+
+	violatingPlanBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json"))
+	if err != nil {
+		t.Fatalf("failed to read repo_payments_aws.json: %v", err)
+	}
+
+	t.Run("ViolatingPlan_DryRunMarkdown_DoesNotModifyDisk", func(t *testing.T) {
+		beforeBytes, err := os.ReadFile(tfFile)
+		if err != nil {
+			t.Fatalf("failed to read %s before test: %v", tfFile, err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		rootCmd := NewRootCmd(&stdout, &stderr)
+		rootCmd.SetIn(bytes.NewReader(violatingPlanBytes))
+		rootCmd.SetArgs([]string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", "-",
+			"--tf-dir", tfDir,
+			"--format", "markdown",
+		})
+
+		if err := rootCmd.ExecuteContext(ctx); err != nil {
+			t.Fatalf("expected nil error, got: %v; stderr: %s", err, stderr.String())
+		}
+
+		out := stdout.String()
+		if !strings.Contains(out, "```diff") {
+			t.Errorf("expected markdown output to contain ```diff fenced block, got:\n%s", out)
+		}
+		if !strings.Contains(out, `sse_algorithm = "aws:kms"`) {
+			t.Errorf("expected diff output to contain sse_algorithm = \"aws:kms\", got:\n%s", out)
+		}
+
+		afterBytes, err := os.ReadFile(tfFile)
+		if err != nil {
+			t.Fatalf("failed to read %s after test: %v", tfFile, err)
+		}
+		if !bytes.Equal(beforeBytes, afterBytes) {
+			t.Errorf("dry-run remediate --plan - unexpectedly modified %s on disk", tfFile)
+		}
+	})
+
+	t.Run("ViolatingPlan_ExplicitRepo_JSON", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rootCmd := NewRootCmd(&stdout, &stderr)
+		rootCmd.SetIn(bytes.NewReader(violatingPlanBytes))
+		rootCmd.SetArgs([]string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", "-",
+			"--tf-dir", tfDir,
+			"--repo", "payments-aws",
+			"--format", "json",
+		})
+
+		if err := rootCmd.ExecuteContext(ctx); err != nil {
+			t.Fatalf("expected nil error, got: %v; stderr: %s", err, stderr.String())
+		}
+
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(stdout.Bytes(), &patches); err != nil {
+			t.Fatalf("failed to unmarshal RemediationPatch slice JSON: %v\nOutput: %s", err, stdout.String())
+		}
+		if len(patches) != 1 {
+			t.Fatalf("expected 1 RemediationPatch, got %d", len(patches))
+		}
+		if patches[0].RuleID != "AWS-S3-ENCRYPT-001" {
+			t.Errorf("expected RuleID == %q, got %q", "AWS-S3-ENCRYPT-001", patches[0].RuleID)
+		}
+	})
+
+	t.Run("CompliantPlan_NoPatches", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		rootCmd := NewRootCmd(&stdout, &stderr)
+		rootCmd.SetIn(strings.NewReader(compliantPlanJSON))
+		rootCmd.SetArgs([]string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", "-",
+			"--tf-dir", tfDir,
+			"--format", "json",
+		})
+
+		if err := rootCmd.ExecuteContext(ctx); err != nil {
+			t.Fatalf("expected nil error for compliant stdin plan, got: %v; stderr: %s", err, stderr.String())
+		}
+
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(stdout.Bytes(), &patches); err != nil {
+			t.Fatalf("failed to unmarshal RemediationPatch slice JSON: %v\nOutput: %s", err, stdout.String())
+		}
+		if len(patches) != 0 {
+			t.Errorf("expected 0 patches for compliant stdin plan, got %d: %+v", len(patches), patches)
+		}
+	})
+
+	t.Run("EmptyAndMalformedStdin_ReturnsParseError", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+		}{
+			{name: "EmptyStdin", input: ""},
+			{name: "MalformedJSON", input: "not-json"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				rootCmd := NewRootCmd(&stdout, &stderr)
+				rootCmd.SetIn(strings.NewReader(tc.input))
+				rootCmd.SetArgs([]string{
+					"remediate",
+					"--policy", policyPath,
+					"--plan", "-",
+					"--tf-dir", tfDir,
+				})
+
+				err := rootCmd.ExecuteContext(ctx)
+				if err == nil {
+					t.Fatalf("expected parse error for %s, got nil", tc.name)
+				}
+				if errors.Is(err, errExitViolation) {
+					t.Fatalf("expected ExitError-mapped error, not errExitViolation, got: %v", err)
+				}
+				if !strings.Contains(err.Error(), "parsing plan from stdin:") {
+					t.Errorf("expected error to contain %q, got: %v", "parsing plan from stdin:", err)
+				}
+			})
+		}
+	})
+}
+
+func TestCLI_EvalAndRemediate_HelpDocumentsStdin(t *testing.T) {
+	ctx := context.Background()
+	for _, subcmd := range []string{"eval", "remediate"} {
+		t.Run(subcmd, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, []string{subcmd, "--help"}, &stdout, &stderr)
+			if code != ExitOK {
+				t.Fatalf("expected ExitOK for %s --help, got %d; stderr: %s", subcmd, code, stderr.String())
+			}
+			help := stdout.String()
+			if !strings.Contains(help, "'-' for stdin") {
+				t.Errorf("expected %s --help to document '-' for stdin, got:\n%s", subcmd, help)
+			}
+			if !strings.Contains(help, "'stdin'") {
+				t.Errorf("expected %s --help to document 'stdin' default for --repo, got:\n%s", subcmd, help)
 			}
 		})
 	}

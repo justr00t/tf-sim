@@ -70,6 +70,11 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	info := currentBuildInfo()
 
+	var (
+		configPath string
+		noConfig   bool
+	)
+
 	rootCmd := &cobra.Command{
 		Use:           "tf-sim",
 		Short:         "Cloud-agnostic Terraform/OpenTofu policy verification, blast-radius simulation, and HCL remediation engine",
@@ -79,7 +84,13 @@ func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		CompletionOptions: cobra.CompletionOptions{
 			DisableDefaultCmd: true,
 		},
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			return applyConfigAndEnv(cmd, configPath, noConfig)
+		},
 	}
+
+	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to a .tf-sim.yaml configuration file")
+	rootCmd.PersistentFlags().BoolVar(&noConfig, "no-config", false, "Disable loading .tf-sim.yaml / .tf-sim.yml configuration files")
 
 	rootCmd.SetVersionTemplate("tf-sim version {{.Version}}\n")
 	rootCmd.SetOut(stdout)
@@ -204,16 +215,10 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("--plan is required")
 			}
 
-			resolvedRepo := strings.TrimSpace(repoName)
-			if resolvedRepo == "" {
-				base := filepath.Base(planPath)
-				resolvedRepo = strings.TrimSuffix(base, filepath.Ext(base))
-			}
-
 			p := parser.NewParser(parser.WithIncludeNoOp(includeNoOp))
-			snapshot, err := p.ParsePlanFile(ctx, planPath, resolvedRepo)
+			snapshot, err := loadPlanSnapshot(ctx, cmd, p, planPath, repoName)
 			if err != nil {
-				return fmt.Errorf("parsing plan file: %w", err)
+				return err
 			}
 
 			ev := engine.NewEvaluator(
@@ -240,8 +245,8 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
-	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file")
-	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem)")
+	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem, or 'stdin' when reading from stdin)")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
 	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans")
@@ -379,16 +384,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("--tf-dir is required")
 			}
 
-			resolvedRepo := strings.TrimSpace(repoName)
-			if resolvedRepo == "" {
-				base := filepath.Base(planPath)
-				resolvedRepo = strings.TrimSuffix(base, filepath.Ext(base))
-			}
-
 			p := parser.NewParser(parser.WithIncludeNoOp(includeNoOp))
-			snapshot, err := p.ParsePlanFile(ctx, planPath, resolvedRepo)
+			snapshot, err := loadPlanSnapshot(ctx, cmd, p, planPath, repoName)
 			if err != nil {
-				return fmt.Errorf("parsing plan file: %w", err)
+				return err
 			}
 
 			ev := engine.NewEvaluator(engine.WithExceptions(excSet))
@@ -422,10 +421,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
-	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file")
+	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
 	cmd.Flags().StringVar(&tfDir, "tf-dir", "", "Directory containing Terraform (.tf) source files")
 	cmd.Flags().StringVar(&repoRoot, "repo-root", "", "Optional repository root boundary for resolving sibling local modules and emitting repo-relative diff paths (defaults to --tf-dir)")
-	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem)")
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem, or 'stdin' when reading from stdin)")
 	cmd.Flags().BoolVar(&writeFlag, "write", false, "Write patched HCL changes back to .tf files in-place")
 	cmd.Flags().BoolVar(&includeSkipped, "include-skipped", false, "Include skipped/manual-review diagnostics and summary envelope in --format json output")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans for remediation")
@@ -637,6 +636,35 @@ func newServeCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&allowedHosts, "allowed-hosts", nil, "Additional allowed Host header values (host or host:port) for reverse-proxy or container access")
 
 	return cmd
+}
+
+func loadPlanSnapshot(ctx context.Context, cmd *cobra.Command, p *parser.Parser, planPath, repoName string) (*model.PlanSnapshot, error) {
+	trimmedPlan := strings.TrimSpace(planPath)
+	if trimmedPlan == "" {
+		return nil, fmt.Errorf("--plan is required")
+	}
+
+	resolvedRepo := strings.TrimSpace(repoName)
+	if trimmedPlan == "-" {
+		if resolvedRepo == "" {
+			resolvedRepo = "stdin"
+		}
+		snapshot, err := p.ParsePlanReader(ctx, cmd.InOrStdin(), resolvedRepo, "stdin")
+		if err != nil {
+			return nil, fmt.Errorf("parsing plan from stdin: %w", err)
+		}
+		return snapshot, nil
+	}
+
+	if resolvedRepo == "" {
+		base := filepath.Base(trimmedPlan)
+		resolvedRepo = strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	snapshot, err := p.ParsePlanFile(ctx, trimmedPlan, resolvedRepo)
+	if err != nil {
+		return nil, fmt.Errorf("parsing plan file: %w", err)
+	}
+	return snapshot, nil
 }
 
 func loadOptionalExceptions(cmd *cobra.Command, exceptionsPath string) (*policy.ExceptionSet, error) {
