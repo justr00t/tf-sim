@@ -333,6 +333,9 @@ func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, v
 		rep.Summary.ByReason[string(reason)]++
 	}
 
+	var modifiedFiles []*parsedTFFile
+	patchIndicesByFile := make(map[*parsedTFFile][]int)
+
 	for idx, v := range violations {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -416,18 +419,17 @@ func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, v
 				return nil, fmt.Errorf("applying remediation to %s in %s: %w", displayAddr, pf.relPath, err)
 			}
 
-			formatted := hclwrite.Format(pf.hclFile.Bytes())
-			normalizedPatched := string(bytes.ReplaceAll(formatted, []byte("\r\n"), []byte("\n")))
-			unifiedDiff := computeUnifiedDiff(pf.relPath, pf.originalHCL, normalizedPatched)
-
+			patchIdx := len(rep.Patches)
 			rep.Patches = append(rep.Patches, model.RemediationPatch{
 				FilePath:        pf.relPath,
 				ResourceAddress: displayAddr,
 				RuleID:          v.RuleID,
 				OriginalHCL:     pf.originalHCL,
-				PatchedHCL:      normalizedPatched,
-				UnifiedDiff:     unifiedDiff,
 			})
+			if _, seen := patchIndicesByFile[pf]; !seen {
+				modifiedFiles = append(modifiedFiles, pf)
+			}
+			patchIndicesByFile[pf] = append(patchIndicesByFile[pf], patchIdx)
 			rep.Summary.PatchedCount++
 			break
 		}
@@ -440,6 +442,21 @@ func (p *Patcher) GenerateRemediationReport(ctx context.Context, tfDir string, v
 				fmt.Sprintf("No matching resource %q %q block was found in the target Terraform files.", resType, resName),
 				"Locate where this resource is declared and apply the attribute update manually.",
 			)
+		}
+	}
+
+	for _, pf := range modifiedFiles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		formatted := hclwrite.Format(pf.hclFile.Bytes())
+		normalizedPatched := string(bytes.ReplaceAll(formatted, []byte("\r\n"), []byte("\n")))
+		unifiedDiff := computeUnifiedDiff(pf.relPath, pf.originalHCL, normalizedPatched)
+
+		for _, patchIdx := range patchIndicesByFile[pf] {
+			rep.Patches[patchIdx].PatchedHCL = normalizedPatched
+			rep.Patches[patchIdx].UnifiedDiff = unifiedDiff
 		}
 	}
 
@@ -1478,7 +1495,7 @@ func computeUnifiedDiff(relPath, before, after string) string {
 	oldLines := splitLines(before)
 	newLines := splitLines(after)
 
-	edits := computeLCSEdits(oldLines, newLines)
+	edits := computeMyersEdits(oldLines, newLines)
 	if len(edits) == 0 {
 		return ""
 	}
@@ -1584,11 +1601,10 @@ func splitLines(s string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-const maxLCSCells = 4_000_000
-
-// computeLCSEdits computes the Longest Common Subsequence line diff between oldLines and newLines,
-// trimming common prefix/suffix lines first and capping DP matrix size to prevent OOM DoS.
-func computeLCSEdits(oldLines, newLines []string) []diffEdit {
+// computeMyersEdits computes a minimal line diff between oldLines and newLines using
+// the linear-space Myers O((N+M)D) divide-and-conquer algorithm, trimming common
+// prefix and suffix lines first so unchanged file edges finish in linear time.
+func computeMyersEdits(oldLines, newLines []string) []diffEdit {
 	m := len(oldLines)
 	n := len(newLines)
 
@@ -1617,14 +1633,7 @@ func computeLCSEdits(oldLines, newLines []string) []diffEdit {
 	mm := len(oldMid)
 	nm := len(newMid)
 
-	if mm == 0 || nm == 0 || nm > maxLCSCells/mm {
-		for i := 0; i < mm; i++ {
-			edits = append(edits, diffEdit{
-				kind:    editDelete,
-				text:    oldMid[i],
-				oldLine: prefix + i + 1,
-			})
-		}
+	if mm == 0 {
 		for j := 0; j < nm; j++ {
 			edits = append(edits, diffEdit{
 				kind:    editInsert,
@@ -1632,67 +1641,21 @@ func computeLCSEdits(oldLines, newLines []string) []diffEdit {
 				newLine: prefix + j + 1,
 			})
 		}
-	} else {
-		dp := make([][]int, mm+1)
-		for i := range dp {
-			dp[i] = make([]int, nm+1)
-		}
-
-		for i := mm - 1; i >= 0; i-- {
-			for j := nm - 1; j >= 0; j-- {
-				if oldMid[i] == newMid[j] {
-					dp[i][j] = 1 + dp[i+1][j+1]
-				} else if dp[i+1][j] >= dp[i][j+1] {
-					dp[i][j] = dp[i+1][j]
-				} else {
-					dp[i][j] = dp[i][j+1]
-				}
-			}
-		}
-
-		i, j := 0, 0
-		for i < mm && j < nm {
-			if oldMid[i] == newMid[j] {
-				edits = append(edits, diffEdit{
-					kind:    editEqual,
-					text:    oldMid[i],
-					oldLine: prefix + i + 1,
-					newLine: prefix + j + 1,
-				})
-				i++
-				j++
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				edits = append(edits, diffEdit{
-					kind:    editDelete,
-					text:    oldMid[i],
-					oldLine: prefix + i + 1,
-				})
-				i++
-			} else {
-				edits = append(edits, diffEdit{
-					kind:    editInsert,
-					text:    newMid[j],
-					newLine: prefix + j + 1,
-				})
-				j++
-			}
-		}
-		for i < mm {
+	} else if nm == 0 {
+		for i := 0; i < mm; i++ {
 			edits = append(edits, diffEdit{
 				kind:    editDelete,
 				text:    oldMid[i],
 				oldLine: prefix + i + 1,
 			})
-			i++
 		}
-		for j < nm {
-			edits = append(edits, diffEdit{
-				kind:    editInsert,
-				text:    newMid[j],
-				newLine: prefix + j + 1,
-			})
-			j++
-		}
+	} else {
+		maxD := (mm + nm + 1) / 2
+		vLen := 2*maxD + 3
+		vFwd := make([]int, vLen)
+		vBwd := make([]int, vLen)
+		myersDiff(oldMid, newMid, 0, mm, 0, nm, prefix, prefix, &edits, vFwd, vBwd)
+		normalizeEditOrder(edits[prefix:])
 	}
 
 	for k := 0; k < suffix; k++ {
@@ -1707,4 +1670,193 @@ func computeLCSEdits(oldLines, newLines []string) []diffEdit {
 	}
 
 	return edits
+}
+
+// myersDiff recursively computes Myers diff edits for a[x0:x1] vs b[y0:y1],
+// reusing vFwd and vBwd scratch buffers for O(N+M) total space.
+func myersDiff(a, b []string, x0, x1, y0, y1, oldBase, newBase int, edits *[]diffEdit, vFwd, vBwd []int) {
+	// Trim common prefix.
+	for x0 < x1 && y0 < y1 && a[x0] == b[y0] {
+		*edits = append(*edits, diffEdit{
+			kind:    editEqual,
+			text:    a[x0],
+			oldLine: oldBase + x0 + 1,
+			newLine: newBase + y0 + 1,
+		})
+		x0++
+		y0++
+	}
+
+	// Trim common suffix; record length to emit after middle edits.
+	suffixLen := 0
+	for x0 < x1 && y0 < y1 && a[x1-1] == b[y1-1] {
+		x1--
+		y1--
+		suffixLen++
+	}
+
+	n := x1 - x0
+	m := y1 - y0
+	if n == 0 {
+		for y := y0; y < y1; y++ {
+			*edits = append(*edits, diffEdit{
+				kind:    editInsert,
+				text:    b[y],
+				newLine: newBase + y + 1,
+			})
+		}
+	} else if m == 0 {
+		for x := x0; x < x1; x++ {
+			*edits = append(*edits, diffEdit{
+				kind:    editDelete,
+				text:    a[x],
+				oldLine: oldBase + x + 1,
+			})
+		}
+	} else {
+		sx, sy, ex, ey := findMiddleSnake(a[x0:x1], b[y0:y1], vFwd, vBwd)
+		myersDiff(a, b, x0, x0+sx, y0, y0+sy, oldBase, newBase, edits, vFwd, vBwd)
+		for i := 0; i < ex-sx; i++ {
+			*edits = append(*edits, diffEdit{
+				kind:    editEqual,
+				text:    a[x0+sx+i],
+				oldLine: oldBase + x0 + sx + i + 1,
+				newLine: newBase + y0 + sy + i + 1,
+			})
+		}
+		myersDiff(a, b, x0+ex, x1, y0+ey, y1, oldBase, newBase, edits, vFwd, vBwd)
+	}
+
+	for i := 0; i < suffixLen; i++ {
+		*edits = append(*edits, diffEdit{
+			kind:    editEqual,
+			text:    a[x1+i],
+			oldLine: oldBase + x1 + i + 1,
+			newLine: newBase + y1 + i + 1,
+		})
+	}
+}
+
+// findMiddleSnake finds the middle snake (sx, sy) -> (ex, ey) in relative coordinates
+// for non-empty slices a and b with differing first and last elements, using Myers'
+// bidirectional linear-space search.
+func findMiddleSnake(a, b []string, vFwd, vBwd []int) (sx, sy, ex, ey int) {
+	n := len(a)
+	m := len(b)
+	maxD := (n + m + 1) / 2
+	delta := n - m
+	odd := (delta & 1) != 0
+	offset := maxD + 1
+
+	vFwd[offset+1] = 0
+	vBwd[offset+1] = 0
+
+	for d := 0; d <= maxD; d++ {
+		// Forward search from (0, 0).
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if d == 0 {
+				x = 0
+			} else {
+				hasDown := k < d && vFwd[offset+k+1] >= 0 && vFwd[offset+k+1]-k <= m
+				hasRight := k > -d && vFwd[offset+k-1] >= 0 && vFwd[offset+k-1]+1 <= n
+				if !hasDown && !hasRight {
+					vFwd[offset+k] = -1
+					continue
+				}
+				if !hasRight || (hasDown && vFwd[offset+k-1]+1 < vFwd[offset+k+1]) {
+					x = vFwd[offset+k+1]
+				} else {
+					x = vFwd[offset+k-1] + 1
+				}
+			}
+			y := x - k
+			xStart, yStart := x, y
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+			}
+			vFwd[offset+k] = x
+
+			if odd {
+				r := delta - k
+				if r >= -(d-1) && r <= d-1 && vBwd[offset+r] >= 0 && x+vBwd[offset+r] >= n {
+					return xStart, yStart, x, y
+				}
+			}
+		}
+
+		// Backward search from (n, m) in reverse coordinates u = n - x, v = m - y.
+		for r := -d; r <= d; r += 2 {
+			var u int
+			if d == 0 {
+				u = 0
+			} else {
+				hasDown := r < d && vBwd[offset+r+1] >= 0 && vBwd[offset+r+1]-r <= m
+				hasRight := r > -d && vBwd[offset+r-1] >= 0 && vBwd[offset+r-1]+1 <= n
+				if !hasDown && !hasRight {
+					vBwd[offset+r] = -1
+					continue
+				}
+				if !hasRight || (hasDown && vBwd[offset+r-1]+1 < vBwd[offset+r+1]) {
+					u = vBwd[offset+r+1]
+				} else {
+					u = vBwd[offset+r-1] + 1
+				}
+			}
+			v := u - r
+			uStart, vStart := u, v
+			for u < n && v < m && a[n-1-u] == b[m-1-v] {
+				u++
+				v++
+			}
+			vBwd[offset+r] = u
+
+			if !odd {
+				k := delta - r
+				if k >= -d && k <= d && vFwd[offset+k] >= 0 && vFwd[offset+k]+u >= n {
+					return n - u, m - v, n - uStart, m - vStart
+				}
+			}
+		}
+	}
+
+	// Unreachable for valid inputs; fallback deletes a then inserts b.
+	return 0, 0, 0, 0
+}
+
+// normalizeEditOrder ensures that within every contiguous non-equal edit run,
+// all deletions precede all insertions while preserving relative order and line numbers.
+func normalizeEditOrder(edits []diffEdit) {
+	i := 0
+	for i < len(edits) {
+		if edits[i].kind == editEqual {
+			i++
+			continue
+		}
+		start := i
+		seenInsert := false
+		needsReorder := false
+		for i < len(edits) && edits[i].kind != editEqual {
+			if edits[i].kind == editInsert {
+				seenInsert = true
+			} else if seenInsert {
+				needsReorder = true
+			}
+			i++
+		}
+		if needsReorder {
+			var inserts []diffEdit
+			write := start
+			for j := start; j < i; j++ {
+				if edits[j].kind == editDelete {
+					edits[write] = edits[j]
+					write++
+				} else {
+					inserts = append(inserts, edits[j])
+				}
+			}
+			copy(edits[write:i], inserts)
+		}
+	}
 }
