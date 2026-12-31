@@ -1,24 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-trim() {
-  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
-}
-
-to_lower() {
-  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
-}
+ACTION_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=.github/action/common.sh
+source "${ACTION_DIR}/common.sh"
 
 to_upper() {
   printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
-}
-
-to_native_path() {
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -w "$1"
-  else
-    printf '%s' "$1"
-  fi
 }
 
 normalize_bool() {
@@ -92,33 +80,41 @@ case "$FAIL_ON_SEVERITY" in
 esac
 EXCEPTIONS_INPUT="$(trim "${INPUT_EXCEPTIONS:-}")"
 
+parse_csv_flags() {
+  local flag="$1"
+  local raw="$2"
+  local item
+  PARSED_FLAG_ARGS=()
+  while IFS= read -r item; do
+    if [ -n "$item" ]; then
+      PARSED_FLAG_ARGS+=("$flag" "$item")
+    fi
+  done < <(printf '%s\n' "$raw" | tr -d '\r' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+}
+
 POLICY_ARGS=()
-while IFS= read -r item; do
-  if [ -n "$item" ]; then
-    POLICY_ARGS+=("--policy" "$item")
-  fi
-done < <(printf '%s\n' "${INPUT_POLICY:-}" | tr -d '\r' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+parse_csv_flags "--policy" "${INPUT_POLICY:-}"
+if [ "${#PARSED_FLAG_ARGS[@]}" -gt 0 ]; then
+  POLICY_ARGS=("${PARSED_FLAG_ARGS[@]}")
+fi
 
 PACK_ARGS=()
-while IFS= read -r item; do
-  if [ -n "$item" ]; then
-    PACK_ARGS+=("--pack" "$item")
-  fi
-done < <(printf '%s\n' "${INPUT_PACK:-}" | tr -d '\r' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+parse_csv_flags "--pack" "${INPUT_PACK:-}"
+if [ "${#PARSED_FLAG_ARGS[@]}" -gt 0 ]; then
+  PACK_ARGS=("${PARSED_FLAG_ARGS[@]}")
+fi
 
 PASS_FIXTURE_ARGS=()
-while IFS= read -r item; do
-  if [ -n "$item" ]; then
-    PASS_FIXTURE_ARGS+=("--pass-fixtures" "$item")
-  fi
-done < <(printf '%s\n' "${INPUT_PASS_FIXTURES:-}" | tr -d '\r' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+parse_csv_flags "--pass-fixtures" "${INPUT_PASS_FIXTURES:-}"
+if [ "${#PARSED_FLAG_ARGS[@]}" -gt 0 ]; then
+  PASS_FIXTURE_ARGS=("${PARSED_FLAG_ARGS[@]}")
+fi
 
 FAIL_FIXTURE_ARGS=()
-while IFS= read -r item; do
-  if [ -n "$item" ]; then
-    FAIL_FIXTURE_ARGS+=("--fail-fixtures" "$item")
-  fi
-done < <(printf '%s\n' "${INPUT_FAIL_FIXTURES:-}" | tr -d '\r' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+parse_csv_flags "--fail-fixtures" "${INPUT_FAIL_FIXTURES:-}"
+if [ "${#PARSED_FLAG_ARGS[@]}" -gt 0 ]; then
+  FAIL_FIXTURE_ARGS=("${PARSED_FLAG_ARGS[@]}")
+fi
 
 if [ "${#POLICY_ARGS[@]}" -eq 0 ] && [ "${#PACK_ARGS[@]}" -eq 0 ]; then
   echo "Error: either 'policy' or 'pack' input is required" >&2
@@ -188,6 +184,26 @@ if [ "${#PACK_ARGS[@]}" -gt 0 ]; then
   COMMON_POLICY_ARGS+=("${PACK_ARGS[@]}")
 fi
 
+LAST_TFSIM_RC=0
+run_tfsim_cmd() {
+  local allow_violation_rc="$1"
+  local stdout_file="$2"
+  local stderr_file="$3"
+  shift 3
+
+  local rc
+  set +e
+  "$TFSIM_CMD" "$@" > "$stdout_file" 2> "$stderr_file"
+  rc=$?
+  set -e
+
+  if [ "$rc" -ne 0 ] && { [ "$allow_violation_rc" != "true" ] || [ "$rc" -ne 1 ]; }; then
+    cat "$stderr_file" >&2
+    exit "$rc"
+  fi
+  LAST_TFSIM_RC="$rc"
+}
+
 if [ "$RUN_VERIFY" = "true" ]; then
   VERIFY_ARGS=("${COMMON_POLICY_ARGS[@]}")
   if [ -n "$SCHEMA_INPUT" ]; then
@@ -200,34 +216,13 @@ if [ "$RUN_VERIFY" = "true" ]; then
     VERIFY_ARGS+=("${FAIL_FIXTURE_ARGS[@]}")
   fi
 
-  set +e
-  "$TFSIM_CMD" verify "${VERIFY_ARGS[@]}" --format json > "$OUT_DIR/verify.json" 2> "$OUT_DIR/verify.err"
-  rc=$?
-  set -e
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
-    cat "$OUT_DIR/verify.err" >&2
-    exit "$rc"
-  fi
-  VERIFY_RC="$rc"
+  run_tfsim_cmd true "$OUT_DIR/verify.json" "$OUT_DIR/verify.err" verify "${VERIFY_ARGS[@]}" --format json
+  VERIFY_RC="$LAST_TFSIM_RC"
 
-  set +e
-  "$TFSIM_CMD" verify "${VERIFY_ARGS[@]}" --format markdown > "$OUT_DIR/verify.md" 2> "$OUT_DIR/verify.md.err"
-  rc_md=$?
-  set -e
-  if [ "$rc_md" -ne 0 ] && [ "$rc_md" -ne 1 ]; then
-    cat "$OUT_DIR/verify.md.err" >&2
-    exit "$rc_md"
-  fi
+  run_tfsim_cmd true "$OUT_DIR/verify.md" "$OUT_DIR/verify.md.err" verify "${VERIFY_ARGS[@]}" --format markdown
 
   if [ -z "$PLAN_INPUT" ]; then
-    set +e
-    "$TFSIM_CMD" verify "${VERIFY_ARGS[@]}" --format sarif > "$OUT_DIR/tf-sim.sarif" 2> "$OUT_DIR/verify.sarif.err"
-    rc_sarif=$?
-    set -e
-    if [ "$rc_sarif" -ne 0 ] && [ "$rc_sarif" -ne 1 ]; then
-      cat "$OUT_DIR/verify.sarif.err" >&2
-      exit "$rc_sarif"
-    fi
+    run_tfsim_cmd true "$OUT_DIR/tf-sim.sarif" "$OUT_DIR/verify.sarif.err" verify "${VERIFY_ARGS[@]}" --format sarif
     HAS_SARIF="true"
     SARIF_FILE="$(to_native_path "$OUT_DIR/tf-sim.sarif")"
   fi
@@ -245,15 +240,8 @@ if [ -n "$PLAN_INPUT" ]; then
     EVAL_ARGS+=("--include-no-op")
   fi
 
-  set +e
-  "$TFSIM_CMD" eval "${EVAL_ARGS[@]}" --format json > "$OUT_DIR/eval.json" 2> "$OUT_DIR/eval.err"
-  rc=$?
-  set -e
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
-    cat "$OUT_DIR/eval.err" >&2
-    exit "$rc"
-  fi
-  EVAL_RC="$rc"
+  run_tfsim_cmd true "$OUT_DIR/eval.json" "$OUT_DIR/eval.err" eval "${EVAL_ARGS[@]}" --format json
+  EVAL_RC="$LAST_TFSIM_RC"
 
   EVAL_COUNTS="$(node -e '
     const fs = require("fs");
@@ -267,23 +255,9 @@ if [ -n "$PLAN_INPUT" ]; then
   if [ -z "$VIOLATIONS_COUNT" ]; then VIOLATIONS_COUNT="0"; fi
   if [ -z "$WAIVED_COUNT" ]; then WAIVED_COUNT="0"; fi
 
-  set +e
-  "$TFSIM_CMD" eval "${EVAL_ARGS[@]}" --format markdown > "$OUT_DIR/eval.md" 2> "$OUT_DIR/eval.md.err"
-  rc_md=$?
-  set -e
-  if [ "$rc_md" -ne 0 ] && [ "$rc_md" -ne 1 ]; then
-    cat "$OUT_DIR/eval.md.err" >&2
-    exit "$rc_md"
-  fi
+  run_tfsim_cmd true "$OUT_DIR/eval.md" "$OUT_DIR/eval.md.err" eval "${EVAL_ARGS[@]}" --format markdown
 
-  set +e
-  "$TFSIM_CMD" eval "${EVAL_ARGS[@]}" --format sarif > "$OUT_DIR/tf-sim.sarif" 2> "$OUT_DIR/eval.sarif.err"
-  rc_sarif=$?
-  set -e
-  if [ "$rc_sarif" -ne 0 ] && [ "$rc_sarif" -ne 1 ]; then
-    cat "$OUT_DIR/eval.sarif.err" >&2
-    exit "$rc_sarif"
-  fi
+  run_tfsim_cmd true "$OUT_DIR/tf-sim.sarif" "$OUT_DIR/eval.sarif.err" eval "${EVAL_ARGS[@]}" --format sarif
   HAS_SARIF="true"
   SARIF_FILE="$(to_native_path "$OUT_DIR/tf-sim.sarif")"
 
@@ -302,36 +276,23 @@ if [ -n "$PLAN_INPUT" ]; then
       REM_ARGS+=("--include-no-op")
     fi
 
-    set +e
-    "$TFSIM_CMD" remediate "${REM_ARGS[@]}" --include-skipped --format json > "$OUT_DIR/remediate.json" 2> "$OUT_DIR/remediate.err"
-    rc=$?
-    set -e
-    if [ "$rc" -ne 0 ]; then
-      cat "$OUT_DIR/remediate.err" >&2
-      exit "$rc"
-    fi
+    run_tfsim_cmd false "$OUT_DIR/remediate.json" "$OUT_DIR/remediate.err" remediate "${REM_ARGS[@]}" --include-skipped --format json
 
     REM_COUNTS="$(node -e '
       const fs = require("fs");
       const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
       const patches = Array.isArray(d) ? d : (d && Array.isArray(d.patches) ? d.patches : []);
       const skipped = Array.isArray(d) ? [] : (d && Array.isArray(d.skipped) ? d.skipped : []);
+      fs.writeFileSync(process.argv[2], JSON.stringify({ patches, skipped }), "utf8");
       process.stdout.write(`${patches.length}\n${skipped.length}`);
-    ' "$(to_native_path "$OUT_DIR/remediate.json")")"
+    ' "$(to_native_path "$OUT_DIR/remediate.json")" "$(to_native_path "$OUT_DIR/remediate.normalized.json")")"
     PATCHES_COUNT="$(printf '%s\n' "$REM_COUNTS" | sed -n '1p' | tr -d '\r')"
     SKIPPED_COUNT="$(printf '%s\n' "$REM_COUNTS" | sed -n '2p' | tr -d '\r')"
     if [ -z "$PATCHES_COUNT" ]; then PATCHES_COUNT="0"; fi
     if [ -z "$SKIPPED_COUNT" ]; then SKIPPED_COUNT="0"; fi
 
     if [ "$PATCHES_COUNT" -gt 0 ] || [ "$SKIPPED_COUNT" -gt 0 ]; then
-      set +e
-      "$TFSIM_CMD" remediate "${REM_ARGS[@]}" --format markdown > "$OUT_DIR/remediate.md" 2> "$OUT_DIR/remediate.md.err"
-      rc_md=$?
-      set -e
-      if [ "$rc_md" -ne 0 ]; then
-        cat "$OUT_DIR/remediate.md.err" >&2
-        exit "$rc_md"
-      fi
+      run_tfsim_cmd false "$OUT_DIR/remediate.md" "$OUT_DIR/remediate.md.err" remediate "${REM_ARGS[@]}" --format markdown
     fi
   fi
 fi
@@ -410,7 +371,7 @@ TFSIM_SKIPPED_COUNT="$SKIPPED_COUNT" \
 TFSIM_HAS_VIOLATION="$HAS_VIOLATION" \
 TFSIM_VERIFY_MD="$([ -f "$OUT_DIR/verify.md" ] && to_native_path "$OUT_DIR/verify.md" || printf '')" \
 TFSIM_EVAL_MD="$([ -f "$OUT_DIR/eval.md" ] && to_native_path "$OUT_DIR/eval.md" || printf '')" \
-TFSIM_REMEDIATE_JSON="$([ -f "$OUT_DIR/remediate.json" ] && to_native_path "$OUT_DIR/remediate.json" || printf '')" \
+TFSIM_REMEDIATE_JSON="$([ -f "$OUT_DIR/remediate.normalized.json" ] && to_native_path "$OUT_DIR/remediate.normalized.json" || printf '')" \
 TFSIM_REMEDIATE_MD="$([ -f "$OUT_DIR/remediate.md" ] && to_native_path "$OUT_DIR/remediate.md" || printf '')" \
 TFSIM_OUT_MD="$MARKDOWN_FILE" \
 TFSIM_OUT_SUMMARY_MD="$(to_native_path "$OUT_DIR/summary.md")" \
@@ -521,9 +482,7 @@ node -e '
   let patches = [];
   let skipped = [];
   if (remediateJsonPath && fs.existsSync(remediateJsonPath)) {
-    const rawRem = JSON.parse(fs.readFileSync(remediateJsonPath, "utf8"));
-    patches = Array.isArray(rawRem) ? rawRem : (rawRem && Array.isArray(rawRem.patches) ? rawRem.patches : []);
-    skipped = Array.isArray(rawRem) ? [] : (rawRem && Array.isArray(rawRem.skipped) ? rawRem.skipped : []);
+    ({ patches, skipped } = JSON.parse(fs.readFileSync(remediateJsonPath, "utf8")));
   }
 
   if (patchesCount > 0) {

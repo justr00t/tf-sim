@@ -973,6 +973,7 @@ func TestActionFiles_NoScriptInjectionAndLFEndings(t *testing.T) {
 
 	lfFiles := []string{
 		filepath.Join(root, ".gitattributes"),
+		filepath.Join(root, ".github", "action", "common.sh"),
 		filepath.Join(root, ".github", "action", "install.sh"),
 		filepath.Join(root, ".github", "action", "run.sh"),
 		filepath.Join(root, ".github", "action", "comment.cjs"),
