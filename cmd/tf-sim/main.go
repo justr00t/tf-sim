@@ -178,15 +178,17 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 
 func newEvalCmd(stdout io.Writer) *cobra.Command {
 	var (
-		policyPaths    []string
-		packNames      []string
-		planPath       string
-		repoName       string
-		format         string
-		outputs        []string
-		includeNoOp    bool
-		failOnSeverity string
-		exceptionsPath string
+		policyPaths      []string
+		packNames        []string
+		rulePatterns     []string
+		skipRulePatterns []string
+		planPath         string
+		repoName         string
+		format           string
+		outputs          []string
+		includeNoOp      bool
+		failOnSeverity   string
+		exceptionsPath   string
 	)
 
 	cmd := &cobra.Command{
@@ -211,6 +213,10 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ruleFilter, err := loadOptionalRuleFilter(cmd, rulePatterns, skipRulePatterns)
+			if err != nil {
+				return err
+			}
 			if strings.TrimSpace(planPath) == "" {
 				return fmt.Errorf("--plan is required")
 			}
@@ -224,6 +230,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 			ev := engine.NewEvaluator(
 				engine.WithFailOnSeverity(threshold),
 				engine.WithExceptions(excSet),
+				engine.WithRuleFilter(ruleFilter),
 			)
 			res, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
 			if err != nil {
@@ -245,6 +252,8 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
+	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem, or 'stdin' when reading from stdin)")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
@@ -259,15 +268,17 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 func newBacktestCmd(stdout io.Writer) *cobra.Command {
 	var (
-		policyPaths    []string
-		packNames      []string
-		plansDir       string
-		concurrency    int
-		format         string
-		outputs        []string
-		includeNoOp    bool
-		failOnSeverity string
-		exceptionsPath string
+		policyPaths      []string
+		packNames        []string
+		rulePatterns     []string
+		skipRulePatterns []string
+		plansDir         string
+		concurrency      int
+		format           string
+		outputs          []string
+		includeNoOp      bool
+		failOnSeverity   string
+		exceptionsPath   string
 	)
 
 	cmd := &cobra.Command{
@@ -292,6 +303,10 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ruleFilter, err := loadOptionalRuleFilter(cmd, rulePatterns, skipRulePatterns)
+			if err != nil {
+				return err
+			}
 			if strings.TrimSpace(plansDir) == "" {
 				return fmt.Errorf("--plans-dir is required")
 			}
@@ -300,6 +315,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(includeNoOp))),
 				backtest.WithFailOnSeverity(threshold),
 				backtest.WithExceptions(excSet),
+				backtest.WithRuleFilter(ruleFilter),
 			}
 			if concurrency > 0 {
 				opts = append(opts, backtest.WithConcurrency(concurrency))
@@ -331,6 +347,8 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
+	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&plansDir, "plans-dir", "", "Directory containing historical Terraform plan JSON files")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Worker pool concurrency (defaults to runtime.NumCPU())")
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
@@ -345,18 +363,20 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 
 func newRemediateCmd(stdout io.Writer) *cobra.Command {
 	var (
-		policyPaths    []string
-		packNames      []string
-		planPath       string
-		tfDir          string
-		repoRoot       string
-		repoName       string
-		writeFlag      bool
-		includeSkipped bool
-		includeNoOp    bool
-		exceptionsPath string
-		format         string
-		outputs        []string
+		policyPaths      []string
+		packNames        []string
+		rulePatterns     []string
+		skipRulePatterns []string
+		planPath         string
+		tfDir            string
+		repoRoot         string
+		repoName         string
+		writeFlag        bool
+		includeSkipped   bool
+		includeNoOp      bool
+		exceptionsPath   string
+		format           string
+		outputs          []string
 	)
 
 	cmd := &cobra.Command{
@@ -377,6 +397,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			ruleFilter, err := loadOptionalRuleFilter(cmd, rulePatterns, skipRulePatterns)
+			if err != nil {
+				return err
+			}
 			if strings.TrimSpace(planPath) == "" {
 				return fmt.Errorf("--plan is required")
 			}
@@ -390,7 +414,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 				return err
 			}
 
-			ev := engine.NewEvaluator(engine.WithExceptions(excSet))
+			ev := engine.NewEvaluator(
+				engine.WithExceptions(excSet),
+				engine.WithRuleFilter(ruleFilter),
+			)
 			evalRes, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
 			if err != nil {
 				return fmt.Errorf("evaluating plan: %w", err)
@@ -421,6 +448,8 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
+	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
 	cmd.Flags().StringVar(&tfDir, "tf-dir", "", "Directory containing Terraform (.tf) source files")
 	cmd.Flags().StringVar(&repoRoot, "repo-root", "", "Optional repository root boundary for resolving sibling local modules and emitting repo-relative diff paths (defaults to --tf-dir)")
@@ -528,15 +557,57 @@ func newScrubCmd(stdout io.Writer) *cobra.Command {
 }
 
 func newPacksCmd(stdout io.Writer) *cobra.Command {
-	var format string
+	var (
+		format    string
+		listRules bool
+		packNames []string
+	)
 
 	cmd := &cobra.Command{
 		Use:   "packs",
 		Short: "List bundled multi-cloud starter policy packs",
 		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			packs := policy.ListPacks()
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			norm := strings.ToLower(strings.TrimSpace(format))
+			if norm != report.FormatJSON && norm != report.FormatTable {
+				return fmt.Errorf("unsupported output format %q: expected %q or %q", format, report.FormatTable, report.FormatJSON)
+			}
+
+			if cmd.Flags().Changed("pack") && len(packNames) == 0 {
+				return fmt.Errorf("--pack value cannot be empty: valid packs are aws, azure, gcp, all")
+			}
+
+			if listRules {
+				rules, err := policy.ListPackRules(packNames)
+				if err != nil {
+					return err
+				}
+				switch norm {
+				case report.FormatJSON:
+					data, err := json.MarshalIndent(rules, "", "  ")
+					if err != nil {
+						return fmt.Errorf("marshaling policy pack rules to JSON: %w", err)
+					}
+					writeOutput(stdout, string(data))
+					return nil
+
+				case report.FormatTable:
+					var b strings.Builder
+					w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+					fmt.Fprintln(w, "PACK\tRULE_ID\tSEVERITY\tRESOURCE_TYPE\tDESCRIPTION")
+					for _, r := range rules {
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Pack, r.RuleID, r.Severity, r.ResourceType, r.Description)
+					}
+					w.Flush()
+					writeOutput(stdout, b.String())
+					return nil
+				}
+			}
+
+			packs, err := policy.ListPacksFiltered(packNames)
+			if err != nil {
+				return err
+			}
 
 			switch norm {
 			case report.FormatJSON:
@@ -557,14 +628,14 @@ func newPacksCmd(stdout io.Writer) *cobra.Command {
 				w.Flush()
 				writeOutput(stdout, b.String())
 				return nil
-
-			default:
-				return fmt.Errorf("unsupported output format %q: expected %q or %q", format, report.FormatTable, report.FormatJSON)
 			}
+			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json)")
+	cmd.Flags().BoolVar(&listRules, "list", false, "List individual rules in bundled starter policy packs")
+	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Filter output to specific bundled starter policy pack(s) (aws, azure, gcp, all)")
 
 	return cmd
 }
@@ -679,6 +750,23 @@ func loadOptionalExceptions(cmd *cobra.Command, exceptionsPath string) (*policy.
 		return nil, fmt.Errorf("loading exceptions: %w", err)
 	}
 	return excSet, nil
+}
+
+func loadOptionalRuleFilter(cmd *cobra.Command, include, exclude []string) (*policy.RuleFilter, error) {
+	if cmd.Flags().Changed("rule") && len(include) == 0 {
+		return nil, fmt.Errorf("--rule value cannot be empty")
+	}
+	if cmd.Flags().Changed("skip-rule") && len(exclude) == 0 {
+		return nil, fmt.Errorf("--skip-rule value cannot be empty")
+	}
+	if len(include) == 0 && len(exclude) == 0 {
+		return nil, nil
+	}
+	filter, err := policy.NewRuleFilter(include, exclude)
+	if err != nil {
+		return nil, fmt.Errorf("invalid rule filter: %w", err)
+	}
+	return filter, nil
 }
 
 func writeOutput(w io.Writer, out string) {

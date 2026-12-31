@@ -42,6 +42,7 @@ type Evaluator struct {
 	order          []string
 	failOnSeverity string
 	exceptions     *policy.ExceptionSet
+	ruleFilter     *policy.RuleFilter
 	nowFn          func() time.Time
 	compileHook    func()
 }
@@ -61,6 +62,14 @@ func WithFailOnSeverity(threshold string) Option {
 func WithExceptions(exceptions *policy.ExceptionSet) Option {
 	return func(e *Evaluator) {
 		e.exceptions = exceptions
+	}
+}
+
+// WithRuleFilter configures include/exclude rule_id glob filtering applied after OPA query evaluation
+// and before policy governance without altering the compiled query cache key.
+func WithRuleFilter(filter *policy.RuleFilter) Option {
+	return func(e *Evaluator) {
+		e.ruleFilter = filter
 	}
 }
 
@@ -260,6 +269,10 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 				}
 			}
 		}
+	}
+
+	if e.ruleFilter != nil {
+		violations = e.ruleFilter.FilterViolations(violations)
 	}
 
 	// 4. Deterministic sort: ResourceAddress ASC, RuleID ASC
