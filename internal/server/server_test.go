@@ -3511,8 +3511,9 @@ func TestEmbeddedAppJS_SharedVerdictAndTelemetryRenderer(t *testing.T) {
 		t.Error("expected applyDomState to call renderVerdictAndTelemetry")
 	}
 
-	// Only renderVerdictAndTelemetry should reference verdict banner and telemetry card IDs.
-	outsideHelper := strings.Replace(src, helperBlock, "", 1)
+	// Verdict banner and telemetry card DOM updates must live in renderVerdictAndTelemetry
+	// rather than being duplicated in renderFullWorkspaceFromAPI or applyDomState.
+	// Other helpers (e.g., buildWorkspaceStatusAnnouncement) may still read these elements.
 	for _, id := range []string{
 		"verdict-stamp",
 		"verdict-ast-pill",
@@ -3527,8 +3528,11 @@ func TestEmbeddedAppJS_SharedVerdictAndTelemetryRenderer(t *testing.T) {
 		if !strings.Contains(helperBlock, quoted) {
 			t.Errorf("expected renderVerdictAndTelemetry to update %s", id)
 		}
-		if strings.Contains(outsideHelper, quoted) {
-			t.Errorf("expected only renderVerdictAndTelemetry to write to %s, but found another reference in app.js", id)
+		if strings.Contains(apiBlock, quoted) {
+			t.Errorf("expected renderFullWorkspaceFromAPI not to directly touch %s", id)
+		}
+		if strings.Contains(fallbackBlock, quoted) {
+			t.Errorf("expected applyDomState not to directly touch %s", id)
 		}
 	}
 
