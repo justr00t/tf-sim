@@ -46,7 +46,8 @@ type compiledException struct {
 
 // ExceptionSet holds validated, pre-compiled exception rules for concurrent evaluation.
 type ExceptionSet struct {
-	rules []compiledException
+	rules    []compiledException
+	byRuleID map[string][]compiledException
 }
 
 // Rules returns a defensive copy of the loaded ExceptionRule slice.
@@ -199,15 +200,20 @@ func ParseExceptionsBytes(data []byte, formatHint string) (*ExceptionSet, error)
 	}
 
 	compiled := make([]compiledException, 0, len(doc.Exceptions))
+	byRuleID := make(map[string][]compiledException)
 	for i, raw := range doc.Exceptions {
 		entry, err := validateAndCompileExceptionRule(i, raw)
 		if err != nil {
 			return nil, err
 		}
 		compiled = append(compiled, entry)
+		byRuleID[entry.rule.RuleID] = append(byRuleID[entry.rule.RuleID], entry)
 	}
 
-	return &ExceptionSet{rules: compiled}, nil
+	return &ExceptionSet{
+		rules:    compiled,
+		byRuleID: byRuleID,
+	}, nil
 }
 
 func validateAndCompileExceptionRule(idx int, raw ExceptionRule) (compiledException, error) {
@@ -354,7 +360,7 @@ func formatWaiverNote(status model.WaiverStatus, rule ExceptionRule) string {
 // If now.IsZero(), time.Now().UTC() is used. Returns nil if s == nil or no rule matches.
 // If both an expired rule and an active rule match, the first active rule in declaration order wins.
 func (s *ExceptionSet) MatchViolation(repoName string, v model.PolicyViolation, now time.Time) *model.WaiverInfo {
-	if s == nil || len(s.rules) == 0 {
+	if s == nil || len(s.byRuleID) == 0 {
 		return nil
 	}
 	if now.IsZero() {
@@ -362,13 +368,20 @@ func (s *ExceptionSet) MatchViolation(repoName string, v model.PolicyViolation, 
 	} else {
 		now = now.UTC()
 	}
-	todayUTC := now.Format("2006-01-02")
+	return s.matchViolationWithDate(repoName, v, now.Format("2006-01-02"))
+}
+
+func (s *ExceptionSet) matchViolationWithDate(repoName string, v model.PolicyViolation, todayUTC string) *model.WaiverInfo {
+	if s == nil || len(s.byRuleID) == 0 {
+		return nil
+	}
+	candidates := s.byRuleID[v.RuleID]
+	if len(candidates) == 0 {
+		return nil
+	}
 
 	var firstExpired *model.WaiverInfo
-	for _, entry := range s.rules {
-		if entry.rule.RuleID != v.RuleID {
-			continue
-		}
+	for _, entry := range candidates {
 		if entry.hasRepoGlob && !entry.repoGlob.Match(repoName) {
 			continue
 		}
@@ -428,6 +441,8 @@ func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *Ex
 	} else {
 		now = now.UTC()
 	}
+	todayUTC := now.Format("2006-01-02")
+	thresholdRank := SeverityRank(canonicalThreshold)
 
 	unwaived := make([]model.PolicyViolation, 0, len(res.Violations))
 	waived := make([]model.PolicyViolation, 0, len(res.WaivedViolations))
@@ -435,7 +450,7 @@ func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *Ex
 
 	failingUnwaivedCount := 0
 	for _, v := range res.Violations {
-		if waiver := exceptions.MatchViolation(res.RepoName, v, now); waiver != nil {
+		if waiver := exceptions.matchViolationWithDate(res.RepoName, v, todayUTC); waiver != nil {
 			v.Waiver = waiver
 			if waiver.Status == model.WaiverStatusActive {
 				waived = append(waived, v)
@@ -447,7 +462,7 @@ func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *Ex
 		}
 
 		unwaived = append(unwaived, v)
-		if MeetsSeverityThreshold(v.Severity, canonicalThreshold) {
+		if SeverityRank(v.Severity) >= thresholdRank {
 			failingUnwaivedCount++
 		}
 	}
