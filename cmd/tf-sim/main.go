@@ -86,20 +86,20 @@ func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	rootCmd.SetErr(stderr)
 
 	rootCmd.AddCommand(
-		newVerifyCmd(stdout, stderr),
-		newEvalCmd(stdout, stderr),
-		newBacktestCmd(stdout, stderr),
-		newRemediateCmd(stdout, stderr),
-		newScrubCmd(stdout, stderr),
-		newPacksCmd(stdout, stderr),
-		newServeCmd(stdout, stderr),
+		newVerifyCmd(stdout),
+		newEvalCmd(stdout),
+		newBacktestCmd(stdout),
+		newRemediateCmd(stdout),
+		newScrubCmd(stdout),
+		newPacksCmd(stdout),
+		newServeCmd(stdout),
 		newVersionCmd(stdout),
 	)
 
 	return rootCmd
 }
 
-func newVerifyCmd(stdout, stderr io.Writer) *cobra.Command {
+func newVerifyCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths  []string
 		packNames    []string
@@ -159,7 +159,7 @@ func newVerifyCmd(stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
+func newEvalCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths    []string
 		packNames      []string
@@ -240,7 +240,7 @@ func newEvalCmd(stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
+func newBacktestCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths    []string
 		packNames      []string
@@ -320,7 +320,7 @@ func newBacktestCmd(stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
+func newRemediateCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths    []string
 		packNames      []string
@@ -416,7 +416,7 @@ func newRemediateCmd(stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-func newScrubCmd(stdout, _ io.Writer) *cobra.Command {
+func newScrubCmd(stdout io.Writer) *cobra.Command {
 	var (
 		planPath   string
 		outPath    string
@@ -506,7 +506,7 @@ func newScrubCmd(stdout, _ io.Writer) *cobra.Command {
 	return cmd
 }
 
-func newPacksCmd(stdout, _ io.Writer) *cobra.Command {
+func newPacksCmd(stdout io.Writer) *cobra.Command {
 	var format string
 
 	cmd := &cobra.Command{
@@ -548,7 +548,7 @@ func newPacksCmd(stdout, _ io.Writer) *cobra.Command {
 	return cmd
 }
 
-func newServeCmd(stdout, _ io.Writer) *cobra.Command {
+func newServeCmd(stdout io.Writer) *cobra.Command {
 	var (
 		addr         string
 		workspaceDir string

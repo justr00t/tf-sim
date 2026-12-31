@@ -2654,9 +2654,9 @@ func buildLargeSchemaTestServer(tb testing.TB) *Server {
 	providerSchemas := doc["provider_schemas"].(map[string]any)
 	awsProvider := providerSchemas["registry.terraform.io/hashicorp/aws"].(map[string]any)
 	awsResources := awsProvider["resource_schemas"].(map[string]any)
-	for i := 0; i < 120; i++ {
+	for i := range 120 {
 		attrs := make(map[string]any, 20)
-		for a := 0; a < 20; a++ {
+		for a := range 20 {
 			attrs[fmt.Sprintf("attribute_%02d", a)] = map[string]any{
 				"type":     "string",
 				"optional": true,
@@ -3509,11 +3509,11 @@ func TestServer_StaticAccessibilityStructure(t *testing.T) {
 	})
 
 	t.Run("HeadingOrderStartsAtH1", func(t *testing.T) {
-		h1Idx := strings.Index(html, `<h1 `)
-		if h1Idx == -1 {
+		before, _, ok := strings.Cut(html, `<h1 `)
+		if !ok {
 			t.Fatal("expected <h1> in index.html")
 		}
-		beforeH1 := html[:h1Idx]
+		beforeH1 := before
 		headingRe := regexp.MustCompile(`<h[1-6]\b`)
 		if matches := headingRe.FindAllString(beforeH1, -1); len(matches) > 0 {
 			t.Errorf("found headings before <h1>: %v", matches)

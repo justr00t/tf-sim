@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,7 +139,6 @@ type WorkspaceResponse struct {
 // UploadedFile represents a single file uploaded from the browser UI.
 type UploadedFile struct {
 	Name    string `json:"name"`
-	Repo    string `json:"repo,omitempty"`
 	Content string `json:"content"`
 }
 
@@ -300,12 +300,11 @@ type Server struct {
 	workspaceAbs string
 	boundAddr    string
 
-	parser    *parser.Parser
-	verifier  *verifier.Verifier
-	evaluator *engine.Evaluator
-	runner    backtestRunner
-	patcher   remediationPatcher
-	mux       *http.ServeMux
+	parser   *parser.Parser
+	verifier *verifier.Verifier
+	runner   backtestRunner
+	patcher  remediationPatcher
+	mux      *http.ServeMux
 
 	mu                  sync.RWMutex
 	activePolicyRel     string
@@ -349,10 +348,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.ReposDir = DefaultReposDir
 	}
 	if cfg.Workers <= 0 {
-		cfg.Workers = runtime.NumCPU()
-		if cfg.Workers < 1 {
-			cfg.Workers = 1
-		}
+		cfg.Workers = max(runtime.NumCPU(), 1)
 	}
 
 	wsAbs, err := filepath.Abs(filepath.Clean(cfg.WorkspaceDir))
@@ -383,7 +379,6 @@ func NewServer(cfg Config) (*Server, error) {
 		boundAddr:           cfg.Addr,
 		parser:              p,
 		verifier:            v,
-		evaluator:           eval,
 		runner:              runner,
 		patcher:             patcher,
 		mux:                 http.NewServeMux(),
@@ -550,7 +545,7 @@ func (w *gzipResponseWriter) Close() {
 }
 
 func acceptsGzip(acceptEncoding string) bool {
-	for _, part := range strings.Split(acceptEncoding, ",") {
+	for part := range strings.SplitSeq(acceptEncoding, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -563,7 +558,7 @@ func acceptsGzip(acceptEncoding string) bool {
 			return true
 		}
 		rejected := false
-		for _, param := range strings.Split(params, ";") {
+		for param := range strings.SplitSeq(params, ";") {
 			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
 			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
 				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q == 0 {
@@ -692,13 +687,6 @@ func (s *Server) isCustomUploaded() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.uploadDirAbs != ""
-}
-
-// ResolveWorkspacePath resolves relOrAbs against the server's configured WorkspaceDir
-// and verifies that the resolved path (including any existing symlinks) stays strictly inside WorkspaceDir.
-func (s *Server) ResolveWorkspacePath(relOrAbs string) (string, error) {
-	absPath, _, err := s.ResolveWorkspaceRel(relOrAbs)
-	return absPath, err
 }
 
 // ResolveWorkspaceRel resolves userPath against the active workspace root, returning both the absolute path
@@ -2439,9 +2427,7 @@ func (s *Server) loadCorpusSnapshots(ctx context.Context, corpusAbs string, appl
 func (s *Server) cloneSnapshotsWithSandboxRemediations(rawSnapshots []*model.PlanSnapshot) []*model.PlanSnapshot {
 	s.mu.RLock()
 	remediatedMap := make(map[string]*model.RemediationSpec, len(s.remediatedResources))
-	for k, v := range s.remediatedResources {
-		remediatedMap[k] = v
-	}
+	maps.Copy(remediatedMap, s.remediatedResources)
 	forceAll := s.forcedState == StateEnforceReady
 	s.mu.RUnlock()
 
@@ -2521,9 +2507,7 @@ func cloneMap(src map[string]any) map[string]any {
 	raw, err := json.Marshal(src)
 	if err != nil {
 		dst := make(map[string]any, len(src))
-		for k, v := range src {
-			dst[k] = v
-		}
+		maps.Copy(dst, src)
 		return dst
 	}
 	var dst map[string]any
@@ -2776,10 +2760,7 @@ func (s *Server) buildSnapshotRows(
 
 		totalRes := len(snap.ResourceChanges)
 		failedRes := len(violations)
-		passedRes := totalRes - failedRes
-		if passedRes < 0 {
-			passedRes = 0
-		}
+		passedRes := max(totalRes-failedRes, 0)
 
 		patchKey := patchKeyByRepo[snap.RepoName]
 		if patchKey == "" {
@@ -2814,7 +2795,7 @@ func (s *Server) discoverAvailablePolicies(policyDir string) []string {
 			names = append(names, e.Name())
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 

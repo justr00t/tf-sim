@@ -405,7 +405,7 @@ func TestRunBacktest_ConcurrencyStress(t *testing.T) {
 
 	var snapshots []*model.PlanSnapshot
 	repoNames := []string{"repo-1", "repo-2", "repo-3", "repo-4", "repo-5", "repo-6"}
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		repo := repoNames[i%len(repoNames)]
 		var rcs []model.ResourceChange
 		if i%2 == 0 {
@@ -423,7 +423,7 @@ func TestRunBacktest_ConcurrencyStress(t *testing.T) {
 	runner := NewRunner(WithConcurrency(4))
 
 	var firstJSON []byte
-	for run := 0; run < 5; run++ {
+	for run := range 5 {
 		report, err := runner.RunBacktest(ctx, []string{policyPath}, snapshots)
 		if err != nil {
 			t.Fatalf("run %d failed: %v", run, err)
@@ -1001,7 +1001,7 @@ deny contains violation if {
 
 	const numSnapshots = 5
 	snaps := make([]*model.PlanSnapshot, numSnapshots)
-	for i := 0; i < numSnapshots; i++ {
+	for i := range numSnapshots {
 		snaps[i] = &model.PlanSnapshot{
 			SnapshotID: fmt.Sprintf("snap-%d", i),
 			RepoName:   "repo-default",
@@ -1062,7 +1062,7 @@ deny contains violation if {
 	var buf strings.Builder
 	buf.WriteString(`{"exceptions":[`)
 	const numRules = 5000
-	for i := 0; i < numRules; i++ {
+	for i := range numRules {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
@@ -1082,9 +1082,9 @@ deny contains violation if {
 
 	// Build 50 plan snapshots with 35 resources each (1,750 violations total).
 	snapshots := make([]*model.PlanSnapshot, 50)
-	for p := 0; p < 50; p++ {
+	for p := range 50 {
 		rcs := make([]model.ResourceChange, 35)
-		for r := 0; r < 35; r++ {
+		for r := range 35 {
 			name := fmt.Sprintf("bucket_%d", r)
 			if r < 5 {
 				name = fmt.Sprintf("waived_%d", r)
@@ -1158,14 +1158,14 @@ func TestLoadSnapshotsFromDir_ConcurrentDeterministicOrdering(t *testing.T) {
 
 	// Create a mix of flat files and nested subdirectory files.
 	relPaths := make([]string, 0, 20)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		rel := fmt.Sprintf("flat_%02d.json", i)
 		relPaths = append(relPaths, rel)
 		if err := os.WriteFile(filepath.Join(tempDir, rel), planData, 0o600); err != nil {
 			t.Fatalf("write %s: %v", rel, err)
 		}
 	}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		subDir := filepath.Join(tempDir, fmt.Sprintf("nested_%02d", i), "env")
 		if err := os.MkdirAll(subDir, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", subDir, err)
@@ -1227,7 +1227,7 @@ func TestLoadSnapshotsFromDir_ConcurrencyLimitEnforced(t *testing.T) {
 	ctx := context.Background()
 	tempDir := t.TempDir()
 
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		p := filepath.Join(tempDir, fmt.Sprintf("plan_%02d.json", i))
 		if err := os.WriteFile(p, []byte(`{"resource_changes":[]}`), 0o600); err != nil {
 			t.Fatalf("write %s: %v", p, err)
@@ -1292,7 +1292,7 @@ func TestLoadSnapshotsFromDir_MidLoadParseErrorCancelsSiblings(t *testing.T) {
 	ctx := context.Background()
 	tempDir := t.TempDir()
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		p := filepath.Join(tempDir, fmt.Sprintf("plan_%02d.json", i))
 		if err := os.WriteFile(p, []byte(`{"resource_changes":[]}`), 0o600); err != nil {
 			t.Fatalf("write %s: %v", p, err)
@@ -1350,7 +1350,7 @@ func TestLoadSnapshotsFromDir_MidLoadParseErrorCancelsSiblings(t *testing.T) {
 func TestLoadSnapshotsFromDir_MidLoadContextCancellation(t *testing.T) {
 	tempDir := t.TempDir()
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		p := filepath.Join(tempDir, fmt.Sprintf("plan_%02d.json", i))
 		if err := os.WriteFile(p, []byte(`{"resource_changes":[]}`), 0o600); err != nil {
 			t.Fatalf("write %s: %v", p, err)
@@ -1395,7 +1395,7 @@ func BenchmarkLoadSnapshotsFromDir(b *testing.B) {
 	// Build a realistic ~300 KB plan JSON with 250 resource changes and write 50 plan files (~15 MB total).
 	var sb strings.Builder
 	sb.WriteString(`{"format_version":"1.2","terraform_version":"1.8.0","resource_changes":[`)
-	for i := 0; i < 250; i++ {
+	for i := range 250 {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
@@ -1405,7 +1405,7 @@ func BenchmarkLoadSnapshotsFromDir(b *testing.B) {
 	planBytes := []byte(sb.String())
 
 	const numPlans = 50
-	for i := 0; i < numPlans; i++ {
+	for i := range numPlans {
 		repoDir := filepath.Join(tempDir, fmt.Sprintf("repo_%02d", i))
 		if err := os.MkdirAll(repoDir, 0o755); err != nil {
 			b.Fatalf("mkdir %s: %v", repoDir, err)

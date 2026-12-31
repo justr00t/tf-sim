@@ -1,13 +1,14 @@
 package policy
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/justr00t/tf-sim/internal/model"
@@ -139,8 +140,8 @@ func LoadPolicies(paths []string, packs []string) ([]model.PolicyContent, error)
 		return nil, fmt.Errorf("no .rego policy files loaded")
 	}
 
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Path < result[j].Path
+	slices.SortFunc(result, func(a, b model.PolicyContent) int {
+		return cmp.Compare(a.Path, b.Path)
 	})
 
 	return result, nil
@@ -149,7 +150,7 @@ func LoadPolicies(paths []string, packs []string) ([]model.PolicyContent, error)
 func resolvePackNames(rawPacks []string) ([]string, error) {
 	packSet := make(map[string]bool)
 	for _, entry := range rawPacks {
-		for _, part := range strings.Split(entry, ",") {
+		for part := range strings.SplitSeq(entry, ",") {
 			name := strings.ToLower(strings.TrimSpace(part))
 			if name == "" {
 				continue
@@ -171,7 +172,7 @@ func resolvePackNames(rawPacks []string) ([]string, error) {
 	for name := range packSet {
 		out = append(out, name)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -187,7 +188,7 @@ func loadEmbeddedPack(packName string) ([]model.PolicyContent, error) {
 			fileNames = append(fileNames, e.Name())
 		}
 	}
-	sort.Strings(fileNames)
+	slices.Sort(fileNames)
 
 	if len(fileNames) == 0 {
 		return nil, fmt.Errorf("embedded policy pack %q contains no .rego files", packName)
@@ -269,7 +270,7 @@ func loadFilesystemPath(rawPath string) ([]model.PolicyContent, error) {
 		return nil, fmt.Errorf("policy directory %q contains no .rego files", rawPath)
 	}
 
-	sort.Strings(regoPaths)
+	slices.Sort(regoPaths)
 
 	loaded := make([]model.PolicyContent, 0, len(regoPaths))
 	for _, p := range regoPaths {
