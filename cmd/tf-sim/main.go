@@ -168,6 +168,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 		format         string
 		includeNoOp    bool
 		failOnSeverity string
+		failOnWarn     bool
 		exceptionsPath string
 	)
 
@@ -207,6 +208,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 			ev := engine.NewEvaluator(
 				engine.WithFailOnSeverity(threshold),
+				engine.WithFailOnWarn(failOnWarn),
 				engine.WithExceptions(excSet),
 			)
 			res, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
@@ -234,6 +236,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans")
 	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
+	cmd.Flags().BoolVar(&failOnWarn, "fail-on-warn", false, "Treat unwaived warnings from Rego warn rules as evaluation failures (exit code 1)")
 	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
 	_ = cmd.MarkFlagRequired("plan")
 
@@ -249,6 +252,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 		format         string
 		includeNoOp    bool
 		failOnSeverity string
+		failOnWarn     bool
 		exceptionsPath string
 	)
 
@@ -277,6 +281,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 			opts := []backtest.Option{
 				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(includeNoOp))),
 				backtest.WithFailOnSeverity(threshold),
+				backtest.WithFailOnWarn(failOnWarn),
 				backtest.WithExceptions(excSet),
 			}
 			if concurrency > 0 {
@@ -314,6 +319,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when loading historical plans")
 	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to count a plan as blocked and fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
+	cmd.Flags().BoolVar(&failOnWarn, "fail-on-warn", false, "Count plans with unwaived warnings as blocked and fail with exit code 1")
 	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
 	_ = cmd.MarkFlagRequired("plans-dir")
 

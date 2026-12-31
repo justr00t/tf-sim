@@ -41,6 +41,7 @@ type Evaluator struct {
 	cache          map[string][]preparedEntrypoint
 	order          []string
 	failOnSeverity string
+	failOnWarn     bool
 	exceptions     *policy.ExceptionSet
 	nowFn          func() time.Time
 	compileHook    func()
@@ -54,6 +55,13 @@ type Option func(*Evaluator)
 func WithFailOnSeverity(threshold string) Option {
 	return func(e *Evaluator) {
 		e.failOnSeverity = threshold
+	}
+}
+
+// WithFailOnWarn configures whether unwaived warnings from Rego `warn` rules set EvalResult.Passed = false.
+func WithFailOnWarn(failOnWarn bool) Option {
+	return func(e *Evaluator) {
+		e.failOnWarn = failOnWarn
 	}
 }
 
@@ -221,6 +229,7 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 	}
 
 	violations := make([]model.PolicyViolation, 0)
+	var warnings []model.PolicyViolation
 
 	if len(preparedQueries) > 0 {
 		parsedInput, err := ast.InterfaceToValue(input)
@@ -239,6 +248,7 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 				return nil, fmt.Errorf("evaluate query for %s.%s: %w", pe.pkg, pe.entrypoint, err)
 			}
 
+			isWarn := pe.entrypoint == "warn"
 			for _, res := range rs {
 				for _, expr := range res.Expressions {
 					if expr.Value == nil {
@@ -248,13 +258,27 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 						for _, item := range slice {
 							v, ok := unmarshalViolation(item)
 							if ok {
-								violations = append(violations, v)
+								if isWarn {
+									if strings.TrimSpace(v.Severity) == "" {
+										v.Severity = "WARNING"
+									}
+									warnings = append(warnings, v)
+								} else {
+									violations = append(violations, v)
+								}
 							}
 						}
 					} else if itemMap, ok := expr.Value.(map[string]any); ok {
 						v, ok := unmarshalViolation(itemMap)
 						if ok {
-							violations = append(violations, v)
+							if isWarn {
+								if strings.TrimSpace(v.Severity) == "" {
+									v.Severity = "WARNING"
+								}
+								warnings = append(warnings, v)
+							} else {
+								violations = append(violations, v)
+							}
 						}
 					}
 				}
@@ -269,6 +293,15 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 			cmp.Compare(a.RuleID, b.RuleID),
 		)
 	})
+	if len(warnings) > 0 {
+		slices.SortFunc(warnings, func(a, b model.PolicyViolation) int {
+			return cmp.Or(
+				cmp.Compare(a.ResourceAddress, b.ResourceAddress),
+				cmp.Compare(a.RuleID, b.RuleID),
+				cmp.Compare(a.Message, b.Message),
+			)
+		})
+	}
 
 	nowFn := e.nowFn
 	if nowFn == nil {
@@ -278,10 +311,11 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 		SnapshotID:     snapshot.SnapshotID,
 		RepoName:       snapshot.RepoName,
 		TotalResources: len(snapshot.ResourceChanges),
-		Passed:         len(violations) == 0,
+		Passed:         len(violations) == 0 && (!e.failOnWarn || len(warnings) == 0),
 		Violations:     violations,
+		Warnings:       warnings,
 	}
-	return policy.ApplyEvalGovernance(rawRes, e.failOnSeverity, e.exceptions, nowFn().UTC())
+	return policy.ApplyEvalGovernanceWithOptions(rawRes, e.failOnSeverity, e.failOnWarn, e.exceptions, nowFn().UTC())
 }
 
 func (e *Evaluator) lookupCache(cacheKey string) ([]preparedEntrypoint, bool) {
@@ -397,7 +431,7 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 		})
 	}
 
-	packages := make(map[string]map[string]bool) // pkgName -> set of entrypoint rule heads ("deny", "violation")
+	packages := make(map[string]map[string]bool) // pkgName -> set of entrypoint rule heads ("deny", "violation", "warn")
 	parsedModules := make(map[string]*ast.Module, len(rawFiles))
 	for _, rf := range rawFiles {
 		if err := ctx.Err(); err != nil {
@@ -419,7 +453,7 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 			}
 			for _, r := range mod.Rules {
 				ruleHead := r.Head.Name.String()
-				if ruleHead == "deny" || ruleHead == "violation" {
+				if ruleHead == "deny" || ruleHead == "violation" || ruleHead == "warn" {
 					packages[pkgName][ruleHead] = true
 				}
 			}

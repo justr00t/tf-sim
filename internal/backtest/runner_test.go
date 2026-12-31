@@ -1438,3 +1438,119 @@ func BenchmarkLoadSnapshotsFromDir(b *testing.B) {
 		})
 	}
 }
+
+func TestRunner_WarnEntrypointAndFailOnWarn(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	policies := []model.PolicyContent{{
+		Path: "mixed_warn.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.name == "blocked"
+	v := {
+		"rule_id": "BT-DENY-001",
+		"severity": "HIGH",
+		"message": "Blocking rule",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+warn contains w if {
+	some rc in input.resource_changes
+	rc.name == "advisory"
+	w := {
+		"rule_id": "BT-WARN-001",
+		"severity": "LOW",
+		"message": "Advisory warning",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}}
+
+	makeSnap := func(id, repo, resName string) *model.PlanSnapshot {
+		return &model.PlanSnapshot{
+			SnapshotID:   id,
+			RepoName:     repo,
+			TerraformVer: "1.9.0",
+			ResourceChanges: []model.ResourceChange{{
+				Address:      "aws_s3_bucket." + resName,
+				Type:         "aws_s3_bucket",
+				Name:         resName,
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After:        map[string]any{"bucket": resName},
+			}},
+		}
+	}
+
+	snapshots := []*model.PlanSnapshot{
+		makeSnap("s1", "repo-blocked", "blocked"),
+		makeSnap("s2", "repo-warned", "advisory"),
+		makeSnap("s3", "repo-clean", "clean"),
+	}
+
+	// 1. Default backtest: only repo-blocked is blocked; repo-warned has warnings without inflating BlockedPlansCount.
+	rDefault := NewRunner()
+	repDefault, err := rDefault.RunBacktestContents(ctx, policies, snapshots)
+	if err != nil {
+		t.Fatalf("RunBacktestContents(default) failed: %v", err)
+	}
+	if repDefault.BlockedPlansCount != 1 || repDefault.ImpactedReposCount != 1 {
+		t.Errorf("expected BlockedPlansCount=1, ImpactedReposCount=1, got %d, %d", repDefault.BlockedPlansCount, repDefault.ImpactedReposCount)
+	}
+	if repDefault.TotalWarnings != 1 || repDefault.WarnedPlansCount != 1 {
+		t.Errorf("expected TotalWarnings=1, WarnedPlansCount=1, got %d, %d", repDefault.TotalWarnings, repDefault.WarnedPlansCount)
+	}
+	if repDefault.FailOnWarn {
+		t.Errorf("expected FailOnWarn=false by default")
+	}
+
+	// 2. WithFailOnWarn(true): repo-warned is also counted as blocked.
+	rFailWarn := NewRunner(WithFailOnWarn(true))
+	repFailWarn, err := rFailWarn.RunBacktestContents(ctx, policies, snapshots)
+	if err != nil {
+		t.Fatalf("RunBacktestContents(failOnWarn) failed: %v", err)
+	}
+	if repFailWarn.BlockedPlansCount != 2 || repFailWarn.ImpactedReposCount != 2 {
+		t.Errorf("expected BlockedPlansCount=2, ImpactedReposCount=2 with FailOnWarn, got %d, %d", repFailWarn.BlockedPlansCount, repFailWarn.ImpactedReposCount)
+	}
+	if !repFailWarn.FailOnWarn {
+		t.Errorf("expected FailOnWarn=true")
+	}
+
+	// 3. Active waiver suppresses warning and prevents blocking under WithFailOnWarn(true).
+	excSet, err := policy.ParseExceptionsBytes([]byte(`
+exceptions:
+  - rule_id: "BT-WARN-001"
+    resource_address: "aws_s3_bucket.advisory"
+    repo: "repo-warned"
+    reason: "Waived advisory"
+    expires: "2027-01-01"
+`), "waivers.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptions failed: %v", err)
+	}
+	rWaived := NewRunner(
+		WithFailOnWarn(true),
+		WithExceptions(excSet),
+		WithNowFunc(func() time.Time { return time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) }),
+	)
+	repWaived, err := rWaived.RunBacktestContents(ctx, policies, snapshots)
+	if err != nil {
+		t.Fatalf("RunBacktestContents(waived) failed: %v", err)
+	}
+	if repWaived.BlockedPlansCount != 1 || repWaived.TotalWarnings != 0 || repWaived.WaivedWarningsCount != 1 {
+		t.Errorf("expected BlockedPlansCount=1, TotalWarnings=0, WaivedWarningsCount=1, got %d, %d, %d",
+			repWaived.BlockedPlansCount, repWaived.TotalWarnings, repWaived.WaivedWarningsCount)
+	}
+}

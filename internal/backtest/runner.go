@@ -29,6 +29,7 @@ type Runner struct {
 	parser           model.PlanParser
 	concurrency      int
 	failOnSeverity   string
+	failOnWarn       bool
 	exceptions       *policy.ExceptionSet
 	nowFn            func() time.Time
 }
@@ -72,6 +73,13 @@ func WithFailOnSeverity(threshold string) Option {
 	}
 }
 
+// WithFailOnWarn configures whether unwaived warnings from Rego `warn` rules mark a plan as blocked in BlastRadiusReport.
+func WithFailOnWarn(failOnWarn bool) Option {
+	return func(r *Runner) {
+		r.failOnWarn = failOnWarn
+	}
+}
+
 // WithExceptions configures scoped policy waivers applied across all backtested snapshots.
 func WithExceptions(exceptions *policy.ExceptionSet) Option {
 	return func(r *Runner) {
@@ -109,6 +117,7 @@ func NewRunner(opts ...Option) *Runner {
 	if r.evaluator == nil {
 		r.evaluator = engine.NewEvaluator(
 			engine.WithFailOnSeverity(r.failOnSeverity),
+			engine.WithFailOnWarn(r.failOnWarn),
 			engine.WithExceptions(r.exceptions),
 			engine.WithNowFunc(r.nowFn),
 		)
@@ -239,6 +248,7 @@ func (r *Runner) runBacktestWithEvalFn(
 	if canonicalThreshold != model.SeverityLow {
 		report.FailOnSeverity = canonicalThreshold
 	}
+	report.FailOnWarn = r.failOnWarn
 
 	if len(snapshots) == 0 {
 		return report, nil
@@ -273,7 +283,7 @@ func (r *Runner) runBacktestWithEvalFn(
 				return fmt.Errorf("evaluating plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
 			}
 			if !r.defaultEvaluator {
-				res, err = policy.ApplyEvalGovernance(res, canonicalThreshold, r.exceptions, evalNow)
+				res, err = policy.ApplyEvalGovernanceWithOptions(res, canonicalThreshold, r.failOnWarn, r.exceptions, evalNow)
 				if err != nil {
 					return fmt.Errorf("applying governance to plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
 				}
@@ -292,8 +302,11 @@ func (r *Runner) runBacktestWithEvalFn(
 		repoName          string
 		totalPlansTested  int
 		blockedPlansCount int
+		warnedPlansCount  int
 		violations        []model.PolicyViolation
+		warnings          []model.PolicyViolation
 		waivedViolations  []model.PolicyViolation
+		waivedWarnings    []model.PolicyViolation
 	}
 
 	repoMap := make(map[string]*repoAccumulator)
@@ -301,16 +314,24 @@ func (r *Runner) runBacktestWithEvalFn(
 
 	totalResources := 0
 	totalViolations := 0
+	totalWarnings := 0
 	waivedViolationsCount := 0
+	waivedWarningsCount := 0
 	blockedPlansCount := 0
+	warnedPlansCount := 0
 
 	for i, snap := range snapshots {
 		res := results[i]
 		totalResources += len(snap.ResourceChanges)
 		totalViolations += len(res.Violations)
+		totalWarnings += len(res.Warnings)
 		waivedViolationsCount += len(res.WaivedViolations)
+		waivedWarningsCount += len(res.WaivedWarnings)
 		if !res.Passed {
 			blockedPlansCount++
+		}
+		if len(res.Warnings) > 0 {
+			warnedPlansCount++
 		}
 
 		// Provider lookup
@@ -337,8 +358,13 @@ func (r *Runner) runBacktestWithEvalFn(
 		if !res.Passed {
 			acc.blockedPlansCount++
 		}
+		if len(res.Warnings) > 0 {
+			acc.warnedPlansCount++
+		}
 		acc.violations = append(acc.violations, res.Violations...)
+		acc.warnings = append(acc.warnings, res.Warnings...)
 		acc.waivedViolations = append(acc.waivedViolations, res.WaivedViolations...)
+		acc.waivedWarnings = append(acc.waivedWarnings, res.WaivedWarnings...)
 	}
 
 	// Deterministic sorting of violations and repo impacts
@@ -349,24 +375,37 @@ func (r *Runner) runBacktestWithEvalFn(
 		if acc.blockedPlansCount > 0 {
 			impactedReposCount++
 		}
-		// Sort Violations: ResourceAddress ASC, RuleID ASC, Message ASC
+		// Sort Violations and Warnings: ResourceAddress ASC, RuleID ASC, Message ASC
 		sortViolationsDeterministic(acc.violations)
+		sortViolationsDeterministic(acc.warnings)
 		sortViolationsDeterministic(acc.waivedViolations)
+		sortViolationsDeterministic(acc.waivedWarnings)
 
 		vList := acc.violations
 		if vList == nil {
 			vList = make([]model.PolicyViolation, 0)
 		}
+		var wList []model.PolicyViolation
+		if len(acc.warnings) > 0 {
+			wList = acc.warnings
+		}
 		var waivedList []model.PolicyViolation
 		if len(acc.waivedViolations) > 0 {
 			waivedList = acc.waivedViolations
+		}
+		var waivedWarnList []model.PolicyViolation
+		if len(acc.waivedWarnings) > 0 {
+			waivedWarnList = acc.waivedWarnings
 		}
 		repoImpacts = append(repoImpacts, model.RepoImpact{
 			RepoName:          acc.repoName,
 			TotalPlansTested:  acc.totalPlansTested,
 			BlockedPlansCount: acc.blockedPlansCount,
+			WarnedPlansCount:  acc.warnedPlansCount,
 			Violations:        vList,
+			Warnings:          wList,
 			WaivedViolations:  waivedList,
+			WaivedWarnings:    waivedWarnList,
 		})
 	}
 
@@ -379,9 +418,12 @@ func (r *Runner) runBacktestWithEvalFn(
 	report.ImpactedReposCount = impactedReposCount
 	report.TotalPlansAnalyzed = len(snapshots)
 	report.BlockedPlansCount = blockedPlansCount
+	report.WarnedPlansCount = warnedPlansCount
 	report.TotalResources = totalResources
 	report.TotalViolations = totalViolations
+	report.TotalWarnings = totalWarnings
 	report.WaivedViolationsCount = waivedViolationsCount
+	report.WaivedWarningsCount = waivedWarningsCount
 	report.BreakdownByProvider = breakdownByProvider
 	report.RepoImpacts = repoImpacts
 

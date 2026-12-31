@@ -1528,3 +1528,258 @@ func TestFormatMarkdown_WaiverReasonInjectionEscaped(t *testing.T) {
 		t.Errorf("expected HTML/comment tags to be escaped in BlastRadius Markdown, got:\n%s", repMd)
 	}
 }
+
+func TestFormatEvalResult_WarningsAllFormats(t *testing.T) {
+	t.Parallel()
+
+	// 1. Backward compatibility: zero warnings omits warning JSON fields completely.
+	noWarnRes := &model.EvalResult{
+		SnapshotID:     "snap-no-warn",
+		RepoName:       "payments-aws",
+		TotalResources: 1,
+		Passed:         true,
+		Violations:     []model.PolicyViolation{},
+	}
+	noWarnJSON, err := report.FormatEvalResult(noWarnRes, report.FormatJSON)
+	if err != nil {
+		t.Fatalf("FormatEvalResult(noWarn JSON) failed: %v", err)
+	}
+	for _, omitted := range []string{`"warnings"`, `"waived_warnings"`, `"fail_on_warn"`} {
+		if strings.Contains(noWarnJSON, omitted) {
+			t.Errorf("expected %s to be omitted when empty/false, got:\n%s", omitted, noWarnJSON)
+		}
+	}
+
+	// 2. Mixed violations, warnings (including HIGH severity to prove SARIF still maps to "warning"), and waived warnings.
+	mixedRes := &model.EvalResult{
+		SnapshotID:     "snap-mixed",
+		RepoName:       "payments-aws",
+		TotalResources: 3,
+		Passed:         false,
+		FailOnWarn:     true,
+		Violations: []model.PolicyViolation{
+			{
+				RuleID:          "DENY-001",
+				Severity:        model.SeverityHigh,
+				Message:         "Blocking encryption violation",
+				ResourceAddress: "aws_s3_bucket.blocked",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "blocked",
+			},
+		},
+		Warnings: []model.PolicyViolation{
+			{
+				RuleID:          "WARN-001",
+				Severity:        model.SeverityHigh,
+				Message:         "Advisory deprecation warning",
+				ResourceAddress: "aws_s3_bucket.warned",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "warned",
+			},
+		},
+		WaivedWarnings: []model.PolicyViolation{
+			{
+				RuleID:          "WARN-002",
+				Severity:        model.SeverityLow,
+				Message:         "Waived tagging warning",
+				ResourceAddress: "aws_s3_bucket.waived_warn",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "waived_warn",
+				Waiver: &model.WaiverInfo{
+					Status:  model.WaiverStatusActive,
+					RuleID:  "WARN-002",
+					Reason:  "Legacy bucket",
+					Expires: "2027-01-01",
+				},
+			},
+		},
+	}
+
+	// Table
+	tbl, err := report.FormatEvalResult(mixedRes, report.FormatTable)
+	if err != nil {
+		t.Fatalf("FormatEvalResult(table) failed: %v", err)
+	}
+	for _, want := range []string{"Fail-On-Warn:    enabled", "Warnings:        1", "Waived Warnings: 1", "Warnings:", "WARN-001", "Waived Warnings:", "WARN-002"} {
+		if !strings.Contains(tbl, want) {
+			t.Errorf("expected %q in Eval table output, got:\n%s", want, tbl)
+		}
+	}
+
+	// Markdown
+	md, err := report.FormatEvalResult(mixedRes, report.FormatMarkdown)
+	if err != nil {
+		t.Fatalf("FormatEvalResult(markdown) failed: %v", err)
+	}
+	for _, want := range []string{"- **Fail-On Warn:** `enabled`", "- **Total Warnings:** 1", "- **Waived Warnings:** 1", "### Violations", "### Warnings", "WARN-001", "### Waived Warnings", "WARN-002"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("expected %q in Eval markdown output, got:\n%s", want, md)
+		}
+	}
+
+	// JSON
+	js, err := report.FormatEvalResult(mixedRes, report.FormatJSON)
+	if err != nil {
+		t.Fatalf("FormatEvalResult(json) failed: %v", err)
+	}
+	for _, want := range []string{`"fail_on_warn": true`, `"warnings"`, `"waived_warnings"`, `"WARN-001"`, `"WARN-002"`} {
+		if !strings.Contains(js, want) {
+			t.Errorf("expected %q in Eval JSON output, got:\n%s", want, js)
+		}
+	}
+
+	// SARIF
+	sarifStr, err := report.FormatEvalResult(mixedRes, report.FormatSARIF)
+	if err != nil {
+		t.Fatalf("FormatEvalResult(sarif) failed: %v", err)
+	}
+	var sarifDoc struct {
+		Runs []struct {
+			Results []struct {
+				RuleID       string `json:"ruleId"`
+				Level        string `json:"level"`
+				Suppressions []any  `json:"suppressions"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal([]byte(sarifStr), &sarifDoc); err != nil {
+		t.Fatalf("unmarshal SARIF: %v", err)
+	}
+	if len(sarifDoc.Runs) != 1 || len(sarifDoc.Runs[0].Results) != 3 {
+		t.Fatalf("expected 3 SARIF results, got %+v", sarifDoc)
+	}
+	levels := map[string]string{}
+	suppressed := map[string]bool{}
+	for _, r := range sarifDoc.Runs[0].Results {
+		levels[r.RuleID] = r.Level
+		suppressed[r.RuleID] = len(r.Suppressions) > 0
+	}
+	if levels["DENY-001"] != "error" {
+		t.Errorf("expected DENY-001 SARIF level 'error', got %q", levels["DENY-001"])
+	}
+	if levels["WARN-001"] != "warning" {
+		t.Errorf("expected WARN-001 SARIF level 'warning', got %q", levels["WARN-001"])
+	}
+	if levels["WARN-002"] != "warning" || !suppressed["WARN-002"] {
+		t.Errorf("expected WARN-002 SARIF level 'warning' with suppression, got level=%q suppressed=%v", levels["WARN-002"], suppressed["WARN-002"])
+	}
+}
+
+func TestFormatBlastRadiusReport_WarningsAllFormats(t *testing.T) {
+	t.Parallel()
+
+	// 1. Backward compatibility: zero warnings omits warning JSON fields completely.
+	noWarnRep := &model.BlastRadiusReport{
+		PolicyPath:          "policies/deny.rego",
+		TotalReposAnalyzed:  1,
+		TotalPlansAnalyzed:  1,
+		TotalResources:      1,
+		BreakdownByProvider: map[string]int{},
+		RepoImpacts: []model.RepoImpact{
+			{RepoName: "repo-a", TotalPlansTested: 1, Violations: []model.PolicyViolation{}},
+		},
+	}
+	noWarnJSON, err := report.FormatBlastRadiusReport(noWarnRep, report.FormatJSON)
+	if err != nil {
+		t.Fatalf("FormatBlastRadiusReport(noWarn JSON) failed: %v", err)
+	}
+	for _, omitted := range []string{`"total_warnings"`, `"warned_plans_count"`, `"waived_warnings_count"`, `"fail_on_warn"`, `"warnings"`, `"waived_warnings"`} {
+		if strings.Contains(noWarnJSON, omitted) {
+			t.Errorf("expected %s to be omitted when empty/false, got:\n%s", omitted, noWarnJSON)
+		}
+	}
+
+	// 2. Report with warnings and waived warnings.
+	rep := &model.BlastRadiusReport{
+		PolicyPath:          "policies/mixed.rego",
+		TotalReposAnalyzed:  1,
+		ImpactedReposCount:  0,
+		TotalPlansAnalyzed:  1,
+		BlockedPlansCount:   0,
+		WarnedPlansCount:    1,
+		TotalResources:      2,
+		TotalViolations:     0,
+		TotalWarnings:       1,
+		WaivedWarningsCount: 1,
+		BreakdownByProvider: map[string]int{},
+		RepoImpacts: []model.RepoImpact{
+			{
+				RepoName:         "repo-warn",
+				TotalPlansTested: 1,
+				WarnedPlansCount: 1,
+				Violations:       []model.PolicyViolation{},
+				Warnings: []model.PolicyViolation{
+					{
+						RuleID:          "BT-WARN-001",
+						Severity:        model.SeverityLow,
+						Message:         "Advisory warning in backtest",
+						ResourceAddress: "aws_s3_bucket.w1",
+						ResourceType:    "aws_s3_bucket",
+						ResourceName:    "w1",
+					},
+				},
+				WaivedWarnings: []model.PolicyViolation{
+					{
+						RuleID:          "BT-WARN-002",
+						Severity:        model.SeverityMedium,
+						Message:         "Waived warning in backtest",
+						ResourceAddress: "aws_s3_bucket.w2",
+						ResourceType:    "aws_s3_bucket",
+						ResourceName:    "w2",
+						Waiver: &model.WaiverInfo{
+							Status:  model.WaiverStatusActive,
+							RuleID:  "BT-WARN-002",
+							Reason:  "Approved",
+							Expires: "2027-01-01",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	tbl, err := report.FormatBlastRadiusReport(rep, report.FormatTable)
+	if err != nil {
+		t.Fatalf("FormatBlastRadiusReport(table) failed: %v", err)
+	}
+	for _, want := range []string{"Warned Plans:       1", "Total Warnings:     1", "Waived Warnings:    1", "WARNINGS", "--- Detailed Warnings by Repository ---", "BT-WARN-001", "--- Waived Warnings by Repository ---", "BT-WARN-002"} {
+		if !strings.Contains(tbl, want) {
+			t.Errorf("expected %q in BlastRadius table output, got:\n%s", want, tbl)
+		}
+	}
+
+	md, err := report.FormatBlastRadiusReport(rep, report.FormatMarkdown)
+	if err != nil {
+		t.Fatalf("FormatBlastRadiusReport(markdown) failed: %v", err)
+	}
+	for _, want := range []string{"| Warned Plans | 1 |", "| Total Policy Warnings | 1 |", "| Waived Policy Warnings | 1 |", "| Warnings | Status |", "## Advisory Warnings", "BT-WARN-001", "## Waived Warnings", "BT-WARN-002"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("expected %q in BlastRadius markdown output, got:\n%s", want, md)
+		}
+	}
+
+	sarifStr, err := report.FormatBlastRadiusReport(rep, report.FormatSARIF)
+	if err != nil {
+		t.Fatalf("FormatBlastRadiusReport(sarif) failed: %v", err)
+	}
+	var sarifDoc struct {
+		Runs []struct {
+			Results []struct {
+				RuleID       string `json:"ruleId"`
+				Level        string `json:"level"`
+				Suppressions []any  `json:"suppressions"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal([]byte(sarifStr), &sarifDoc); err != nil {
+		t.Fatalf("unmarshal BlastRadius SARIF: %v", err)
+	}
+	if len(sarifDoc.Runs) != 1 || len(sarifDoc.Runs[0].Results) != 2 {
+		t.Fatalf("expected 2 SARIF results, got %+v", sarifDoc)
+	}
+	for _, r := range sarifDoc.Runs[0].Results {
+		if r.Level != "warning" {
+			t.Errorf("expected SARIF level 'warning' for %s, got %q", r.RuleID, r.Level)
+		}
+	}
+}
