@@ -402,15 +402,22 @@ func sortViolationsDeterministic(violations []model.PolicyViolation) {
 	})
 }
 
-// LoadSnapshotsFromDir recursively walks dirPath, discovers all .json files in alphabetical order,
+// LoadSnapshotsFromDir recursively walks dirPath, discovers all regular .json files in alphabetical order
+// (skipping symlinks and non-regular files, and rejecting symlinked root directories),
 // parses each into a PlanSnapshot, and infers repoName from directory or filename stems.
 func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*model.PlanSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(dirPath)
+	if dirPath != "" {
+		dirPath = filepath.Clean(dirPath)
+	}
+	fi, err := os.Lstat(dirPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat directory %q: %w", dirPath, err)
+	}
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return nil, fmt.Errorf("plans directory %q is a symlink", dirPath)
 	}
 	if !fi.IsDir() {
 		return nil, fmt.Errorf("path %q is not a directory", dirPath)
@@ -424,7 +431,10 @@ func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*m
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if !d.IsDir() && strings.EqualFold(filepath.Ext(path), ".json") {
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return nil
+		}
+		if d.Type().IsRegular() && strings.EqualFold(filepath.Ext(path), ".json") {
 			jsonPaths = append(jsonPaths, path)
 		}
 		return nil
@@ -443,6 +453,13 @@ func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*m
 	for _, path := range jsonPaths {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		lfi, err := os.Lstat(path)
+		if err != nil {
+			return nil, fmt.Errorf("stat plan file %s: %w", path, err)
+		}
+		if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !lfi.Mode().IsRegular() {
+			continue
 		}
 		rel, err := filepath.Rel(dirPath, path)
 		if err != nil {
