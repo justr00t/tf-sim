@@ -604,6 +604,116 @@
     applyCardBadge(provGcpBadge, 'google', '');
   }
 
+  function renderVerdictAndTelemetry(opts) {
+    const stateName = opts.stateName || 'violations-detected';
+    const isEmpty = stateName === 'empty';
+    const policyFile = opts.activePolicyFile || 'storage_encryption.rego';
+    const totalRepos = opts.totalRepos !== undefined ? opts.totalRepos : 0;
+    const blockedRepos = opts.blockedRepos !== undefined ? opts.blockedRepos : 0;
+    const totalRes = opts.totalRes !== undefined ? opts.totalRes : 0;
+    const totalViolations = opts.totalViolations !== undefined ? opts.totalViolations : 0;
+    const diags = Array.isArray(opts.diagnostics) ? opts.diagnostics : [];
+    const patchCount = opts.patchCount !== undefined ? opts.patchCount : 0;
+    const skippedCount = opts.skippedCount !== undefined ? opts.skippedCount : 0;
+
+    const stamp = document.getElementById('verdict-stamp');
+    const astPill = document.getElementById('verdict-ast-pill');
+    const title = document.getElementById('verdict-title');
+    const desc = document.getElementById('verdict-desc');
+    const verdictUploadBtn = document.getElementById('btn-verdict-open-loader');
+
+    if (verdictUploadBtn) {
+      verdictUploadBtn.hidden = !isEmpty;
+    }
+
+    if (isEmpty) {
+      if (stamp) {
+        stamp.className = 'badge-stamp stamp-warn';
+        stamp.textContent = '[IDLE] NO CORPUS LOADED';
+      }
+      if (astPill) astPill.textContent = 'AST & Schema Check: IDLE (0 Loaded)';
+      if (title) {
+        title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded';
+      }
+      if (desc) {
+        desc.textContent = 'No Terraform plan snapshots or Rego policies are currently loaded. Upload your own plan.json and .rego files from the browser, configure local workspace paths, or load the 3-cloud sample corpus.';
+      }
+      document.getElementById('metric-repos').textContent = '0 / 0';
+      document.getElementById('metric-repos-sub').textContent = '0.0% corpus blast radius';
+      document.getElementById('metric-violations').textContent = '0';
+      document.getElementById('metric-violations-sub').textContent = '0 resources evaluated';
+      document.getElementById('metric-schema').textContent = '0 Errors';
+      document.getElementById('metric-schema-sub').textContent = '0 resource types verified';
+      document.getElementById('metric-patches').textContent = '0 .patch';
+      document.getElementById('metric-patches-sub').textContent = 'Upload .tf files for auto-fix';
+      return;
+    }
+
+    if (stateName === 'fail-open-caught') {
+      const firstLine = (diags[0] && diags[0].line) ? diags[0].line : 14;
+      const firstAttr = (diags[0] && diags[0].attribute_path) ? diags[0].attribute_path : 'https_only_enabled';
+      if (stamp) {
+        stamp.className = 'badge-stamp stamp-blocked';
+        stamp.textContent = '[FAIL-OPEN CAUGHT] SCHEMA TYPO AT LINE ' + firstLine;
+      }
+      if (astPill) astPill.textContent = 'AST & Schema Check: INVALID (' + diags.length + ' Error' + (diags.length === 1 ? '' : 's') + ')';
+      if (title) {
+        title.innerHTML = 'Silent Fail-Open Blocked: <em>' + escapeHtml(policyFile) + '</em> queries non-existent attribute <code>' + escapeHtml(firstAttr) + '</code>';
+      }
+      if (desc) {
+        desc.textContent = 'Standard OPA evaluation returned 0 violations (false pass) because undefined schema paths evaluate to false. tf-sim verify halted promotion.';
+      }
+      document.getElementById('metric-repos').textContent = '0 / ' + totalRepos;
+      document.getElementById('metric-repos-sub').textContent = 'False-pass prevented by AST check';
+      document.getElementById('metric-violations').textContent = '0 (False)';
+      document.getElementById('metric-schema').textContent = diags.length + ' Error' + (diags.length === 1 ? '' : 's');
+      document.getElementById('metric-schema-sub').textContent = 'Undefined provider schema path';
+      document.getElementById('metric-patches').textContent = patchCount + ' .patch';
+    } else if (stateName === 'enforce-ready') {
+      if (stamp) {
+        stamp.className = 'badge-stamp stamp-pass';
+        stamp.textContent = '[SAFE TO ENFORCE] ZERO BLAST RADIUS';
+      }
+      if (astPill) astPill.textContent = 'AST & Schema Check: VALID (0 Typos)';
+      if (title) {
+        title.innerHTML = 'Enforce Readiness: <em>0 of ' + totalRepos + ' repositories</em> blocked; safe to promote <span>' + escapeHtml(policyFile) + '</span> to CI/CD deny';
+      }
+      if (desc) {
+        desc.textContent = 'Evaluation across ' + totalRepos + ' repository plan' + (totalRepos === 1 ? '' : 's') + ' (' + totalRes + ' resources) confirmed 0 policy violations.';
+      }
+      document.getElementById('metric-repos').textContent = '0 / ' + totalRepos;
+      document.getElementById('metric-repos-sub').textContent = '100.0% corpus compliant';
+      document.getElementById('metric-violations').textContent = '0';
+      document.getElementById('metric-schema').textContent = '0 Errors';
+      document.getElementById('metric-patches').textContent = '0 Pending';
+    } else {
+      const pct = totalRepos > 0 ? ((blockedRepos / totalRepos) * 100).toFixed(1) : '0.0';
+      if (stamp) {
+        stamp.className = 'badge-stamp stamp-blocked';
+        stamp.textContent = '[BLOCKED] DO NOT FLIP TO DENY';
+      }
+      if (astPill) astPill.textContent = 'AST & Schema Check: VALID (0 Typos)';
+      if (title) {
+        title.innerHTML = 'Enforce Readiness: <em>' + blockedRepos + ' of ' + totalRepos + ' repositories</em> would fail CI/CD under <span>' + escapeHtml(policyFile) + '</span>';
+      }
+      if (desc) {
+        desc.textContent = 'Historical backtest across ' + totalRepos + ' repository plan' + (totalRepos === 1 ? '' : 's') + ' surfaced ' + totalViolations + ' non-compliant resource' + (totalViolations === 1 ? '' : 's') + '.';
+      }
+      document.getElementById('metric-repos').textContent = blockedRepos + ' / ' + totalRepos;
+      document.getElementById('metric-repos-sub').textContent = pct + '% corpus blast radius';
+      document.getElementById('metric-violations').textContent = String(totalViolations);
+      document.getElementById('metric-schema').textContent = '0 Errors';
+      document.getElementById('metric-patches').textContent = patchCount + ' .patch';
+    }
+
+    const patchesSubEl = document.getElementById('metric-patches-sub');
+    if (patchesSubEl) {
+      patchesSubEl.textContent = skippedCount > 0
+        ? (skippedCount + ' manual review required')
+        : 'hclwrite comment-safe';
+    }
+  }
+
   function renderFullWorkspaceFromAPI(ws) {
     if (!ws) return;
     const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
@@ -660,99 +770,17 @@
     }
 
     // Update Verdict Banner & Telemetry
-    const stamp = document.getElementById('verdict-stamp');
-    const astPill = document.getElementById('verdict-ast-pill');
-    const title = document.getElementById('verdict-title');
-    const desc = document.getElementById('verdict-desc');
-    const verdictUploadBtn = document.getElementById('btn-verdict-open-loader');
-
-    if (verdictUploadBtn) {
-      verdictUploadBtn.hidden = !isEmpty;
-    }
-
-    if (isEmpty) {
-      if (stamp) {
-        stamp.className = 'badge-stamp stamp-warn';
-        stamp.textContent = '[IDLE] NO CORPUS LOADED';
-      }
-      if (astPill) astPill.textContent = 'AST & Schema Check: IDLE (0 Loaded)';
-      if (title) {
-        title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded';
-      }
-      if (desc) {
-        desc.textContent = 'No Terraform plan snapshots or Rego policies are currently loaded. Upload your own plan.json and .rego files from the browser, configure local workspace paths, or load the 3-cloud sample corpus.';
-      }
-      document.getElementById('metric-repos').textContent = '0 / 0';
-      document.getElementById('metric-repos-sub').textContent = '0.0% corpus blast radius';
-      document.getElementById('metric-violations').textContent = '0';
-      document.getElementById('metric-violations-sub').textContent = '0 resources evaluated';
-      document.getElementById('metric-schema').textContent = '0 Errors';
-      document.getElementById('metric-schema-sub').textContent = '0 resource types verified';
-      document.getElementById('metric-patches').textContent = '0 .patch';
-      document.getElementById('metric-patches-sub').textContent = 'Upload .tf files for auto-fix';
-    } else if (stateName === 'fail-open-caught') {
-      const firstLine = (diags[0] && diags[0].line) ? diags[0].line : 14;
-      const firstAttr = (diags[0] && diags[0].attribute_path) ? diags[0].attribute_path : 'https_only_enabled';
-      if (stamp) {
-        stamp.className = 'badge-stamp stamp-blocked';
-        stamp.textContent = '[FAIL-OPEN CAUGHT] SCHEMA TYPO AT LINE ' + firstLine;
-      }
-      if (astPill) astPill.textContent = 'AST & Schema Check: INVALID (' + diags.length + ' Error' + (diags.length === 1 ? '' : 's') + ')';
-      if (title) {
-        title.innerHTML = 'Silent Fail-Open Blocked: <em>' + escapeHtml(activePolicyFile) + '</em> queries non-existent attribute <code>' + escapeHtml(firstAttr) + '</code>';
-      }
-      if (desc) {
-        desc.textContent = 'Standard OPA evaluation returned 0 violations (false pass) because undefined schema paths evaluate to false. tf-sim verify halted promotion.';
-      }
-      document.getElementById('metric-repos').textContent = '0 / ' + totalRepos;
-      document.getElementById('metric-repos-sub').textContent = 'False-pass prevented by AST check';
-      document.getElementById('metric-violations').textContent = '0 (False)';
-      document.getElementById('metric-schema').textContent = diags.length + ' Error' + (diags.length === 1 ? '' : 's');
-      document.getElementById('metric-schema-sub').textContent = 'Undefined provider schema path';
-      document.getElementById('metric-patches').textContent = patches.length + ' .patch';
-    } else if (stateName === 'enforce-ready') {
-      if (stamp) {
-        stamp.className = 'badge-stamp stamp-pass';
-        stamp.textContent = '[SAFE TO ENFORCE] ZERO BLAST RADIUS';
-      }
-      if (astPill) astPill.textContent = 'AST & Schema Check: VALID (0 Typos)';
-      if (title) {
-        title.innerHTML = 'Enforce Readiness: <em>0 of ' + totalRepos + ' repositories</em> blocked; safe to promote <span>' + escapeHtml(activePolicyFile) + '</span> to CI/CD deny';
-      }
-      if (desc) {
-        desc.textContent = 'Evaluation across ' + totalRepos + ' repository plan' + (totalRepos === 1 ? '' : 's') + ' (' + totalRes + ' resources) confirmed 0 policy violations.';
-      }
-      document.getElementById('metric-repos').textContent = '0 / ' + totalRepos;
-      document.getElementById('metric-repos-sub').textContent = '100.0% corpus compliant';
-      document.getElementById('metric-violations').textContent = '0';
-      document.getElementById('metric-schema').textContent = '0 Errors';
-      document.getElementById('metric-patches').textContent = '0 Pending';
-    } else {
-      const pct = totalRepos > 0 ? ((blockedRepos / totalRepos) * 100).toFixed(1) : '0.0';
-      if (stamp) {
-        stamp.className = 'badge-stamp stamp-blocked';
-        stamp.textContent = '[BLOCKED] DO NOT FLIP TO DENY';
-      }
-      if (astPill) astPill.textContent = 'AST & Schema Check: VALID (0 Typos)';
-      if (title) {
-        title.innerHTML = 'Enforce Readiness: <em>' + blockedRepos + ' of ' + totalRepos + ' repositories</em> would fail CI/CD under <span>' + escapeHtml(activePolicyFile) + '</span>';
-      }
-      if (desc) {
-        desc.textContent = 'Historical backtest across ' + totalRepos + ' repository plan' + (totalRepos === 1 ? '' : 's') + ' surfaced ' + totalViolations + ' non-compliant resource' + (totalViolations === 1 ? '' : 's') + '.';
-      }
-      document.getElementById('metric-repos').textContent = blockedRepos + ' / ' + totalRepos;
-      document.getElementById('metric-repos-sub').textContent = pct + '% corpus blast radius';
-      document.getElementById('metric-violations').textContent = String(totalViolations);
-      document.getElementById('metric-schema').textContent = '0 Errors';
-      document.getElementById('metric-patches').textContent = patches.length + ' .patch';
-    }
-
-    const patchesSubEl = document.getElementById('metric-patches-sub');
-    if (patchesSubEl && !isEmpty) {
-      patchesSubEl.textContent = liveSkipped.length > 0
-        ? (liveSkipped.length + ' manual review required')
-        : 'hclwrite comment-safe';
-    }
+    renderVerdictAndTelemetry({
+      stateName: stateName,
+      activePolicyFile: activePolicyFile,
+      totalRepos: totalRepos,
+      blockedRepos: blockedRepos,
+      totalRes: totalRes,
+      totalViolations: totalViolations,
+      diagnostics: diags,
+      patchCount: patches.length,
+      skippedCount: liveSkipped.length
+    });
 
     // Update Stage A Table & Provider Strip
     updateProviderFilterCountsAndStrip(rows, stateName, isEmpty);
@@ -829,76 +857,51 @@
 
     liveSkipped = [];
     renderSkippedDiagnosticsPanel();
-    const patchesSubEl = document.getElementById('metric-patches-sub');
-    if (patchesSubEl) {
-      patchesSubEl.textContent = 'hclwrite comment-safe';
-    }
 
-    const stamp = document.getElementById('verdict-stamp');
-    const astPill = document.getElementById('verdict-ast-pill');
-    const title = document.getElementById('verdict-title');
-    const desc = document.getElementById('verdict-desc');
+    const override = telemetryOverride || {};
     const polPill = document.getElementById('active-policy-pill');
-    const verdictUploadBtn = document.getElementById('btn-verdict-open-loader');
-    if (verdictUploadBtn) {
-      verdictUploadBtn.hidden = true;
+    const isFailOpen = stateName === 'fail-open-caught';
+    const isEnforceReady = stateName === 'enforce-ready';
+
+    activePolicyFile = isFailOpen ? 'broken_fail_open.rego' : 'storage_encryption.rego';
+    if (polPill) polPill.textContent = activePolicyFile;
+
+    const totalRepos = override.totalRepos !== undefined ? override.totalRepos : 3;
+    const blockedRepos = override.blockedRepos !== undefined ? override.blockedRepos : (isEnforceReady || isFailOpen ? 0 : 3);
+    const totalRes = override.totalRes !== undefined ? override.totalRes : 6;
+    const totalViolations = override.totalViolations !== undefined ? override.totalViolations : (isEnforceReady || isFailOpen ? 0 : 3);
+    const patchCount = override.patchCount !== undefined ? override.patchCount : (isEnforceReady || isFailOpen ? 0 : 3);
+    const skippedCount = override.skippedCount !== undefined ? override.skippedCount : 0;
+
+    let diagnostics = [];
+    if (isFailOpen) {
+      if (Array.isArray(override.diagnostics) && override.diagnostics.length > 0) {
+        diagnostics = override.diagnostics;
+      } else {
+        const diagCount = override.diagCount || 2;
+        diagnostics = Array.from({ length: diagCount }, function () { return {}; });
+      }
     }
 
-    if (stateName === 'fail-open-caught') {
-      activePolicyFile = 'broken_fail_open.rego';
-      const diagCount = (telemetryOverride && telemetryOverride.diagCount) || 2;
-      if (stamp) {
-        stamp.className = 'badge-stamp stamp-blocked';
-        stamp.textContent = '[FAIL-OPEN CAUGHT] SCHEMA TYPO AT LINE 12';
-      }
-      if (astPill) astPill.textContent = 'AST & Schema Check: INVALID (' + diagCount + ' Errors)';
-      if (polPill) polPill.textContent = 'broken_fail_open.rego';
-      if (title) title.innerHTML = 'Silent Fail-Open Blocked: <em>broken_fail_open.rego</em> queries non-existent attribute <code>https_only_enabled</code>';
-      if (desc) desc.textContent = 'Standard OPA evaluation returned 0 violations (100% false pass) because undefined schema paths evaluate to false. tf-sim verify halted promotion.';
-      document.getElementById('metric-repos').textContent = '0 / 3';
-      document.getElementById('metric-repos-sub').textContent = 'False-pass prevented by AST check';
-      document.getElementById('metric-violations').textContent = '0 (False)';
-      document.getElementById('metric-schema').textContent = diagCount + ' Errors';
-      document.getElementById('metric-schema-sub').textContent = 'Line 14 & Line 30 invalid paths';
+    renderVerdictAndTelemetry({
+      stateName: stateName,
+      activePolicyFile: activePolicyFile,
+      totalRepos: totalRepos,
+      blockedRepos: blockedRepos,
+      totalRes: totalRes,
+      totalViolations: totalViolations,
+      diagnostics: diagnostics,
+      patchCount: patchCount,
+      skippedCount: skippedCount
+    });
+
+    if (isFailOpen) {
       renderPolicySourceLines(
         'broken_fail_open.rego',
         policySources['broken_fail_open.rego'] || null,
         telemetryOverride && telemetryOverride.diagnostics
       );
-    } else if (stateName === 'enforce-ready') {
-      activePolicyFile = 'storage_encryption.rego';
-      if (stamp) {
-        stamp.className = 'badge-stamp stamp-pass';
-        stamp.textContent = '[SAFE TO ENFORCE] ZERO BLAST RADIUS';
-      }
-      if (astPill) astPill.textContent = 'AST & Schema Check: VALID (0 Typos)';
-      if (polPill) polPill.textContent = 'storage_encryption.rego';
-      if (title) title.innerHTML = 'Enforce Readiness: <em>0 of 3 repositories</em> blocked; safe to promote policy to CI/CD deny';
-      if (desc) desc.textContent = 'All 3 surgical hclwrite patches applied across AWS, Azure, and GCP repositories. Re-simulation confirms 6 of 6 storage resources satisfy encryption guardrails.';
-      document.getElementById('metric-repos').textContent = '0 / 3';
-      document.getElementById('metric-repos-sub').textContent = '100.0% corpus compliant';
-      document.getElementById('metric-violations').textContent = '0';
-      document.getElementById('metric-schema').textContent = '0 Errors';
-      document.getElementById('metric-patches').textContent = '0 Pending';
-      renderPolicySourceLines('storage_encryption.rego', policySources['storage_encryption.rego'] || null, []);
     } else {
-      activePolicyFile = 'storage_encryption.rego';
-      const totalRepos = (telemetryOverride && telemetryOverride.totalRepos) || 3;
-      const blockedRepos = (telemetryOverride && telemetryOverride.blockedRepos !== undefined) ? telemetryOverride.blockedRepos : 3;
-      const totalViolations = (telemetryOverride && telemetryOverride.totalViolations !== undefined) ? telemetryOverride.totalViolations : 3;
-      if (stamp) {
-        stamp.className = 'badge-stamp stamp-blocked';
-        stamp.textContent = '[BLOCKED] DO NOT FLIP TO DENY';
-      }
-      if (astPill) astPill.textContent = 'AST & Schema Check: VALID (0 Typos)';
-      if (polPill) polPill.textContent = 'storage_encryption.rego';
-      if (title) title.innerHTML = 'Enforce Readiness: <em>' + blockedRepos + ' of ' + totalRepos + ' repositories</em> would fail CI/CD under <span>storage_encryption.rego</span>';
-      if (desc) desc.textContent = 'Historical backtest across 3 cloud providers surfaced ' + totalViolations + ' non-compliant storage resources. Surgical hclwrite remediation patches are staged and verified to preserve existing HCL comments.';
-      document.getElementById('metric-repos').textContent = blockedRepos + ' / ' + totalRepos;
-      document.getElementById('metric-repos-sub').textContent = '100.0% corpus blast radius';
-      document.getElementById('metric-violations').textContent = String(totalViolations);
-      document.getElementById('metric-schema').textContent = '0 Errors';
-      document.getElementById('metric-patches').textContent = '3 .patch';
       renderPolicySourceLines('storage_encryption.rego', policySources['storage_encryption.rego'] || null, []);
     }
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
