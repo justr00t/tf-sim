@@ -234,6 +234,7 @@ header.top-ledger-bar {
   gap: 1.5rem;
   font-size: var(--text-sm);
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .kv-item {
@@ -263,7 +264,9 @@ span.kv-val {
   border: 1px solid var(--border-subtle);
   display: inline-flex;
   align-items: center;
-  white-space: nowrap;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .state-switcher-cell {
@@ -491,6 +494,7 @@ nav.stage-nav-bar {
   background-color: var(--surface);
   gap: 1rem;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .stage-tab-group {
