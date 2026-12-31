@@ -928,10 +928,22 @@
     }
   }
 
+  function formatBrandRev(version) {
+    const trimmed = typeof version === 'string' ? version.trim() : '';
+    if (!trimmed) return 'OPA v1';
+    const label = (trimmed === 'dev' || /^v/i.test(trimmed)) ? trimmed : 'v' + trimmed;
+    return label + ' · OPA v1';
+  }
+
   function renderFullWorkspaceFromAPI(ws) {
     if (!ws) return;
     const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
     const stateName = isEmpty ? 'empty' : (ws.state || 'violations-detected');
+
+    const brandRevEl = document.getElementById('brand-rev');
+    if (brandRevEl && typeof ws.version === 'string' && ws.version.trim()) {
+      brandRevEl.textContent = formatBrandRev(ws.version);
+    }
 
     root.setAttribute('data-state', stateName);
     statePills.forEach(function (b) {
