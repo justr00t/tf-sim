@@ -38,6 +38,9 @@ func resolveTestWorkspaceRoot(t *testing.T) string {
 }
 
 func newJSONRequest(method, target string, body io.Reader) *http.Request {
+	if strings.HasPrefix(target, "/") {
+		target = "http://127.0.0.1" + target
+	}
 	req := httptest.NewRequest(method, target, body)
 	req.Header.Set("Content-Type", "application/json")
 	return req
@@ -118,7 +121,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 	srv := newTestServer(t)
 
 	t.Run("GET_IndexHTML", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 
@@ -145,7 +148,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 	})
 
 	t.Run("GET_StylesCSS_BaselBrassTokensAndZeroRawHexOutsideRoot", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/styles.css", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/styles.css", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 
@@ -185,7 +188,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 	})
 
 	t.Run("GET_AppJS", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 
@@ -205,7 +208,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 func TestServer_GetWorkspace_DefaultViolationsDetected(t *testing.T) {
 	srv := newTestServer(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/workspace", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 
@@ -691,7 +694,7 @@ func TestServer_PassCompliantExcludedFromCorpus(t *testing.T) {
 		t.Fatalf("NewServer failed: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/workspace", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 
@@ -713,7 +716,7 @@ func TestServer_StateReset_FromEnforceReadyToViolationsDetected(t *testing.T) {
 	srv := newTestServer(t)
 
 	// Transition to enforce-ready via query param.
-	reqReady := httptest.NewRequest(http.MethodGet, "/api/workspace?state=enforce-ready", nil)
+	reqReady := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?state=enforce-ready", nil)
 	recReady := httptest.NewRecorder()
 	srv.ServeHTTP(recReady, reqReady)
 	if recReady.Code != http.StatusOK {
@@ -737,7 +740,7 @@ func TestServer_StateReset_FromEnforceReadyToViolationsDetected(t *testing.T) {
 	}
 
 	// Invalid state query parameter returns 400 Bad Request.
-	reqBad := httptest.NewRequest(http.MethodGet, "/api/workspace?state=unknown-state", nil)
+	reqBad := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?state=unknown-state", nil)
 	recBad := httptest.NewRecorder()
 	srv.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusBadRequest {
@@ -830,7 +833,7 @@ func TestServer_Security_PathTraversalBlocked(t *testing.T) {
 				raw, _ := json.Marshal(tc.body)
 				bodyReader = bytes.NewReader(raw)
 			}
-			req := httptest.NewRequest(tc.method, tc.path, bodyReader)
+			req := httptest.NewRequest(tc.method, "http://127.0.0.1"+tc.path, bodyReader)
 			if tc.body != nil {
 				req.Header.Set("Content-Type", "application/json")
 			}
@@ -870,7 +873,7 @@ func TestServer_Security_WrongMethodAndForbiddenWrite(t *testing.T) {
 
 	for _, mc := range methodCases {
 		t.Run(mc.method+"_"+mc.path, func(t *testing.T) {
-			req := httptest.NewRequest(mc.method, mc.path, nil)
+			req := httptest.NewRequest(mc.method, "http://127.0.0.1"+mc.path, nil)
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
 
@@ -1015,7 +1018,7 @@ func TestServer_EmptyWorkspaceAndCustomUpload(t *testing.T) {
 			t.Fatalf("NewServer on empty directory failed: %v", err)
 		}
 
-		req := httptest.NewRequest(http.MethodGet, "/api/workspace", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 
@@ -1105,7 +1108,7 @@ func TestServer_EmptyWorkspaceAndCustomUpload(t *testing.T) {
 		}
 
 		// Switching to state=empty should clear the workspace to 0 / 0
-		emptyReq := httptest.NewRequest(http.MethodGet, "/api/workspace?state=empty", nil)
+		emptyReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?state=empty", nil)
 		emptyRec := httptest.NewRecorder()
 		srv.ServeHTTP(emptyRec, emptyReq)
 		if emptyRec.Code != http.StatusOK {
@@ -1177,7 +1180,7 @@ func TestServer_Security_CSRFAndOriginProtection(t *testing.T) {
 	t.Run("MissingContentType_Returns415", func(t *testing.T) {
 		for _, endpoint := range mutatingEndpoints {
 			t.Run(endpoint, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(dummyJSON))
+				req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+endpoint, bytes.NewReader(dummyJSON))
 				// Do not set Content-Type
 				rec := httptest.NewRecorder()
 				srv.ServeHTTP(rec, req)
@@ -1192,7 +1195,7 @@ func TestServer_Security_CSRFAndOriginProtection(t *testing.T) {
 	t.Run("TextPlainContentType_Returns415", func(t *testing.T) {
 		for _, endpoint := range mutatingEndpoints {
 			t.Run(endpoint, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(dummyJSON))
+				req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+endpoint, bytes.NewReader(dummyJSON))
 				req.Header.Set("Content-Type", "text/plain")
 				rec := httptest.NewRecorder()
 				srv.ServeHTTP(rec, req)
@@ -1207,7 +1210,7 @@ func TestServer_Security_CSRFAndOriginProtection(t *testing.T) {
 	t.Run("FormUrlEncodedContentType_Returns415", func(t *testing.T) {
 		for _, endpoint := range mutatingEndpoints {
 			t.Run(endpoint, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader("foo=bar"))
+				req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+endpoint, strings.NewReader("foo=bar"))
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 				rec := httptest.NewRecorder()
 				srv.ServeHTTP(rec, req)
@@ -1407,7 +1410,7 @@ resource "aws_ebs_volume" "var_driven" {
 	}
 
 	t.Run("GET_Workspace", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/workspace", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -1442,6 +1445,236 @@ resource "aws_ebs_volume" "var_driven" {
 		}
 		if len(env.Skipped) != 1 || env.Skipped[0].Reason != model.SkipReasonUnsupportedExpression {
 			t.Errorf("expected 1 unsupported_expression diagnostic, got %+v", env.Skipped)
+		}
+	})
+}
+
+// TestServer_Security_HostHeaderValidation verifies DNS rebinding protection via Host header validation
+// across GET and POST routes, loopback bindings, explicit bind hosts, wildcard bindings, and AllowedHosts.
+func TestServer_Security_HostHeaderValidation(t *testing.T) {
+	wsRoot := resolveTestWorkspaceRoot(t)
+
+	newServerWithAddr := func(t *testing.T, addr string, allowedHosts []string) *Server {
+		t.Helper()
+		srv, err := NewServer(Config{
+			Addr:         addr,
+			WorkspaceDir: wsRoot,
+			PolicyPath:   "testdata/policies/storage_encryption.rego",
+			SchemaPath:   "testdata/schemas/multicloud_schema.json",
+			CorpusDir:    "testdata/plans",
+			ReposDir:     "testdata/repos",
+			Workers:      2,
+			AllowWrite:   false,
+			AllowedHosts: allowedHosts,
+		})
+		if err != nil {
+			t.Fatalf("NewServer(addr=%q) failed: %v", addr, err)
+		}
+		return srv
+	}
+
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/", ""},
+		{http.MethodGet, "/api/workspace", ""},
+		{http.MethodPost, "/api/workspace/upload", `{}`},
+		{http.MethodPost, "/api/workspace/configure", `{"mode":"demo"}`},
+		{http.MethodPost, "/api/verify", `{"policy_path":"testdata/policies/storage_encryption.rego"}`},
+		{http.MethodPost, "/api/backtest", `{}`},
+		{http.MethodPost, "/api/remediate", `{}`},
+		{http.MethodPost, "/api/apply", `{}`},
+	}
+
+	t.Run("RejectsNonLoopbackAndMalformedHosts_AllRoutes", func(t *testing.T) {
+		srv := newServerWithAddr(t, "127.0.0.1:8080", nil)
+
+		badHosts := []string{
+			"rebind.example:8080",
+			"evil.localhost.example:8080",
+			"localhost.attacker.example:8080",
+			"169.254.169.254:8080",
+			"0.0.0.0:8080",
+			"[::]:8080",
+			"",
+			" ",
+			"localhost:8080 ",
+			" 127.0.0.1:8080",
+			"127.0.0.1\t:8080",
+			"127.0.0.1:",
+			":8080",
+			"::1",
+			"[::1]:abc",
+			"127.0.0.1:99999",
+			"127.0.0.1:0",
+			"[127.0.0.1]:8080",
+			"http://127.0.0.1:8080",
+			"127.0.0.1/api/workspace",
+			"127.0.0.1:9999",
+			"localhost:9090",
+			"[::1]:1234",
+		}
+
+		for _, route := range routes {
+			for _, badHost := range badHosts {
+				t.Run(route.method+"_"+route.path+"_"+badHost, func(t *testing.T) {
+					var bodyReader io.Reader
+					if route.body != "" {
+						bodyReader = strings.NewReader(route.body)
+					}
+					req := httptest.NewRequest(route.method, "http://127.0.0.1:8080"+route.path, bodyReader)
+					req.Host = badHost
+					if route.method == http.MethodPost {
+						req.Header.Set("Content-Type", "application/json")
+					}
+					rec := httptest.NewRecorder()
+					srv.ServeHTTP(rec, req)
+
+					if rec.Code != http.StatusForbidden {
+						t.Fatalf("expected 403 Forbidden for %s %s with Host %q, got %d: %s",
+							route.method, route.path, badHost, rec.Code, rec.Body.String())
+					}
+					var errResp map[string]string
+					if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+						t.Fatalf("expected JSON error response for Host %q, got %v: %s", badHost, err, rec.Body.String())
+					}
+					if errResp["error"] == "" {
+						t.Errorf("expected non-empty error message for Host %q", badHost)
+					}
+					bodyStr := rec.Body.String()
+					if strings.Contains(bodyStr, "raw_policy_source") || strings.Contains(bodyStr, "original_hcl") {
+						t.Errorf("403 response unexpectedly leaked workspace payload for Host %q", badHost)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("AllowsValidLoopbackHosts_OnBoundPortAndBareHost", func(t *testing.T) {
+		srv := newServerWithAddr(t, "127.0.0.1:8080", nil)
+
+		goodHosts := []string{
+			"127.0.0.1:8080",
+			"localhost:8080",
+			"LOCALHOST:8080",
+			"[::1]:8080",
+			"127.0.0.2:8080",
+			"127.0.0.1",
+			"localhost",
+			"[::1]",
+		}
+
+		for _, goodHost := range goodHosts {
+			t.Run("GET_Workspace_"+goodHost, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/workspace", nil)
+				req.Host = goodHost
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200 OK for GET /api/workspace with Host %q, got %d: %s",
+						goodHost, rec.Code, rec.Body.String())
+				}
+			})
+
+			t.Run("GET_Index_"+goodHost, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+				req.Host = goodHost
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200 OK for GET / with Host %q, got %d: %s",
+						goodHost, rec.Code, rec.Body.String())
+				}
+			})
+
+			t.Run("POST_Verify_"+goodHost, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/verify",
+					strings.NewReader(`{"policy_path":"testdata/policies/storage_encryption.rego"}`))
+				req.Host = goodHost
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200 OK for POST /api/verify with Host %q, got %d: %s",
+						goodHost, rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("ExplicitNonLoopbackBindAddr_AllowsConfiguredHostAndLoopback", func(t *testing.T) {
+		srv := newServerWithAddr(t, "devbox.internal:8080", nil)
+
+		for _, allowed := range []string{"devbox.internal:8080", "DEVBOX.INTERNAL:8080", "devbox.internal", "127.0.0.1:8080", "localhost:8080", "[::1]:8080"} {
+			req := httptest.NewRequest(http.MethodGet, "http://devbox.internal:8080/api/workspace", nil)
+			req.Host = allowed
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected 200 OK for Host %q on explicit bind addr, got %d: %s", allowed, rec.Code, rec.Body.String())
+			}
+		}
+
+		for _, rejected := range []string{"rebind.example:8080", "sub.devbox.internal:8080", "devbox.internal:9999"} {
+			req := httptest.NewRequest(http.MethodGet, "http://devbox.internal:8080/api/workspace", nil)
+			req.Host = rejected
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("expected 403 Forbidden for Host %q on explicit bind addr, got %d", rejected, rec.Code)
+			}
+		}
+	})
+
+	t.Run("WildcardBindAddr_StillRestrictsToLoopback", func(t *testing.T) {
+		for _, wildcardAddr := range []string{"0.0.0.0:8080", "[::]:8080", ":8080"} {
+			srv := newServerWithAddr(t, wildcardAddr, nil)
+
+			for _, allowed := range []string{"localhost:8080", "127.0.0.1:8080", "[::1]:8080"} {
+				req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/workspace", nil)
+				req.Host = allowed
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Errorf("addr=%s: expected 200 OK for loopback Host %q, got %d", wildcardAddr, allowed, rec.Code)
+				}
+			}
+
+			for _, rejected := range []string{"0.0.0.0:8080", "[::]:8080", "rebind.example:8080"} {
+				req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/workspace", nil)
+				req.Host = rejected
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusForbidden {
+					t.Errorf("addr=%s: expected 403 Forbidden for Host %q, got %d", wildcardAddr, rejected, rec.Code)
+				}
+			}
+		}
+	})
+
+	t.Run("ExplicitAllowedHostsConfig", func(t *testing.T) {
+		srv := newServerWithAddr(t, "127.0.0.1:8080", []string{"proxy.internal", "app.example.com:8443", "*"})
+
+		for _, allowed := range []string{"proxy.internal", "PROXY.INTERNAL:443", "app.example.com:8443", "127.0.0.1:8080"} {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/workspace", nil)
+			req.Host = allowed
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected 200 OK for AllowedHosts entry %q, got %d: %s", allowed, rec.Code, rec.Body.String())
+			}
+		}
+
+		for _, rejected := range []string{"app.example.com:9999", "sub.proxy.internal", "rebind.example:8080"} {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/workspace", nil)
+			req.Host = rejected
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("expected 403 Forbidden for unlisted Host %q, got %d", rejected, rec.Code)
+			}
 		}
 	})
 }
