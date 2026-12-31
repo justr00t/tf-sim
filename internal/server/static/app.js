@@ -3,6 +3,7 @@
 
   const root = document.documentElement;
   const stageTabs = document.querySelectorAll('[data-set-view]');
+  const stagePanels = document.querySelectorAll('section.stage-panel[role="tabpanel"]');
   const statePills = document.querySelectorAll('[data-set-state]');
   const filterBtns = document.querySelectorAll('[data-filter-provider]');
 
@@ -102,12 +103,48 @@
     }
   }
 
-  function setView(viewName) {
+  function setView(viewName, options) {
+    const opts = options || {};
+    const targetPanelId = 'panel-' + viewName;
+    const activeEl = document.activeElement;
+    let activeElementInHidingPanel = false;
+
+    if (activeEl) {
+      stagePanels.forEach(function (panel) {
+        if (panel.id !== targetPanelId && panel.contains(activeEl)) {
+          activeElementInHidingPanel = true;
+        }
+      });
+    }
+
     root.setAttribute('data-view', viewName);
+
+    let activeTab = null;
     stageTabs.forEach(function (btn) {
-      btn.setAttribute('aria-selected', btn.getAttribute('data-set-view') === viewName ? 'true' : 'false');
+      const isSelected = btn.getAttribute('data-set-view') === viewName;
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      btn.setAttribute('tabindex', isSelected ? '0' : '-1');
+      if (isSelected) {
+        activeTab = btn;
+      }
     });
+
+    stagePanels.forEach(function (panel) {
+      panel.hidden = panel.id !== targetPanelId;
+    });
+
     updateCliPreview(viewName);
+
+    if (opts.focusTarget === 'tab') {
+      if (activeTab && typeof activeTab.focus === 'function') {
+        activeTab.focus();
+      }
+    } else if (opts.focusTarget === 'panel-heading' || activeElementInHidingPanel) {
+      const heading = document.getElementById('heading-' + viewName);
+      if (heading && typeof heading.focus === 'function') {
+        heading.focus();
+      }
+    }
   }
 
   function parseUnifiedDiffLines(unifiedDiff) {
@@ -380,13 +417,13 @@
       btn.onclick = function (ev) {
         ev.stopPropagation();
         renderPatch(btn.getAttribute('data-open-patch'));
-        setView('remediate');
+        setView('remediate', { focusTarget: 'panel-heading' });
       };
     });
     document.querySelectorAll('#backtest-tbody [data-goto-view]').forEach(function (btn) {
       btn.onclick = function (ev) {
         ev.stopPropagation();
-        setView(btn.getAttribute('data-goto-view'));
+        setView(btn.getAttribute('data-goto-view'), { focusTarget: 'panel-heading' });
       };
     });
     document.querySelectorAll('#backtest-tbody tr[data-row-patch]').forEach(function (row) {
@@ -395,7 +432,7 @@
         const patchKey = row.getAttribute('data-row-patch');
         if (patchKey) {
           renderPatch(patchKey);
-          setView('remediate');
+          setView('remediate', { focusTarget: 'panel-heading' });
         }
       };
       row.onkeydown = function (ev) {
@@ -405,7 +442,7 @@
           const patchKey = row.getAttribute('data-row-patch');
           if (patchKey) {
             renderPatch(patchKey);
-            setView('remediate');
+            setView('remediate', { focusTarget: 'panel-heading' });
           }
         }
       };
@@ -896,9 +933,27 @@
   }
 
   // Stage navigation tabs
-  stageTabs.forEach(function (btn) {
+  stageTabs.forEach(function (btn, index) {
     btn.addEventListener('click', function () {
       setView(btn.getAttribute('data-set-view'));
+    });
+    btn.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      let nextIndex = -1;
+      if (ev.key === 'ArrowRight') {
+        nextIndex = (index + 1) % stageTabs.length;
+      } else if (ev.key === 'ArrowLeft') {
+        nextIndex = (index - 1 + stageTabs.length) % stageTabs.length;
+      } else if (ev.key === 'Home') {
+        nextIndex = 0;
+      } else if (ev.key === 'End') {
+        nextIndex = stageTabs.length - 1;
+      }
+      if (nextIndex !== -1) {
+        ev.preventDefault();
+        const targetTab = stageTabs[nextIndex];
+        setView(targetTab.getAttribute('data-set-view'), { focusTarget: 'tab' });
+      }
     });
   });
 
@@ -914,7 +969,7 @@
   document.querySelectorAll('[data-goto-view]').forEach(function (btn) {
     btn.addEventListener('click', function (ev) {
       ev.stopPropagation();
-      setView(btn.getAttribute('data-goto-view'));
+      setView(btn.getAttribute('data-goto-view'), { focusTarget: 'panel-heading' });
     });
   });
 
@@ -1161,14 +1216,14 @@
         if (res.ok) {
           const ws = await res.json();
           renderFullWorkspaceFromAPI(ws);
-          setView('backtest');
+          setView('backtest', { focusTarget: 'panel-heading' });
           return;
         }
       } catch (_err) {
         // Fallback
       }
       await syncFromServerState('enforce-ready');
-      setView('backtest');
+      setView('backtest', { focusTarget: 'panel-heading' });
     });
   }
 

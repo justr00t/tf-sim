@@ -143,7 +143,24 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		}
 
 		body := rec.Body.String()
-		for _, want := range []string{"tf-sim", "styles.css", "app.js", "STAGE A", "STAGE B", "STAGE C"} {
+		for _, want := range []string{
+			"tf-sim",
+			"styles.css",
+			"app.js",
+			"STAGE A",
+			"STAGE B",
+			"STAGE C",
+			`role="tablist" aria-label="Policy Lifecycle Stages"`,
+			`id="tab-backtest" data-set-view="backtest" aria-controls="panel-backtest" aria-selected="true" tabindex="0"`,
+			`id="tab-verify" data-set-view="verify" aria-controls="panel-verify" aria-selected="false" tabindex="-1"`,
+			`id="tab-remediate" data-set-view="remediate" aria-controls="panel-remediate" aria-selected="false" tabindex="-1"`,
+			`id="panel-backtest" class="stage-panel" role="tabpanel" aria-labelledby="tab-backtest"`,
+			`id="panel-verify" class="stage-panel" role="tabpanel" aria-labelledby="tab-verify" hidden`,
+			`id="panel-remediate" class="stage-panel" role="tabpanel" aria-labelledby="tab-remediate" hidden`,
+			`id="heading-backtest" tabindex="-1"`,
+			`id="heading-verify" tabindex="-1"`,
+			`id="heading-remediate" tabindex="-1"`,
+		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
 			}

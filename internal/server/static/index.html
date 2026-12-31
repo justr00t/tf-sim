@@ -180,14 +180,14 @@
 
     <!-- STAGE NAVIGATION SPINE -->
     <nav class="stage-nav-bar" aria-label="Policy Lifecycle Stage">
-      <div class="stage-tab-group" role="tablist">
-        <button type="button" class="stage-tab" role="tab" data-set-view="backtest" aria-selected="true">
+      <div class="stage-tab-group" role="tablist" aria-label="Policy Lifecycle Stages">
+        <button type="button" class="stage-tab" role="tab" id="tab-backtest" data-set-view="backtest" aria-controls="panel-backtest" aria-selected="true" tabindex="0">
           <span class="stage-tab-num">STAGE A</span> Blast-Radius Backtest Matrix
         </button>
-        <button type="button" class="stage-tab" role="tab" data-set-view="verify" aria-selected="false">
+        <button type="button" class="stage-tab" role="tab" id="tab-verify" data-set-view="verify" aria-controls="panel-verify" aria-selected="false" tabindex="-1">
           <span class="stage-tab-num">STAGE B</span> Live Policy &amp; Schema Studio
         </button>
-        <button type="button" class="stage-tab" role="tab" data-set-view="remediate" aria-selected="false">
+        <button type="button" class="stage-tab" role="tab" id="tab-remediate" data-set-view="remediate" aria-controls="panel-remediate" aria-selected="false" tabindex="-1">
           <span class="stage-tab-num">STAGE C</span> Surgical HCL Remediation Reviewer
         </button>
       </div>
@@ -201,7 +201,7 @@
       <!-- =========================================================
            STAGE A: BLAST-RADIUS BACKTEST MATRIX (data-view="backtest")
            ========================================================= -->
-      <section id="panel-backtest" class="stage-panel" aria-labelledby="heading-backtest">
+      <section id="panel-backtest" class="stage-panel" role="tabpanel" aria-labelledby="tab-backtest">
         <div class="provider-strip" aria-label="Cloud Provider Breakdown">
           <div class="provider-cell">
             <div class="provider-cell-top">
@@ -237,7 +237,7 @@
 
         <div class="section-header-bar">
           <div>
-            <h2 class="section-title" id="heading-backtest">Multi-Repository Blast-Radius Ledger</h2>
+            <h2 class="section-title" id="heading-backtest" tabindex="-1">Multi-Repository Blast-Radius Ledger</h2>
             <p class="provider-meta">Deterministic evaluation across historical Terraform plan JSON snapshots (`format_version: 1.2`).</p>
           </div>
           <div class="kv-item">
@@ -354,10 +354,10 @@
       <!-- =========================================================
            STAGE B: LIVE POLICY & SCHEMA STUDIO (data-view="verify")
            ========================================================= -->
-      <section id="panel-verify" class="stage-panel" aria-labelledby="heading-verify">
+      <section id="panel-verify" class="stage-panel" role="tabpanel" aria-labelledby="tab-verify" hidden>
         <div class="section-header-bar">
           <div>
-            <h2 class="section-title" id="heading-verify">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
+            <h2 class="section-title" id="heading-verify" tabindex="-1">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
             <p class="provider-meta">Static walk of `rc.change.after.&lt;attr&gt;` references against `testdata/schemas/multicloud_schema.json` to prevent silent fail-open rules.</p>
           </div>
           <div class="kv-item">
@@ -465,10 +465,10 @@
       <!-- =========================================================
            STAGE C: SURGICAL HCL REMEDIATION REVIEWER (data-view="remediate")
            ========================================================= -->
-      <section id="panel-remediate" class="stage-panel" aria-labelledby="heading-remediate">
+      <section id="panel-remediate" class="stage-panel" role="tabpanel" aria-labelledby="tab-remediate" hidden>
         <div class="section-header-bar">
           <div>
-            <h2 class="section-title" id="heading-remediate">Surgical HCL AST Remediation Reviewer (`hclwrite`)</h2>
+            <h2 class="section-title" id="heading-remediate" tabindex="-1">Surgical HCL AST Remediation Reviewer (`hclwrite`)</h2>
             <p class="provider-meta">In-place AST mutation preserves existing developer comments and formatting while resolving policy violations.</p>
           </div>
           <div class="kv-item">
