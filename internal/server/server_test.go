@@ -1667,6 +1667,226 @@ resource "aws_ebs_volume" "var_driven" {
 	})
 }
 
+// TestServer_Security_RestrictPolicyReadsToBoundedRego verifies that all HTTP policy entry points
+// reject non-.rego files, directories, escaping/non-.rego symlinks, and oversized .rego files
+// with HTTP 400 without leaking file contents, while allowing valid .rego and .REGO files.
+func TestServer_Security_RestrictPolicyReadsToBoundedRego(t *testing.T) {
+	wsDir := copyWorkspaceToTemp(t)
+
+	const canaryMarker = "TF_SIM_SECRET_CANARY_DO_NOT_LEAK_9f1c8495"
+
+	nonRegoFiles := map[string]string{
+		"canary.env":       "API_KEY=" + canaryMarker + "\n",
+		"terraform.tfvars": "db_password = \"" + canaryMarker + "\"\n",
+		".git/config":      "[core]\n\trepositoryformatversion = 0\n\t# " + canaryMarker + "\n",
+	}
+	for rel, content := range nonRegoFiles {
+		abs := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir for %s: %v", rel, err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Create a directory with a .rego suffix to ensure directories are rejected.
+	if err := os.MkdirAll(filepath.Join(wsDir, "dir.rego"), 0o755); err != nil {
+		t.Fatalf("mkdir dir.rego: %v", err)
+	}
+
+	// Create an uppercase .REGO valid policy file.
+	validPolicyBytes, err := os.ReadFile(filepath.Join(wsDir, "testdata", "policies", "storage_encryption.rego"))
+	if err != nil {
+		t.Fatalf("read baseline policy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "testdata", "policies", "UPPER_POLICY.REGO"), validPolicyBytes, 0o600); err != nil {
+		t.Fatalf("write UPPER_POLICY.REGO: %v", err)
+	}
+
+	// Create an oversized .rego file (> MaxPolicyFileBytes) with a unique canary prefix.
+	const oversizedMarker = "TF_SIM_OVERSIZED_CANARY_MARKER_7b2e"
+	oversizedContent := []byte("# " + oversizedMarker + "\n" + strings.Repeat("a", MaxPolicyFileBytes+1024))
+	if err := os.WriteFile(filepath.Join(wsDir, "testdata", "policies", "oversized.rego"), oversizedContent, 0o600); err != nil {
+		t.Fatalf("write oversized.rego: %v", err)
+	}
+
+	// Create symlinks where supported: one pointing to canary.env inside workspace, one escaping workspace.
+	outsideDir := t.TempDir()
+	outsidePolicy := filepath.Join(outsideDir, "outside.rego")
+	if err := os.WriteFile(outsidePolicy, []byte("# "+canaryMarker+"\npackage terraform.security\n"), 0o600); err != nil {
+		t.Fatalf("write outside.rego: %v", err)
+	}
+	symlinkToEnvPath := filepath.Join(wsDir, "testdata", "policies", "link_to_env.rego")
+	symlinkEscapePath := filepath.Join(wsDir, "testdata", "policies", "escape.rego")
+	symlinksCreated := os.Symlink(filepath.Join(wsDir, "canary.env"), symlinkToEnvPath) == nil &&
+		os.Symlink(outsidePolicy, symlinkEscapePath) == nil
+
+	newIsolatedServer := func(t *testing.T) *Server {
+		t.Helper()
+		srv, err := NewServer(Config{
+			Addr:         "127.0.0.1:0",
+			WorkspaceDir: wsDir,
+			PolicyPath:   "testdata/policies/storage_encryption.rego",
+			SchemaPath:   "testdata/schemas/multicloud_schema.json",
+			CorpusDir:    "testdata/plans",
+			ReposDir:     "testdata/repos",
+			Workers:      2,
+			AllowWrite:   false,
+		})
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
+		return srv
+	}
+
+	type endpointCase struct {
+		name   string
+		method string
+		target func(policyPath string) string
+		body   func(policyPath string) any
+	}
+	endpoints := []endpointCase{
+		{
+			name:   "POST_Verify",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/verify" },
+			body:   func(p string) any { return VerifyRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_WorkspaceConfigure_WithState",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/workspace/configure" },
+			body:   func(p string) any { return WorkspaceConfigureRequest{State: StateViolationsDetected, PolicyPath: p} },
+		},
+		{
+			name:   "POST_Backtest",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/backtest" },
+			body:   func(p string) any { return BacktestRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_WorkspaceConfigure",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/workspace/configure" },
+			body:   func(p string) any { return WorkspaceConfigureRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_Remediate",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/remediate" },
+			body:   func(p string) any { return RemediateRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_Apply",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/apply" },
+			body:   func(p string) any { return ApplyRequest{PolicyPath: p} },
+		},
+	}
+
+	sendReq := func(srv *Server, ep endpointCase, policyPath string) *httptest.ResponseRecorder {
+		var bodyReader io.Reader
+		if ep.body != nil {
+			raw, _ := json.Marshal(ep.body(policyPath))
+			bodyReader = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(ep.method, "http://127.0.0.1"+ep.target(policyPath), bodyReader)
+		if ep.body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("RejectsNonRegoFilesAcrossAllEndpoints", func(t *testing.T) {
+		badPaths := []string{"canary.env", "terraform.tfvars", ".git/config", "dir.rego"}
+		if symlinksCreated {
+			badPaths = append(badPaths,
+				"testdata/policies/link_to_env.rego",
+				"testdata/policies/escape.rego",
+			)
+		}
+		for _, badPath := range badPaths {
+			for _, ep := range endpoints {
+				t.Run(ep.name+"_"+badPath, func(t *testing.T) {
+					srv := newIsolatedServer(t)
+					rec := sendReq(srv, ep, badPath)
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("expected 400 Bad Request for %s with %q, got %d: %s", ep.name, badPath, rec.Code, rec.Body.String())
+					}
+					if strings.Contains(rec.Body.String(), canaryMarker) {
+						t.Fatalf("response leaked canary marker for %s with %q: %s", ep.name, badPath, rec.Body.String())
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("RejectsOversizedRegoFilesAcrossEndpoints", func(t *testing.T) {
+		oversizedEndpoints := endpoints[:4] // verify, workspace/configure (state), backtest, workspace/configure
+		for _, ep := range oversizedEndpoints {
+			t.Run(ep.name, func(t *testing.T) {
+				srv := newIsolatedServer(t)
+				rec := sendReq(srv, ep, "testdata/policies/oversized.rego")
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400 Bad Request for oversized.rego on %s, got %d: %s", ep.name, rec.Code, rec.Body.String())
+				}
+				body := rec.Body.String()
+				if strings.Contains(body, oversizedMarker) {
+					t.Fatalf("response leaked oversized file content on %s", ep.name)
+				}
+				if !strings.Contains(body, "maximum allowed size") {
+					t.Errorf("expected size limit error message on %s, got %s", ep.name, body)
+				}
+			})
+		}
+	})
+
+	t.Run("AllowsValidRegoAndUppercaseRegoFiles", func(t *testing.T) {
+		validPaths := []string{
+			"testdata/policies/storage_encryption.rego",
+			"testdata/policies/UPPER_POLICY.REGO",
+		}
+		for _, vp := range validPaths {
+			for _, ep := range endpoints[:4] {
+				t.Run(ep.name+"_"+filepath.Base(vp), func(t *testing.T) {
+					srv := newIsolatedServer(t)
+					rec := sendReq(srv, ep, vp)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("expected 200 OK for valid policy %q on %s, got %d: %s", vp, ep.name, rec.Code, rec.Body.String())
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("ReadPolicyFileUnderRoot_ExactBoundaryCap", func(t *testing.T) {
+		exactPath := filepath.Join(wsDir, "testdata", "policies", "exact_cap.rego")
+		exactData := bytes.Repeat([]byte("#"), MaxPolicyFileBytes)
+		if err := os.WriteFile(exactPath, exactData, 0o600); err != nil {
+			t.Fatalf("write exact_cap.rego: %v", err)
+		}
+		got, err := readPolicyFileUnderRoot(wsDir, exactPath)
+		if err != nil {
+			t.Fatalf("expected file of exact MaxPolicyFileBytes to succeed, got %v", err)
+		}
+		if len(got) != MaxPolicyFileBytes {
+			t.Fatalf("expected %d bytes, got %d", MaxPolicyFileBytes, len(got))
+		}
+
+		overPath := filepath.Join(wsDir, "testdata", "policies", "over_cap.rego")
+		overData := bytes.Repeat([]byte("#"), MaxPolicyFileBytes+1)
+		if err := os.WriteFile(overPath, overData, 0o600); err != nil {
+			t.Fatalf("write over_cap.rego: %v", err)
+		}
+		if _, err := readPolicyFileUnderRoot(wsDir, overPath); err == nil {
+			t.Fatal("expected file of MaxPolicyFileBytes+1 to be rejected, got nil error")
+		}
+	})
+}
+
 // TestServer_Security_HostHeaderValidation verifies DNS rebinding protection via Host header validation
 // across GET and POST routes, loopback bindings, explicit bind hosts, wildcard bindings, and AllowedHosts.
 func TestServer_Security_HostHeaderValidation(t *testing.T) {
