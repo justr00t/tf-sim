@@ -16,6 +16,7 @@
   let activeFilterProvider = 'all';
   let workspaceAllowWrite = false;
   let policySources = {};
+  let lastLoaderTrigger = null;
 
   const fallbackPatches = {
     'payments-aws': {
@@ -396,19 +397,41 @@
     });
   }
 
-  function setLoaderDrawerOpen(open) {
+  function setLoaderDrawerOpen(open, triggerEl) {
     const loaderDrawer = document.getElementById('workspace-loader-drawer');
     const openLoaderBtn = document.getElementById('btn-open-loader');
     if (!loaderDrawer) return;
+    const wasOpen = !loaderDrawer.hidden;
     const isOpen = open === undefined ? loaderDrawer.hidden : Boolean(open);
+    if (isOpen) {
+      if (triggerEl) {
+        lastLoaderTrigger = triggerEl;
+      } else if (!wasOpen) {
+        lastLoaderTrigger = openLoaderBtn || null;
+      }
+    }
     loaderDrawer.hidden = !isOpen;
     loaderDrawer.style.display = isOpen ? 'block' : 'none';
-    if (openLoaderBtn) {
-      openLoaderBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-      openLoaderBtn.setAttribute('aria-pressed', isOpen ? 'true' : 'false');
-    }
-    if (isOpen && typeof loaderDrawer.scrollIntoView === 'function') {
-      loaderDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    document.querySelectorAll('[data-open-loader]').forEach(function (el) {
+      el.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+    if (isOpen) {
+      if (typeof loaderDrawer.scrollIntoView === 'function') {
+        loaderDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      const focusTarget =
+        document.getElementById('upload-plan-files') ||
+        loaderDrawer.querySelector('input, button, select, textarea, a[href], [tabindex]:not([tabindex="-1"])');
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        focusTarget.focus({ preventScroll: false });
+      }
+    } else if (wasOpen) {
+      const returnFocusTarget =
+        (lastLoaderTrigger && lastLoaderTrigger.isConnected && !lastLoaderTrigger.hidden) ? lastLoaderTrigger : openLoaderBtn;
+      lastLoaderTrigger = null;
+      if (returnFocusTarget && returnFocusTarget.isConnected && typeof returnFocusTarget.focus === 'function') {
+        returnFocusTarget.focus();
+      }
     }
   }
 
@@ -426,12 +449,6 @@
         setView(btn.getAttribute('data-goto-view'), { focusTarget: 'panel-heading' });
       };
     });
-    const emptyLoadBtn = document.getElementById('btn-empty-open-loader');
-    if (emptyLoadBtn) {
-      emptyLoadBtn.onclick = function () {
-        setLoaderDrawerOpen(true);
-      };
-    }
     const emptyDemoBtn = document.getElementById('btn-empty-load-demo');
     if (emptyDemoBtn) {
       emptyDemoBtn.onclick = function () {
@@ -451,7 +468,7 @@
             '<div><strong>0 Terraform Plan Snapshots Loaded</strong></div>' +
             '<div style="margin-top:0.35rem;">Pass your own <code>plan.json</code>, <code>.rego</code>, and <code>.tf</code> files using the browser uploader, or load the 3-cloud sample corpus.</div>' +
             '<div class="verdict-actions" style="justify-content:center; margin-top:0.85rem;">' +
-              '<button type="button" class="tactile-btn cta-primary" id="btn-empty-open-loader" data-open-loader="open">+ Upload / Configure Files</button>' +
+              '<button type="button" class="tactile-btn cta-primary" id="btn-empty-open-loader" data-open-loader="open" aria-expanded="false" aria-controls="workspace-loader-drawer">+ Upload / Configure Files</button>' +
               '<button type="button" class="tactile-btn" id="btn-empty-load-demo">Load Sample 3-Cloud Corpus (testdata/)</button>' +
             '</div>' +
           '</td>' +
@@ -998,11 +1015,20 @@
     ev.preventDefault();
     const mode = trigger.getAttribute('data-open-loader');
     if (mode === 'open') {
-      setLoaderDrawerOpen(true);
+      setLoaderDrawerOpen(true, trigger);
     } else if (mode === 'close') {
       setLoaderDrawerOpen(false);
     } else {
-      setLoaderDrawerOpen();
+      setLoaderDrawerOpen(undefined, trigger);
+    }
+  });
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape') return;
+    const loaderDrawer = document.getElementById('workspace-loader-drawer');
+    if (loaderDrawer && !loaderDrawer.hidden) {
+      ev.preventDefault();
+      setLoaderDrawerOpen(false);
     }
   });
 
@@ -1142,9 +1168,14 @@
     toggleEditorBtn.addEventListener('click', function () {
       const nextHidden = !editorWrap.hidden;
       editorWrap.hidden = nextHidden;
-      toggleEditorBtn.setAttribute('aria-pressed', nextHidden ? 'false' : 'true');
-      if (!nextHidden && liveTextarea && !liveTextarea.value) {
-        liveTextarea.value = policySources[activePolicyFile] || '';
+      toggleEditorBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
+      if (!nextHidden && liveTextarea) {
+        if (!liveTextarea.value) {
+          liveTextarea.value = policySources[activePolicyFile] || '';
+        }
+        if (typeof liveTextarea.focus === 'function') {
+          liveTextarea.focus();
+        }
       }
     });
   }

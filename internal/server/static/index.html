@@ -93,7 +93,7 @@
         <div class="pane-right">
           <div class="pane-toolbar">
             <p class="pane-heading">2. Configure Local Workspace Paths or Presets</p>
-            <button type="button" class="filter-btn" id="btn-close-loader">Close Drawer &times;</button>
+            <button type="button" class="tactile-btn" id="btn-close-loader">Close Drawer &times;</button>
           </div>
           <div class="drawer-form-stack">
             <div class="form-field">
@@ -144,7 +144,7 @@
             Historical backtest across 3 cloud providers surfaced 3 non-compliant storage resources. Surgical hclwrite remediation patches are staged and verified to preserve existing HCL comments.
           </p>
           <div class="verdict-actions">
-            <button type="button" class="tactile-btn cta-primary" id="btn-verdict-open-loader" data-open-loader="open" hidden>
+            <button type="button" class="tactile-btn cta-primary" id="btn-verdict-open-loader" data-open-loader="open" aria-expanded="false" aria-controls="workspace-loader-drawer" hidden>
               + Load / Upload Files
             </button>
             <button type="button" class="tactile-btn cta-primary" id="btn-run-sim">
@@ -372,7 +372,7 @@
             <button type="button" class="deep-link-btn" id="btn-pol-broken" data-select-policy="broken_fail_open.rego" aria-pressed="false">
               broken_fail_open.rego (2 FAIL-OPEN BUGS)
             </button>
-            <button type="button" class="deep-link-btn" id="btn-toggle-editor" aria-pressed="false">
+            <button type="button" class="deep-link-btn" id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap">
               Edit Rego Source
             </button>
           </div>

@@ -160,6 +160,8 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			`id="heading-backtest" tabindex="-1"`,
 			`id="heading-verify" tabindex="-1"`,
 			`id="heading-remediate" tabindex="-1"`,
+			`class="tactile-btn" id="btn-close-loader"`,
+			`id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap"`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
@@ -200,6 +202,10 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			"IBM Plex Mono",
 			"3px 3px 0 var(--text)",
 			"tabular-nums",
+			"min-height: 24px",
+			"min-width: 24px",
+			`button.state-pill[aria-expanded="true"]`,
+			`button.deep-link-btn[aria-expanded="true"]`,
 		} {
 			if !strings.Contains(css, want) {
 				t.Errorf("expected styles.css to contain %q", want)
