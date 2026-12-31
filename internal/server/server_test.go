@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1896,3 +1897,502 @@ func TestServer_Security_HostHeaderValidation(t *testing.T) {
 		}
 	})
 }
+
+type countingRunner struct {
+	inner backtestRunner
+
+	mu                  sync.Mutex
+	loadCalls           int
+	backtestCalls       int
+	backtestPolicyPaths [][]string
+}
+
+func (c *countingRunner) LoadSnapshotsFromDir(ctx context.Context, dir string) ([]*model.PlanSnapshot, error) {
+	c.mu.Lock()
+	c.loadCalls++
+	c.mu.Unlock()
+	return c.inner.LoadSnapshotsFromDir(ctx, dir)
+}
+
+func (c *countingRunner) RunBacktest(ctx context.Context, policyPaths []string, snapshots []*model.PlanSnapshot) (*model.BlastRadiusReport, error) {
+	c.mu.Lock()
+	c.backtestCalls++
+	copied := append([]string(nil), policyPaths...)
+	c.backtestPolicyPaths = append(c.backtestPolicyPaths, copied)
+	c.mu.Unlock()
+	return c.inner.RunBacktest(ctx, policyPaths, snapshots)
+}
+
+func (c *countingRunner) reset() {
+	c.mu.Lock()
+	c.loadCalls = 0
+	c.backtestCalls = 0
+	c.backtestPolicyPaths = nil
+	c.mu.Unlock()
+}
+
+func (c *countingRunner) stats() (loads, backtests int, paths [][]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	copied := make([][]string, len(c.backtestPolicyPaths))
+	copy(copied, c.backtestPolicyPaths)
+	return c.loadCalls, c.backtestCalls, copied
+}
+
+type countingPatcher struct {
+	inner remediationPatcher
+
+	mu            sync.Mutex
+	generateCalls int
+	applyCalls    int
+}
+
+func (c *countingPatcher) GenerateRemediationReport(ctx context.Context, repoRoot string, violations []model.PolicyViolation) (*model.RemediationReport, error) {
+	c.mu.Lock()
+	c.generateCalls++
+	c.mu.Unlock()
+	return c.inner.GenerateRemediationReport(ctx, repoRoot, violations)
+}
+
+func (c *countingPatcher) ApplyPatches(ctx context.Context, repoRoot string, patches []model.RemediationPatch) error {
+	c.mu.Lock()
+	c.applyCalls++
+	c.mu.Unlock()
+	return c.inner.ApplyPatches(ctx, repoRoot, patches)
+}
+
+func (c *countingPatcher) reset() {
+	c.mu.Lock()
+	c.generateCalls = 0
+	c.applyCalls = 0
+	c.mu.Unlock()
+}
+
+func (c *countingPatcher) stats() (generates, applies int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.generateCalls, c.applyCalls
+}
+
+func attachTestCounters(srv *Server) (*countingRunner, *countingPatcher) {
+	cr := &countingRunner{inner: srv.runner}
+	cp := &countingPatcher{inner: srv.patcher}
+	srv.runner = cr
+	srv.patcher = cp
+	return cr, cp
+}
+
+// TestServer_PostBacktest_LivePolicySkipsWorkspaceBuild verifies Requirement 1:
+// POST /api/backtest with non-empty policy_content evaluates the live policy directly
+// without first building and discarding the on-disk workspace state.
+func TestServer_PostBacktest_LivePolicySkipsWorkspaceBuild(t *testing.T) {
+	wsRoot := resolveTestWorkspaceRoot(t)
+	policyBytes, err := os.ReadFile(filepath.Join(wsRoot, "testdata", "policies", "storage_encryption.rego"))
+	if err != nil {
+		t.Fatalf("reading policy: %v", err)
+	}
+
+	srv := newTestServer(t)
+	cr, cp := attachTestCounters(srv)
+
+	// Use a policy_path that does not exist on disk to prove buildWorkspaceState
+	// is never invoked when policy_content is provided.
+	body, err := json.Marshal(BacktestRequest{
+		PolicyPath:    "testdata/policies/unsaved_live_draft.rego",
+		PolicyContent: string(policyBytes),
+	})
+	if err != nil {
+		t.Fatalf("marshaling request: %v", err)
+	}
+
+	req := newJSONRequest(http.MethodPost, "/api/backtest", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for live policy backtest, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp BacktestResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshaling BacktestResponse: %v", err)
+	}
+	if resp.TotalReposAnalyzed != 3 || resp.BlockedPlansCount != 3 || resp.TotalViolations != 3 {
+		t.Errorf("unexpected live backtest counts: repos=%d blocked=%d violations=%d",
+			resp.TotalReposAnalyzed, resp.BlockedPlansCount, resp.TotalViolations)
+	}
+	if resp.EvalDurationMs <= 0 {
+		t.Errorf("expected positive EvalDurationMs, got %v", resp.EvalDurationMs)
+	}
+
+	loads, backtests, policyPaths := cr.stats()
+	generates, _ := cp.stats()
+	if loads != 1 {
+		t.Errorf("expected exactly 1 corpus disk load for live policy backtest, got %d", loads)
+	}
+	if backtests != 1 {
+		t.Errorf("expected exactly 1 RunBacktest call for live policy backtest, got %d", backtests)
+	}
+	if generates != 3 {
+		t.Errorf("expected 1 patch generation pass (3 repos), got %d GenerateRemediationReport calls", generates)
+	}
+	if len(policyPaths) == 1 && len(policyPaths[0]) == 1 {
+		if !strings.Contains(filepath.Base(policyPaths[0][0]), "tfsim-live-") {
+			t.Errorf("expected RunBacktest to evaluate live temp policy, got %q", policyPaths[0][0])
+		}
+	}
+}
+
+// TestServer_DeduplicatedCorpusLoadsAndSandboxEvaluation verifies Requirements 2-5:
+// buildWorkspaceState, handlePostRemediate, and handlePostApply invoke corpus disk loading
+// at most once per request, reuse baseline results, and skip sandbox re-evaluation in
+// preview-only handlePostRemediate when no sandbox patches are active.
+func TestServer_DeduplicatedCorpusLoadsAndSandboxEvaluation(t *testing.T) {
+	t.Run("BuildWorkspaceState_WithActiveSandbox_LoadsCorpusOnce", func(t *testing.T) {
+		srv := newTestServer(t)
+		cr, cp := attachTestCounters(srv)
+
+		// Activate sandbox patches first.
+		applyReq := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader([]byte(`{"write":false}`)))
+		applyRec := httptest.NewRecorder()
+		srv.ServeHTTP(applyRec, applyReq)
+		if applyRec.Code != http.StatusOK {
+			t.Fatalf("setup apply failed: %d: %s", applyRec.Code, applyRec.Body.String())
+		}
+
+		cr.reset()
+		cp.reset()
+
+		wsReq := newJSONRequest(http.MethodGet, "/api/workspace", nil)
+		wsRec := httptest.NewRecorder()
+		srv.ServeHTTP(wsRec, wsReq)
+		if wsRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for GET /api/workspace, got %d: %s", wsRec.Code, wsRec.Body.String())
+		}
+
+		var wsResp WorkspaceResponse
+		if err := json.Unmarshal(wsRec.Body.Bytes(), &wsResp); err != nil {
+			t.Fatalf("unmarshaling WorkspaceResponse: %v", err)
+		}
+		if wsResp.State != StateEnforceReady || wsResp.Backtest.TotalViolations != 0 {
+			t.Errorf("expected enforce-ready with 0 violations, got state=%q violations=%d",
+				wsResp.State, wsResp.Backtest.TotalViolations)
+		}
+
+		loads, backtests, _ := cr.stats()
+		if loads != 1 {
+			t.Errorf("expected buildWorkspaceState with active sandbox to load corpus from disk once, got %d", loads)
+		}
+		if backtests != 2 {
+			t.Errorf("expected baseline + sandbox RunBacktest (2 calls), got %d", backtests)
+		}
+	})
+
+	t.Run("PostRemediate_PreviewWithoutSandbox_SkipsSandboxReeval", func(t *testing.T) {
+		srv := newTestServer(t)
+		cr, cp := attachTestCounters(srv)
+
+		body, _ := json.Marshal(RemediateRequest{
+			PolicyPath: "testdata/policies/storage_encryption.rego",
+			Apply:      false,
+			Write:      false,
+		})
+		req := newJSONRequest(http.MethodPost, "/api/remediate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for remediate preview, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var resp RemediateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshaling RemediateResponse: %v", err)
+		}
+		if resp.State != StateViolationsDetected || resp.Applied || len(resp.Patches) != 3 {
+			t.Errorf("unexpected preview response: state=%q applied=%v patches=%d",
+				resp.State, resp.Applied, len(resp.Patches))
+		}
+		if resp.Backtest == nil || resp.Backtest.TotalViolations != 3 {
+			t.Errorf("expected 3 violations in preview backtest, got %+v", resp.Backtest)
+		}
+
+		loads, backtests, _ := cr.stats()
+		generates, _ := cp.stats()
+		if loads != 1 {
+			t.Errorf("expected 1 corpus disk load for remediate preview, got %d", loads)
+		}
+		if backtests != 1 {
+			t.Errorf("expected 1 RunBacktest (skipping sandbox re-eval) for remediate preview, got %d", backtests)
+		}
+		if generates != 3 {
+			t.Errorf("expected 1 patch generation pass (3 repos), got %d", generates)
+		}
+	})
+
+	t.Run("PostRemediate_PreviewWithActiveSandbox_LoadsCorpusOnce", func(t *testing.T) {
+		srv := newTestServer(t)
+		cr, cp := attachTestCounters(srv)
+
+		// Activate sandbox patches first.
+		applyReq := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader([]byte(`{"write":false}`)))
+		applyRec := httptest.NewRecorder()
+		srv.ServeHTTP(applyRec, applyReq)
+		if applyRec.Code != http.StatusOK {
+			t.Fatalf("setup apply failed: %d: %s", applyRec.Code, applyRec.Body.String())
+		}
+
+		cr.reset()
+		cp.reset()
+
+		body, _ := json.Marshal(RemediateRequest{
+			PolicyPath: "testdata/policies/storage_encryption.rego",
+			Apply:      false,
+			Write:      false,
+		})
+		req := newJSONRequest(http.MethodPost, "/api/remediate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for remediate preview with active sandbox, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var resp RemediateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshaling RemediateResponse: %v", err)
+		}
+		if resp.State != StateEnforceReady || resp.Backtest.TotalViolations != 0 {
+			t.Errorf("expected enforce-ready with 0 violations, got state=%q violations=%d",
+				resp.State, resp.Backtest.TotalViolations)
+		}
+		for _, pv := range resp.Patches {
+			if pv.Applied {
+				t.Errorf("expected preview patch %q Applied == false when req.Apply == false", pv.Key)
+			}
+		}
+
+		loads, backtests, _ := cr.stats()
+		generates, _ := cp.stats()
+		if loads != 1 {
+			t.Errorf("expected 1 corpus disk load, got %d", loads)
+		}
+		if backtests != 2 {
+			t.Errorf("expected 2 RunBacktest calls (baseline + sandbox), got %d", backtests)
+		}
+		if generates != 3 {
+			t.Errorf("expected 1 patch generation pass (3 repos), got %d", generates)
+		}
+	})
+
+	t.Run("PostRemediate_ApplyTrue_LoadsCorpusOnce", func(t *testing.T) {
+		srv := newTestServer(t)
+		cr, cp := attachTestCounters(srv)
+
+		body, _ := json.Marshal(RemediateRequest{
+			PolicyPath: "testdata/policies/storage_encryption.rego",
+			Apply:      true,
+			Write:      false,
+		})
+		req := newJSONRequest(http.MethodPost, "/api/remediate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for remediate apply, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var resp RemediateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshaling RemediateResponse: %v", err)
+		}
+		if !resp.Applied || resp.State != StateEnforceReady || resp.Backtest.TotalViolations != 0 {
+			t.Errorf("expected applied enforce-ready with 0 violations, got applied=%v state=%q violations=%d",
+				resp.Applied, resp.State, resp.Backtest.TotalViolations)
+		}
+
+		loads, backtests, _ := cr.stats()
+		generates, _ := cp.stats()
+		if loads != 1 {
+			t.Errorf("expected 1 corpus disk load for remediate apply, got %d", loads)
+		}
+		if backtests != 2 {
+			t.Errorf("expected 2 RunBacktest calls (baseline + sandbox), got %d", backtests)
+		}
+		if generates != 3 {
+			t.Errorf("expected 1 patch generation pass (3 repos), got %d", generates)
+		}
+	})
+
+	t.Run("PostApply_Sandbox_LoadsCorpusOnce", func(t *testing.T) {
+		srv := newTestServer(t)
+		cr, cp := attachTestCounters(srv)
+
+		body, _ := json.Marshal(ApplyRequest{Write: false})
+		req := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for sandbox apply, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var resp ApplyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshaling ApplyResponse: %v", err)
+		}
+		if !resp.Applied || resp.State != StateEnforceReady || resp.TotalViolations != 0 || resp.AppliedCount != 3 {
+			t.Errorf("unexpected apply response: applied=%v state=%q violations=%d count=%d",
+				resp.Applied, resp.State, resp.TotalViolations, resp.AppliedCount)
+		}
+
+		loads, backtests, _ := cr.stats()
+		generates, _ := cp.stats()
+		if loads != 1 {
+			t.Errorf("expected 1 corpus disk load for POST /api/apply, got %d", loads)
+		}
+		if backtests != 2 {
+			t.Errorf("expected 2 RunBacktest calls (baseline + sandbox) for POST /api/apply, got %d", backtests)
+		}
+		if generates != 3 {
+			t.Errorf("expected 1 patch generation pass (3 repos) for POST /api/apply, got %d", generates)
+		}
+	})
+}
+
+// TestServer_CloneSnapshotsWithSandboxRemediations_PreservesRawImmutability ensures in-memory
+// sandbox cloning never mutates the underlying rawSnapshots attributes.
+func TestServer_CloneSnapshotsWithSandboxRemediations_PreservesRawImmutability(t *testing.T) {
+	srv := newTestServer(t)
+	corpusAbs, _, err := srv.ResolveWorkspaceRel(srv.defaultCorpusDir())
+	if err != nil {
+		t.Fatalf("resolving corpus dir: %v", err)
+	}
+
+	rawSnapshots, err := srv.loadCorpusSnapshots(context.Background(), corpusAbs, false)
+	if err != nil {
+		t.Fatalf("loading raw snapshots: %v", err)
+	}
+	beforeRawJSON, err := json.Marshal(rawSnapshots)
+	if err != nil {
+		t.Fatalf("marshaling raw snapshots before clone: %v", err)
+	}
+
+	srv.mu.Lock()
+	srv.forcedState = StateEnforceReady
+	srv.mu.Unlock()
+
+	cloned := srv.cloneSnapshotsWithSandboxRemediations(rawSnapshots)
+	afterRawJSON, err := json.Marshal(rawSnapshots)
+	if err != nil {
+		t.Fatalf("marshaling raw snapshots after clone: %v", err)
+	}
+	if !bytes.Equal(beforeRawJSON, afterRawJSON) {
+		t.Fatal("cloneSnapshotsWithSandboxRemediations mutated rawSnapshots in place")
+	}
+
+	clonedJSON, err := json.Marshal(cloned)
+	if err != nil {
+		t.Fatalf("marshaling cloned snapshots: %v", err)
+	}
+	if bytes.Equal(beforeRawJSON, clonedJSON) {
+		t.Fatal("expected cloned snapshots to contain sandbox remediation attribute changes")
+	}
+}
+
+func newBenchServer(b *testing.B) (*Server, string) {
+	b.Helper()
+	var wsRoot string
+	for _, cand := range []string{filepath.Join("..", ".."), "."} {
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			continue
+		}
+		if info, statErr := os.Stat(filepath.Join(abs, "testdata", "policies", "storage_encryption.rego")); statErr == nil && !info.IsDir() {
+			wsRoot = abs
+			break
+		}
+	}
+	if wsRoot == "" {
+		b.Fatal("unable to locate repository workspace root containing testdata/")
+	}
+	srv, err := NewServer(Config{
+		Addr:         "127.0.0.1:0",
+		WorkspaceDir: wsRoot,
+		PolicyPath:   "testdata/policies/storage_encryption.rego",
+		SchemaPath:   "testdata/schemas/multicloud_schema.json",
+		CorpusDir:    "testdata/plans",
+		ReposDir:     "testdata/repos",
+		Workers:      2,
+		AllowWrite:   false,
+	})
+	if err != nil {
+		b.Fatalf("NewServer failed: %v", err)
+	}
+	return srv, wsRoot
+}
+
+func BenchmarkServer_PostBacktest_LivePolicy(b *testing.B) {
+	srv, wsRoot := newBenchServer(b)
+	policyBytes, err := os.ReadFile(filepath.Join(wsRoot, "testdata", "policies", "storage_encryption.rego"))
+	if err != nil {
+		b.Fatalf("reading policy: %v", err)
+	}
+	payload, err := json.Marshal(BacktestRequest{
+		PolicyPath:    "testdata/policies/storage_encryption.rego",
+		PolicyContent: string(policyBytes),
+	})
+	if err != nil {
+		b.Fatalf("marshaling request: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := newJSONRequest(http.MethodPost, "/api/backtest", bytes.NewReader(payload))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func BenchmarkServer_PostRemediate_Preview(b *testing.B) {
+	srv, _ := newBenchServer(b)
+	payload, err := json.Marshal(RemediateRequest{
+		PolicyPath: "testdata/policies/storage_encryption.rego",
+	})
+	if err != nil {
+		b.Fatalf("marshaling request: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := newJSONRequest(http.MethodPost, "/api/remediate", bytes.NewReader(payload))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func BenchmarkServer_PostApply_Sandbox(b *testing.B) {
+	srv, _ := newBenchServer(b)
+	payload, err := json.Marshal(ApplyRequest{
+		Write: false,
+	})
+	if err != nil {
+		b.Fatalf("marshaling request: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader(payload))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+

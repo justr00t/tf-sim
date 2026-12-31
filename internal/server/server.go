@@ -270,6 +270,16 @@ type ApplyResponse struct {
 	TotalViolations    int                           `json:"total_violations"`
 }
 
+type backtestRunner interface {
+	LoadSnapshotsFromDir(ctx context.Context, dir string) ([]*model.PlanSnapshot, error)
+	RunBacktest(ctx context.Context, policyPaths []string, snapshots []*model.PlanSnapshot) (*model.BlastRadiusReport, error)
+}
+
+type remediationPatcher interface {
+	GenerateRemediationReport(ctx context.Context, repoRoot string, violations []model.PolicyViolation) (*model.RemediationReport, error)
+	ApplyPatches(ctx context.Context, repoRoot string, patches []model.RemediationPatch) error
+}
+
 // Server implements the local-first HTTP control plane and satisfies http.Handler.
 type Server struct {
 	cfg          Config
@@ -279,8 +289,8 @@ type Server struct {
 	parser    *parser.Parser
 	verifier  *verifier.Verifier
 	evaluator *engine.Evaluator
-	runner    *backtest.Runner
-	patcher   *remediate.Patcher
+	runner    backtestRunner
+	patcher   remediationPatcher
 	mux       *http.ServeMux
 
 	mu                  sync.RWMutex
@@ -1179,19 +1189,18 @@ func (s *Server) handlePostBacktest(w http.ResponseWriter, r *http.Request) {
 		corpusRel = rel
 	}
 
-	wsResp, err := s.buildWorkspaceState(ctx, policyRel, corpusRel)
+	var wsResp *WorkspaceResponse
+	var err error
+	// If live policy_content was supplied, evaluate against the in-memory content directly
+	// without first building and discarding the on-disk workspace state.
+	if strings.TrimSpace(req.PolicyContent) != "" {
+		wsResp, err = s.evaluateLivePolicyWorkspace(ctx, policyRel, req.PolicyContent, corpusRel)
+	} else {
+		wsResp, err = s.buildWorkspaceState(ctx, policyRel, corpusRel)
+	}
 	if err != nil {
 		s.writeError(w, err)
 		return
-	}
-
-	// If live policy_content was supplied, evaluate against the in-memory content.
-	if strings.TrimSpace(req.PolicyContent) != "" {
-		wsResp, err = s.evaluateLivePolicyWorkspace(ctx, policyRel, req.PolicyContent, corpusRel)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
 	}
 
 	var diags []model.SchemaDiagnostic
@@ -1291,6 +1300,8 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	startTime := time.Now()
+
 	// Load raw (unremediated) snapshots to generate patches for all underlying violations.
 	snapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, false)
 	if err != nil {
@@ -1304,11 +1315,13 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	patchViews, rawPatches, skipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, backtestRep)
+	allPatchViews, rawPatches, allSkipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, backtestRep)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
+	patchViews := allPatchViews
+	skipped := allSkipped
 
 	// Filter if ResourceAddress or PatchKey was requested.
 	filterAddr := strings.TrimSpace(req.ResourceAddress)
@@ -1362,7 +1375,15 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	wsResp, err := s.buildWorkspaceState(ctx, policyRel, corpusRel)
+	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, corpusRel, &precomputedWorkspaceInputs{
+		startTime:     startTime,
+		reposRel:      reposRel,
+		rawSnapshots:  snapshots,
+		rawBacktest:   backtestRep,
+		patchViews:    allPatchViews,
+		skipped:       allSkipped,
+		allViolations: allViolations,
+	})
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1477,6 +1498,8 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	startTime := time.Now()
+
 	rawSnapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, false)
 	if err != nil {
 		s.writeError(w, err)
@@ -1488,7 +1511,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	patchViews, rawPatches, _, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, rawBacktest)
+	patchViews, rawPatches, skipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, rawBacktest)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1546,7 +1569,15 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	wsResp, err := s.buildWorkspaceState(ctx, policyRel, s.defaultCorpusDir())
+	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, s.defaultCorpusDir(), &precomputedWorkspaceInputs{
+		startTime:     startTime,
+		reposRel:      reposRel,
+		rawSnapshots:  rawSnapshots,
+		rawBacktest:   rawBacktest,
+		patchViews:    patchViews,
+		skipped:       skipped,
+		allViolations: allViolations,
+	})
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1660,15 +1691,39 @@ func (s *Server) buildEmptyWorkspaceResponse(elapsedMs float64) *WorkspaceRespon
 	}
 }
 
+type precomputedWorkspaceInputs struct {
+	startTime     time.Time
+	reposRel      string
+	rawSnapshots  []*model.PlanSnapshot
+	rawBacktest   *model.BlastRadiusReport
+	patchViews    []PatchView
+	skipped       []model.RemediationDiagnostic
+	allViolations []model.PolicyViolation
+}
+
 // buildWorkspaceState computes the complete WorkspaceResponse for the active policy and corpus.
 func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, corpusRelOverride string) (*WorkspaceResponse, error) {
+	return s.assembleWorkspaceState(ctx, policyRelOverride, corpusRelOverride, nil)
+}
+
+// assembleWorkspaceState builds a WorkspaceResponse, reusing precomputed baseline snapshots,
+// backtest report, and patch views when supplied by handlers so corpus loading and baseline
+// evaluation are never repeated within a single request.
+func (s *Server) assembleWorkspaceState(
+	ctx context.Context,
+	policyRelOverride, corpusRelOverride string,
+	pre *precomputedWorkspaceInputs,
+) (*WorkspaceResponse, error) {
 	startTime := time.Now()
+	if pre != nil && !pre.startTime.IsZero() {
+		startTime = pre.startTime
+	}
 
 	s.mu.RLock()
 	forcedInitial := s.forcedState
 	s.mu.RUnlock()
 
-	if forcedInitial == StateEmpty && strings.TrimSpace(policyRelOverride) == "" && strings.TrimSpace(corpusRelOverride) == "" {
+	if pre == nil && forcedInitial == StateEmpty && strings.TrimSpace(policyRelOverride) == "" && strings.TrimSpace(corpusRelOverride) == "" {
 		elapsedMs := float64(time.Since(startTime).Microseconds()) / 1000.0
 		return s.buildEmptyWorkspaceResponse(elapsedMs), nil
 	}
@@ -1691,7 +1746,11 @@ func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, cor
 	if err != nil {
 		return nil, err
 	}
-	reposAbs, reposRelSlash, err := s.ResolveWorkspaceRel(s.defaultReposDir())
+	reposRel := s.defaultReposDir()
+	if pre != nil && strings.TrimSpace(pre.reposRel) != "" {
+		reposRel = pre.reposRel
+	}
+	reposAbs, reposRelSlash, err := s.ResolveWorkspaceRel(reposRel)
 	if err != nil {
 		return nil, err
 	}
@@ -1706,7 +1765,7 @@ func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, cor
 
 	// If no explicit override was passed and the default policy or corpus directory does not exist on disk
 	// (e.g. a freshly cloned or empty repository without testdata/), return the clean 0-loaded empty state.
-	if strings.TrimSpace(policyRelOverride) == "" && strings.TrimSpace(corpusRelOverride) == "" && !s.isCustomUploaded() {
+	if pre == nil && strings.TrimSpace(policyRelOverride) == "" && strings.TrimSpace(corpusRelOverride) == "" && !s.isCustomUploaded() {
 		_, policyStatErr := os.Stat(policyAbs)
 		_, schemaStatErr := os.Stat(schemaAbs)
 		_, corpusStatErr := os.Stat(corpusAbs)
@@ -1731,40 +1790,59 @@ func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, cor
 		return nil, err
 	}
 
-	// Load unremediated snapshots; if an uploaded workspace only uploaded a policy without plans, allow 0 snapshots.
-	rawSnapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, false)
-	if err != nil {
-		if s.isCustomUploaded() {
-			rawSnapshots = []*model.PlanSnapshot{}
+	var (
+		rawSnapshots  []*model.PlanSnapshot
+		rawBacktest   *model.BlastRadiusReport
+		patchViews    []PatchView
+		skipped       []model.RemediationDiagnostic
+		allViolations []model.PolicyViolation
+	)
+
+	if pre != nil {
+		rawSnapshots = pre.rawSnapshots
+		rawBacktest = pre.rawBacktest
+		if rawBacktest != nil {
+			rawBacktest.PolicyPath = policyRelSlash
+		}
+		patchViews = make([]PatchView, len(pre.patchViews))
+		copy(patchViews, pre.patchViews)
+		skipped = pre.skipped
+		allViolations = pre.allViolations
+	} else {
+		// Load unremediated snapshots; if an uploaded workspace only uploaded a policy without plans, allow 0 snapshots.
+		rawSnapshots, err = s.loadCorpusSnapshots(ctx, corpusAbs, false)
+		if err != nil {
+			if s.isCustomUploaded() {
+				rawSnapshots = []*model.PlanSnapshot{}
+			} else {
+				return nil, err
+			}
+		}
+
+		if len(rawSnapshots) == 0 {
+			rawBacktest = &model.BlastRadiusReport{
+				PolicyPath:          policyRelSlash,
+				TotalReposAnalyzed:  0,
+				ImpactedReposCount:  0,
+				TotalPlansAnalyzed:  0,
+				BlockedPlansCount:   0,
+				TotalResources:      0,
+				TotalViolations:     0,
+				BreakdownByProvider: map[string]int{},
+				RepoImpacts:         []model.RepoImpact{},
+			}
 		} else {
+			rawBacktest, err = s.runner.RunBacktest(ctx, []string{policyAbs}, rawSnapshots)
+			if err != nil {
+				return nil, fmt.Errorf("running baseline backtest: %w", err)
+			}
+			rawBacktest.PolicyPath = policyRelSlash
+		}
+
+		patchViews, _, skipped, allViolations, err = s.generateCorpusPatches(ctx, reposAbs, rawBacktest)
+		if err != nil {
 			return nil, err
 		}
-	}
-
-	var rawBacktest *model.BlastRadiusReport
-	if len(rawSnapshots) == 0 {
-		rawBacktest = &model.BlastRadiusReport{
-			PolicyPath:          policyRelSlash,
-			TotalReposAnalyzed:  0,
-			ImpactedReposCount:  0,
-			TotalPlansAnalyzed:  0,
-			BlockedPlansCount:   0,
-			TotalResources:      0,
-			TotalViolations:     0,
-			BreakdownByProvider: map[string]int{},
-			RepoImpacts:         []model.RepoImpact{},
-		}
-	} else {
-		rawBacktest, err = s.runner.RunBacktest(ctx, []string{policyAbs}, rawSnapshots)
-		if err != nil {
-			return nil, fmt.Errorf("running baseline backtest: %w", err)
-		}
-		rawBacktest.PolicyPath = policyRelSlash
-	}
-
-	patchViews, _, skipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, rawBacktest)
-	if err != nil {
-		return nil, err
 	}
 
 	// If forcedState is StateEnforceReady, ensure all baseline violations are registered in remediatedResources.
@@ -1785,10 +1863,7 @@ func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, cor
 	activeSnapshots := rawSnapshots
 	activeBacktest := rawBacktest
 	if applySandbox && verRes.Valid && len(rawSnapshots) > 0 {
-		activeSnapshots, err = s.loadCorpusSnapshots(ctx, corpusAbs, true)
-		if err != nil {
-			return nil, err
-		}
+		activeSnapshots = s.cloneSnapshotsWithSandboxRemediations(rawSnapshots)
 		activeBacktest, err = s.runner.RunBacktest(ctx, []string{policyAbs}, activeSnapshots)
 		if err != nil {
 			return nil, fmt.Errorf("running sandboxed backtest: %w", err)
@@ -2100,6 +2175,13 @@ func (s *Server) loadCorpusSnapshots(ctx context.Context, corpusAbs string, appl
 		return filtered, nil
 	}
 
+	return s.cloneSnapshotsWithSandboxRemediations(filtered), nil
+}
+
+// cloneSnapshotsWithSandboxRemediations deep-clones rawSnapshots in memory and applies active
+// remediatedResources or StateEnforceReady attribute patches without reading from disk or
+// mutating rawSnapshots.
+func (s *Server) cloneSnapshotsWithSandboxRemediations(rawSnapshots []*model.PlanSnapshot) []*model.PlanSnapshot {
 	s.mu.RLock()
 	remediatedMap := make(map[string]*model.RemediationSpec, len(s.remediatedResources))
 	for k, v := range s.remediatedResources {
@@ -2108,8 +2190,8 @@ func (s *Server) loadCorpusSnapshots(ctx context.Context, corpusAbs string, appl
 	forceAll := s.forcedState == StateEnforceReady
 	s.mu.RUnlock()
 
-	cloned := make([]*model.PlanSnapshot, 0, len(filtered))
-	for _, snap := range filtered {
+	cloned := make([]*model.PlanSnapshot, 0, len(rawSnapshots))
+	for _, snap := range rawSnapshots {
 		snapCopy := *snap
 		rcs := make([]model.ResourceChange, len(snap.ResourceChanges))
 		for i, rc := range snap.ResourceChanges {
@@ -2130,7 +2212,7 @@ func (s *Server) loadCorpusSnapshots(ctx context.Context, corpusAbs string, appl
 		cloned = append(cloned, &snapCopy)
 	}
 
-	return cloned, nil
+	return cloned
 }
 
 // applySandboxAttributeRemediation mutates an in-memory resource's After map according to
