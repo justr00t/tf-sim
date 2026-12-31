@@ -30,6 +30,7 @@ type Runner struct {
 	concurrency      int
 	failOnSeverity   string
 	exceptions       *policy.ExceptionSet
+	ruleFilter       *policy.RuleFilter
 	nowFn            func() time.Time
 }
 
@@ -79,6 +80,13 @@ func WithExceptions(exceptions *policy.ExceptionSet) Option {
 	}
 }
 
+// WithRuleFilter configures include/exclude rule_id glob filtering applied across all backtested snapshots.
+func WithRuleFilter(filter *policy.RuleFilter) Option {
+	return func(r *Runner) {
+		r.ruleFilter = filter
+	}
+}
+
 // WithNowFunc overrides the UTC clock used for waiver expiration checks during backtesting (defaults to time.Now).
 func WithNowFunc(nowFn func() time.Time) Option {
 	return func(r *Runner) {
@@ -110,6 +118,7 @@ func NewRunner(opts ...Option) *Runner {
 		r.evaluator = engine.NewEvaluator(
 			engine.WithFailOnSeverity(r.failOnSeverity),
 			engine.WithExceptions(r.exceptions),
+			engine.WithRuleFilter(r.ruleFilter),
 			engine.WithNowFunc(r.nowFn),
 		)
 		r.defaultEvaluator = true
@@ -273,6 +282,11 @@ func (r *Runner) runBacktestWithEvalFn(
 				return fmt.Errorf("evaluating plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
 			}
 			if !r.defaultEvaluator {
+				if r.ruleFilter != nil {
+					filtered := *res
+					filtered.Violations = r.ruleFilter.FilterViolations(res.Violations)
+					res = &filtered
+				}
 				res, err = policy.ApplyEvalGovernance(res, canonicalThreshold, r.exceptions, evalNow)
 				if err != nil {
 					return fmt.Errorf("applying governance to plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)

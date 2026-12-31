@@ -833,3 +833,233 @@ func containsNormalizedHCLAssignment(hclText, want string) bool {
 	}
 	return false
 }
+
+func TestCLI_Packs_ListAndFilter(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ListAll_Table", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"packs", "--list"}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{"PACK", "RULE_ID", "SEVERITY", "RESOURCE_TYPE", "DESCRIPTION", "aws-s3-pab-acls", "azure-storage-https", "gcp-sql-ssl"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("ListAll_JSON", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"packs", "--list", "--format", "json"}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		var rules []policy.PackRuleInfo
+		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
+			t.Fatalf("failed to unmarshal rules JSON: %v\nOutput:\n%s", err, stdout.String())
+		}
+		if len(rules) != 28 {
+			t.Fatalf("expected 28 rules, got %d", len(rules))
+		}
+		for i, r := range rules {
+			if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {
+				t.Errorf("rules[%d] has empty field: %+v", i, r)
+			}
+		}
+	})
+
+	t.Run("ListFilteredAWS_JSON", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"packs", "--list", "--pack", "aws", "--format", "json"}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		var rules []policy.PackRuleInfo
+		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
+			t.Fatalf("failed to unmarshal rules JSON: %v", err)
+		}
+		if len(rules) != 12 {
+			t.Fatalf("expected 12 AWS rules, got %d", len(rules))
+		}
+		for _, r := range rules {
+			if r.Pack != "aws" {
+				t.Errorf("expected pack aws, got %q", r.Pack)
+			}
+		}
+	})
+
+	t.Run("UnknownOrEmptyPack_Exits2", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"packs", "--list", "--pack", "nonexistent"},
+			{"packs", "--pack", "nonexistent"},
+			{"packs", "--list", "--pack", ""},
+			{"packs", "--list", "--pack", "aws,"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, args, &stdout, &stderr)
+			if code != ExitError {
+				t.Errorf("args %v: expected ExitError (%d), got %d; stderr: %s", args, ExitError, code, stderr.String())
+			}
+		}
+	})
+}
+
+func TestCLI_RuleFilters_EvalBacktestRemediate(t *testing.T) {
+	ctx := context.Background()
+	failDir := filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "fail")
+	reposDir := filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "repos")
+	awsFailPlan := filepath.Join(failDir, "aws_fail.json")
+	awsRepoDir := filepath.Join(reposDir, "aws")
+	customPolicy := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	customPlan := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+
+	t.Run("Eval_RuleAndSkipRulePrecedence", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--pack", "aws",
+			"--rule", "aws-s3-*",
+			"--skip-rule", "aws-s3-versioning",
+			"--plan", awsFailPlan,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s", ExitViolation, code, stderr.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if len(res.Violations) != 10 {
+			t.Fatalf("expected 10 violations (5 S3 rules x 2), got %d", len(res.Violations))
+		}
+		for _, v := range res.Violations {
+			if !strings.HasPrefix(v.RuleID, "aws-s3-") || v.RuleID == "aws-s3-versioning" {
+				t.Errorf("unexpected violation %q", v.RuleID)
+			}
+		}
+	})
+
+	t.Run("Eval_SkipRuleBeforeFailOnSeverity_Exits0", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--pack", "aws",
+			"--skip-rule", "aws-rds-encrypt,aws-rds-public",
+			"--fail-on-severity", "CRITICAL",
+			"--plan", awsFailPlan,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d) after skipping all CRITICAL rules, got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if !res.Passed {
+			t.Errorf("expected Passed=true, got false")
+		}
+	})
+
+	t.Run("Eval_CustomPolicyWithSkipRule_Exits0", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--policy", customPolicy,
+			"--skip-rule", "AWS-S3-*",
+			"--plan", customPlan,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d) for custom policy with --skip-rule, got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if len(res.Violations) != 0 || !res.Passed {
+			t.Errorf("expected 0 violations and Passed=true, got %+v", res)
+		}
+	})
+
+	t.Run("Backtest_RepeatableAndCommaSeparatedFilters", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"backtest",
+			"--pack", "all",
+			"--rule", "aws-s3-pab-*,gcp-kms-*",
+			"--skip-rule", "gcp-kms-rotation",
+			"--plans-dir", failDir,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s", ExitViolation, code, stderr.String())
+		}
+		var rep model.BlastRadiusReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("failed to unmarshal BlastRadiusReport: %v", err)
+		}
+		// 4 aws-s3-pab-* rules x 2 resources = 8 violations, 1 blocked plan (aws_fail).
+		if rep.BlockedPlansCount != 1 || rep.TotalViolations != 8 {
+			t.Errorf("expected BlockedPlansCount=1 TotalViolations=8, got blocked=%d violations=%d", rep.BlockedPlansCount, rep.TotalViolations)
+		}
+	})
+
+	t.Run("Remediate_RuleFilterEmitsOnlyMatchingPatches", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate",
+			"--pack", "aws",
+			"--rule", "aws-s3-versioning",
+			"--plan", awsFailPlan,
+			"--tf-dir", awsRepoDir,
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(stdout.Bytes(), &patches); err != nil {
+			t.Fatalf("failed to unmarshal RemediationPatch JSON: %v", err)
+		}
+		if len(patches) != 2 {
+			t.Fatalf("expected 2 patches for aws-s3-versioning, got %d", len(patches))
+		}
+		for _, p := range patches {
+			if !strings.HasPrefix(p.ResourceAddress, "aws_s3_bucket_versioning.") {
+				t.Errorf("unexpected patch resource %q", p.ResourceAddress)
+			}
+		}
+	})
+
+	t.Run("InvalidFilterOrEmptyPattern_Exits2BeforeLoadingPlans", func(t *testing.T) {
+		missingPlan := filepath.Join(t.TempDir(), "does_not_exist.json")
+		missingDir := filepath.Join(t.TempDir(), "missing_plans_dir")
+
+		cases := [][]string{
+			{"eval", "--pack", "aws", "--rule", "[invalid", "--plan", missingPlan},
+			{"eval", "--pack", "aws", "--rule", "", "--plan", missingPlan},
+			{"eval", "--pack", "aws", "--skip-rule", "aws-{s3,rds}", "--plan", missingPlan},
+			{"eval", "--pack", "aws", "--skip-rule", "", "--plan", missingPlan},
+			{"backtest", "--pack", "aws", "--rule", "aws-s3-* , ", "--plans-dir", missingDir},
+			{"remediate", "--pack", "aws", "--skip-rule", "unmatched]", "--plan", missingPlan, "--tf-dir", awsRepoDir},
+		}
+		for _, args := range cases {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, args, &stdout, &stderr)
+			if code != ExitError {
+				t.Errorf("args %v: expected ExitError (%d), got %d; stderr: %s", args, ExitError, code, stderr.String())
+			}
+			// Ensure validation failed before attempting to open the missing plan/dir.
+			if strings.Contains(strings.ToLower(stderr.String()), "does_not_exist") ||
+				strings.Contains(strings.ToLower(stderr.String()), "missing_plans_dir") {
+				t.Errorf("args %v: expected filter validation error before plan loading, got stderr: %s", args, stderr.String())
+			}
+		}
+	})
+}
+
