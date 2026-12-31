@@ -394,16 +394,14 @@ tf-sim-policy:
       fi
 
       EVAL_RC=0
-      tf-sim eval --pack all --policy ./policies --plan plan.scrubbed.json --format markdown >> tf-sim-report.md || EVAL_RC=$?
+      tf-sim eval --pack all --policy ./policies --plan plan.scrubbed.json \
+        --output markdown=tf-sim-eval.md \
+        --output sarif=tf-sim.sarif \
+        --output junit=tf-sim-junit.xml || EVAL_RC=$?
       if [ "$EVAL_RC" -ne 0 ] && [ "$EVAL_RC" -ne 1 ]; then
         exit "$EVAL_RC"
       fi
-
-      SARIF_RC=0
-      tf-sim eval --pack all --policy ./policies --plan plan.scrubbed.json --format sarif > tf-sim.sarif || SARIF_RC=$?
-      if [ "$SARIF_RC" -ne 0 ] && [ "$SARIF_RC" -ne 1 ]; then
-        exit "$SARIF_RC"
-      fi
+      cat tf-sim-eval.md >> tf-sim-report.md
 
       if [ "$EVAL_RC" -eq 1 ]; then
         tf-sim remediate --pack all --policy ./policies --plan plan.scrubbed.json --tf-dir . --format markdown >> tf-sim-report.md
@@ -434,6 +432,9 @@ tf-sim-policy:
     paths:
       - tf-sim-report.md
       - tf-sim.sarif
+      - tf-sim-junit.xml
+    reports:
+      junit: tf-sim-junit.xml
 ```
 
 ---
