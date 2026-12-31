@@ -11,6 +11,8 @@
   <script src="/app.js?v=2" defer></script>
 </head>
 <body>
+  <div id="a11y-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="a11y-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
   <div class="workbench-frame">
     <!-- TOP CONTROL BAR -->
     <header class="top-ledger-bar">
@@ -85,7 +87,7 @@
               <button type="button" class="tactile-btn cta-primary" id="btn-submit-upload">
                 &#9654; Upload &amp; Evaluate Files
               </button>
-              <span class="code-inline" id="upload-status-msg">Ready for local browser file selection</span>
+              <span class="code-inline status-msg" id="upload-status-msg">Ready for local browser file selection</span>
             </div>
           </div>
         </div>
@@ -122,6 +124,7 @@
                 Clear to Empty State (0 Loaded)
               </button>
             </div>
+            <span class="code-inline status-msg" id="cfg-paths-status-msg">Ready to load workspace paths</span>
           </div>
         </div>
       </div>
@@ -374,7 +377,7 @@
           </div>
         </div>
 
-        <div id="verify-diag-banner" class="diagnostic-banner" hidden>
+        <div id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off" hidden>
           <strong>[FAIL-OPEN SCHEMA ERROR]</strong> Line 12-14 in <code>broken_fail_open.rego</code> references <code>rc.change.after.https_only_enabled</code> on <code>azurerm_storage_account</code>. Attribute does not exist in provider schema (Did you mean <code>https_traffic_only_enabled</code>?). Standard OPA silently evaluates undefined paths as <code>PASS</code>.
         </div>
 
