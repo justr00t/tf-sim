@@ -143,7 +143,26 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		}
 
 		body := rec.Body.String()
-		for _, want := range []string{"tf-sim", "styles.css", "app.js", "STAGE A", "STAGE B", "STAGE C"} {
+		for _, want := range []string{
+			"tf-sim",
+			"styles.css",
+			"app.js",
+			"STAGE A",
+			"STAGE B",
+			"STAGE C",
+			`role="tablist" aria-label="Policy Lifecycle Stages"`,
+			`id="tab-backtest" data-set-view="backtest" aria-controls="panel-backtest" aria-selected="true" tabindex="0"`,
+			`id="tab-verify" data-set-view="verify" aria-controls="panel-verify" aria-selected="false" tabindex="-1"`,
+			`id="tab-remediate" data-set-view="remediate" aria-controls="panel-remediate" aria-selected="false" tabindex="-1"`,
+			`id="panel-backtest" class="stage-panel" role="tabpanel" aria-labelledby="tab-backtest"`,
+			`id="panel-verify" class="stage-panel" role="tabpanel" aria-labelledby="tab-verify" hidden`,
+			`id="panel-remediate" class="stage-panel" role="tabpanel" aria-labelledby="tab-remediate" hidden`,
+			`id="heading-backtest" tabindex="-1"`,
+			`id="heading-verify" tabindex="-1"`,
+			`id="heading-remediate" tabindex="-1"`,
+			`class="tactile-btn" id="btn-close-loader"`,
+			`id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap"`,
+		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
 			}
@@ -167,11 +186,26 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		for _, want := range []string{
 			"--neutral-1: #fdfdfc",
 			"--accent-9: #d4b550",
+			"--border-control: #727068",
+			"--error-gutter-bg: var(--error-11)",
+			"--error-gutter-fg: var(--background)",
+			"--placeholder-text: var(--text-secondary)",
+			"background-color: var(--error-gutter-bg);",
+			"color: var(--error-gutter-fg);",
+			"border: 1px solid var(--border-control);",
+			".text-input::placeholder",
+			"textarea.rego-live-textarea::placeholder",
+			"color: var(--placeholder-text);",
+			"opacity: 1;",
 			"Newsreader",
 			"Archivo",
 			"IBM Plex Mono",
 			"3px 3px 0 var(--text)",
 			"tabular-nums",
+			"min-height: 24px",
+			"min-width: 24px",
+			`button.state-pill[aria-expanded="true"]`,
+			`button.deep-link-btn[aria-expanded="true"]`,
 		} {
 			if !strings.Contains(css, want) {
 				t.Errorf("expected styles.css to contain %q", want)
@@ -202,6 +236,83 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/apply"} {
 			if !strings.Contains(js, endpoint) {
 				t.Errorf("expected app.js to reference endpoint %q", endpoint)
+			}
+		}
+	})
+}
+
+// TestServer_AccessibilityLiveAnnouncersAndFieldErrors verifies persistent ARIA live regions,
+// field error status containers, visually-hidden styles, and shared JS announcement/error helpers.
+func TestServer_AccessibilityLiveAnnouncersAndFieldErrors(t *testing.T) {
+	srv := newTestServer(t)
+
+	t.Run("IndexHTML_LiveRegionsAndStatusContainers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`id="a11y-status-announcer"`,
+			`role="status"`,
+			`aria-live="polite"`,
+			`id="a11y-alert-announcer"`,
+			`role="alert"`,
+			`aria-live="assertive"`,
+			`aria-atomic="true"`,
+			`id="cfg-paths-status-msg"`,
+			`id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+	})
+
+	t.Run("StylesCSS_SrOnlyAndErrorTokens", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/styles.css", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		css := rec.Body.String()
+		for _, want := range []string{
+			".sr-only",
+			`[aria-invalid="true"]`,
+			"#cfg-paths-status-msg.status-msg-error",
+			"var(--error-3)",
+			"var(--error-9)",
+			"var(--error-11)",
+			`button[aria-busy="true"]`,
+		} {
+			if !strings.Contains(css, want) {
+				t.Errorf("expected styles.css to contain %q", want)
+			}
+		}
+	})
+
+	t.Run("AppJS_SharedAnnouncerAndFieldErrorHelpers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		js := rec.Body.String()
+		for _, want := range []string{
+			"function announceStatus(",
+			"function setFieldError(",
+			"function clearFieldError(",
+			"aria-invalid",
+			"aria-describedby",
+			"aria-busy",
+			"cfg-paths-status-msg",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
 			}
 		}
 	})
@@ -3245,6 +3356,202 @@ func TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify(t *testing.T) {
 		}
 		if got := strings.Count(block, "fetch("); got != 1 {
 			t.Errorf("expected exactly 1 fetch() call in btn-apply-patch handler, got %d", got)
+		}
+	})
+}
+
+// TestServer_StageATableAccessibilitySemantics verifies that Stage A table markup, dynamic
+// rendering, and CSS enforce WCAG 2.2 table header scopes, contextual button labels,
+// non-interactive rows, and high-contrast button focus indicators.
+func TestServer_StageATableAccessibilitySemantics(t *testing.T) {
+	srv := newTestServer(t)
+
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	t.Run("StaticIndexHTML", func(t *testing.T) {
+		html := getAsset("/")
+		tableStart := strings.Index(html, `<table class="swiss-matrix"`)
+		tableEnd := strings.Index(html[tableStart:], `</table>`)
+		if tableStart == -1 || tableEnd == -1 {
+			t.Fatal("could not locate table.swiss-matrix in index.html")
+		}
+		tableHTML := html[tableStart : tableStart+tableEnd]
+
+		if got := strings.Count(tableHTML, `<th scope="col">`); got != 6 {
+			t.Errorf("expected 6 <th scope=\"col\"> headers in thead, got %d", got)
+		}
+		if got := strings.Count(tableHTML, `<th scope="row">`); got != 3 {
+			t.Errorf("expected 3 <th scope=\"row\"> cells in tbody, got %d", got)
+		}
+		if strings.Contains(tableHTML, `tabindex="0"`) {
+			t.Error("table.swiss-matrix must not set tabindex=\"0\" on rows")
+		}
+		for _, repo := range []string{"repo_payments_aws", "repo_data_azure", "repo_ml_gcp"} {
+			wantPreview := fmt.Sprintf(`aria-label="Preview HCL Patch for %s"`, repo)
+			wantInspect := fmt.Sprintf(`aria-label="Inspect Rule for %s"`, repo)
+			if !strings.Contains(tableHTML, wantPreview) {
+				t.Errorf("expected static table to contain %s", wantPreview)
+			}
+			if !strings.Contains(tableHTML, wantInspect) {
+				t.Errorf("expected static table to contain %s", wantInspect)
+			}
+		}
+	})
+
+	t.Run("DynamicAppJS", func(t *testing.T) {
+		js := getAsset("/app.js")
+		bindStart := strings.Index(js, "function bindDynamicTableActions()")
+		renderStart := strings.Index(js, "function renderSnapshotRowsTable(")
+		renderEnd := strings.Index(js, "function updateProviderFilterCountsAndStrip(")
+		if bindStart == -1 || renderStart == -1 || renderEnd == -1 {
+			t.Fatal("could not locate dynamic table functions in app.js")
+		}
+
+		bindBlock := js[bindStart:renderStart]
+		if strings.Contains(bindBlock, "row.onclick") || strings.Contains(bindBlock, "row.onkeydown") {
+			t.Error("bindDynamicTableActions must not bind row.onclick or row.onkeydown")
+		}
+
+		renderBlock := js[renderStart:renderEnd]
+		if strings.Contains(renderBlock, `tabindex="0"`) {
+			t.Error("renderSnapshotRowsTable must not emit tabindex=\"0\" on tr elements")
+		}
+		if !strings.Contains(renderBlock, `<th scope="row" class="sticky-repo-col">`) {
+			t.Error("renderSnapshotRowsTable must render repository cells as <th scope=\"row\" class=\"sticky-repo-col\">")
+		}
+		if !strings.Contains(renderBlock, `aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '"`) {
+			t.Error("renderSnapshotRowsTable must set escaped contextual aria-label on Preview HCL Patch button")
+		}
+		if !strings.Contains(renderBlock, `aria-label="Inspect Rule for ' + escapeHtml(r.repo_name) + '"`) {
+			t.Error("renderSnapshotRowsTable must set escaped contextual aria-label on Inspect Rule button")
+		}
+	})
+
+	t.Run("StylesCSS", func(t *testing.T) {
+		css := getAsset("/styles.css")
+		for _, want := range []string{
+			"table.swiss-matrix thead th {",
+			"table.swiss-matrix tbody th {",
+			"table.swiss-matrix thead th:first-child,",
+			"table.swiss-matrix tbody th:first-child {",
+			"table.swiss-matrix tbody tr:focus-within td,",
+			"table.swiss-matrix tbody tr:focus-within th {",
+			"table.swiss-matrix .row-actions button:focus-visible {",
+			"outline: 2px solid var(--text);",
+		} {
+			if !strings.Contains(css, want) {
+				t.Errorf("expected styles.css to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{
+			`tbody tr[tabindex="0"]`,
+			`tbody tr:focus-visible td`,
+		} {
+			if strings.Contains(css, forbidden) {
+				t.Errorf("expected styles.css not to contain %q", forbidden)
+			}
+		}
+	})
+}
+
+// TestServer_StaticAccessibilityStructure verifies WCAG 2.2 Level A landmark, heading, and ARIA group structure
+// in the embedded static assets.
+func TestServer_StaticAccessibilityStructure(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("reading embedded static/index.html: %v", err)
+	}
+	cssBytes, err := staticEmbedFS.ReadFile("static/styles.css")
+	if err != nil {
+		t.Fatalf("reading embedded static/styles.css: %v", err)
+	}
+	jsBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+
+	html := string(htmlBytes)
+	css := string(cssBytes)
+	js := string(jsBytes)
+
+	t.Run("SkipLinkAndMainLandmark", func(t *testing.T) {
+		skipIdx := strings.Index(html, `<a class="skip-link" href="#main-content">Skip to main content</a>`)
+		headerIdx := strings.Index(html, `<header class="top-ledger-bar">`)
+		mainIdx := strings.Index(html, `<main class="stage-viewport" id="main-content" tabindex="-1">`)
+		verdictIdx := strings.Index(html, `<section class="verdict-ledger"`)
+		navIdx := strings.Index(html, `<nav class="stage-nav-bar"`)
+
+		if skipIdx == -1 {
+			t.Fatal("expected skip-link anchor targeting #main-content in index.html")
+		}
+		if headerIdx == -1 || skipIdx > headerIdx {
+			t.Errorf("expected skip-link (%d) to precede header (%d)", skipIdx, headerIdx)
+		}
+		if mainIdx == -1 {
+			t.Fatal("expected <main class=\"stage-viewport\" id=\"main-content\" tabindex=\"-1\"> in index.html")
+		}
+		if verdictIdx == -1 || verdictIdx < mainIdx {
+			t.Errorf("expected section.verdict-ledger (%d) inside <main> (%d)", verdictIdx, mainIdx)
+		}
+		if navIdx == -1 || navIdx < mainIdx {
+			t.Errorf("expected nav.stage-nav-bar (%d) inside <main> (%d)", navIdx, mainIdx)
+		}
+	})
+
+	t.Run("HeadingOrderStartsAtH1", func(t *testing.T) {
+		h1Idx := strings.Index(html, `<h1 `)
+		if h1Idx == -1 {
+			t.Fatal("expected <h1> in index.html")
+		}
+		beforeH1 := html[:h1Idx]
+		headingRe := regexp.MustCompile(`<h[1-6]\b`)
+		if matches := headingRe.FindAllString(beforeH1, -1); len(matches) > 0 {
+			t.Errorf("found headings before <h1>: %v", matches)
+		}
+		if strings.Contains(css, "h3.pane-heading") {
+			t.Error("expected h3.pane-heading selector in styles.css to be generalized to .pane-heading")
+		}
+		if !strings.Contains(css, ".pane-heading {") {
+			t.Error("expected generalized .pane-heading rule in styles.css")
+		}
+	})
+
+	t.Run("NoButtonInsideVerdictTitleAndSiblingUploadAction", func(t *testing.T) {
+		if !strings.Contains(html, `id="btn-verdict-open-loader" data-open-loader="open"`) {
+			t.Error("expected sibling upload button #btn-verdict-open-loader in .verdict-actions")
+		}
+		if strings.Contains(js, `title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded · Click <button`) {
+			t.Error("expected empty-state #verdict-title in app.js not to nest a <button>")
+		}
+	})
+
+	t.Run("ValidRolesAndNamedButtonGroups", func(t *testing.T) {
+		for _, want := range []string{
+			`<div class="context-strip" role="group" aria-label="Active Workspace Corpus">`,
+			`<section class="verdict-telemetry-col" aria-label="Corpus Blast-Radius Telemetry">`,
+			`<section class="provider-strip" aria-label="Cloud Provider Breakdown">`,
+			`<div class="kv-item" role="group" aria-label="Filter Provider">`,
+			`<div class="kv-item" role="group" aria-label="Inspect Policy File">`,
+			`<div class="kv-item" role="group" aria-label="Select Repository Patch">`,
+		} {
+			if !strings.Contains(html, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		if strings.Contains(js, `class="filter-label"`) || strings.Contains(js, `class="filter-btn"`) {
+			t.Error("expected app.js Stage C patch rebuild to emit .kv-label and .deep-link-btn instead of undefined .filter-label/.filter-btn")
+		}
+		if !strings.Contains(js, `<span class="kv-label">Repository Target:</span>`) || !strings.Contains(js, `class="deep-link-btn" data-select-patch="`) {
+			t.Error("expected app.js Stage C patch rebuild to emit .kv-label and .deep-link-btn")
 		}
 	})
 }

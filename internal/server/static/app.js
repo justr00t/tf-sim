@@ -3,6 +3,7 @@
 
   const root = document.documentElement;
   const stageTabs = document.querySelectorAll('[data-set-view]');
+  const stagePanels = document.querySelectorAll('section.stage-panel[role="tabpanel"]');
   const statePills = document.querySelectorAll('[data-set-state]');
   const filterBtns = document.querySelectorAll('[data-filter-provider]');
 
@@ -15,6 +16,7 @@
   let activeFilterProvider = 'all';
   let workspaceAllowWrite = false;
   let policySources = {};
+  let lastLoaderTrigger = null;
 
   const fallbackPatches = {
     'payments-aws': {
@@ -85,6 +87,110 @@
       .replace(/"/g, '&quot;');
   }
 
+  const announceTimers = {};
+
+  function announceStatus(message, politeness) {
+    const text = String(message || '').trim();
+    if (!text) return;
+    const isAssertive = politeness === 'assertive';
+    const targetId = isAssertive ? 'a11y-alert-announcer' : 'a11y-status-announcer';
+    const target = document.getElementById(targetId);
+    if (!target) return;
+    if (announceTimers[targetId]) {
+      clearTimeout(announceTimers[targetId]);
+    }
+    target.textContent = '';
+    announceTimers[targetId] = setTimeout(function () {
+      target.textContent = text;
+      delete announceTimers[targetId];
+    }, 30);
+  }
+
+  function addDescribedBy(el, id) {
+    if (!el || !id) return;
+    const existing = (el.getAttribute('aria-describedby') || '').trim();
+    const tokens = existing ? existing.split(/\s+/) : [];
+    if (tokens.indexOf(id) === -1) {
+      tokens.push(id);
+      el.setAttribute('aria-describedby', tokens.join(' '));
+    }
+  }
+
+  function removeDescribedBy(el, id) {
+    if (!el || !id) return;
+    const existing = (el.getAttribute('aria-describedby') || '').trim();
+    if (!existing) return;
+    const tokens = existing.split(/\s+/).filter(function (t) { return t && t !== id; });
+    if (tokens.length > 0) {
+      el.setAttribute('aria-describedby', tokens.join(' '));
+    } else {
+      el.removeAttribute('aria-describedby');
+    }
+  }
+
+  function setFieldError(inputs, statusEl, message) {
+    const fieldList = (Array.isArray(inputs) ? inputs : [inputs]).filter(Boolean);
+    const msg = String(message || '').trim();
+    const statusId = statusEl && statusEl.id ? statusEl.id : '';
+    fieldList.forEach(function (input) {
+      input.setAttribute('aria-invalid', 'true');
+      if (statusId) {
+        addDescribedBy(input, statusId);
+      }
+    });
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.classList.add('status-msg-error');
+      statusEl.textContent = msg;
+    }
+    if (msg) {
+      announceStatus(msg, 'assertive');
+    }
+  }
+
+  function clearFieldError(inputs, statusEl, defaultText) {
+    const fieldList = (Array.isArray(inputs) ? inputs : [inputs]).filter(Boolean);
+    const statusId = statusEl && statusEl.id ? statusEl.id : '';
+    fieldList.forEach(function (input) {
+      input.removeAttribute('aria-invalid');
+      if (statusId) {
+        removeDescribedBy(input, statusId);
+      }
+    });
+    if (statusEl) {
+      statusEl.classList.remove('status-msg-error');
+      if (defaultText !== undefined) {
+        statusEl.textContent = defaultText;
+      }
+    }
+  }
+
+  function getVerdictAnnouncement(ws) {
+    if (ws) {
+      const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
+      if (isEmpty) {
+        return 'Workspace empty: 0 repositories loaded.';
+      }
+      const bt = ws.backtest || {};
+      const totalRepos = bt.total_repos_analyzed || 0;
+      const blockedRepos = bt.blocked_plans_count || 0;
+      const totalViolations = bt.total_violations || 0;
+      const diags = (ws.verification && ws.verification.diagnostics) ? ws.verification.diagnostics : [];
+      if (ws.state === 'fail-open-caught' || diags.length > 0) {
+        return 'Fail-open schema error caught: ' + diags.length + ' undefined attribute' + (diags.length === 1 ? '' : 's') + '.';
+      }
+      if (ws.state === 'enforce-ready' || blockedRepos === 0) {
+        return 'Enforce-ready: 0 of ' + totalRepos + ' repositories blocked.';
+      }
+      return 'Blocked: ' + blockedRepos + ' of ' + totalRepos + ' repositories would fail CI/CD with ' + totalViolations + ' violation' + (totalViolations === 1 ? '' : 's') + '.';
+    }
+    const stampEl = document.getElementById('verdict-stamp');
+    const titleEl = document.getElementById('verdict-title');
+    const stampText = stampEl ? stampEl.textContent.trim() : '';
+    const titleText = titleEl ? titleEl.textContent.replace(/\s+/g, ' ').trim() : '';
+    return [stampText, titleText].filter(Boolean).join(' ');
+  }
+
   function updateCliPreview(viewName) {
     const cliEl = document.getElementById('cli-cmd-preview');
     if (!cliEl) return;
@@ -102,12 +208,48 @@
     }
   }
 
-  function setView(viewName) {
+  function setView(viewName, options) {
+    const opts = options || {};
+    const targetPanelId = 'panel-' + viewName;
+    const activeEl = document.activeElement;
+    let activeElementInHidingPanel = false;
+
+    if (activeEl) {
+      stagePanels.forEach(function (panel) {
+        if (panel.id !== targetPanelId && panel.contains(activeEl)) {
+          activeElementInHidingPanel = true;
+        }
+      });
+    }
+
     root.setAttribute('data-view', viewName);
+
+    let activeTab = null;
     stageTabs.forEach(function (btn) {
-      btn.setAttribute('aria-selected', btn.getAttribute('data-set-view') === viewName ? 'true' : 'false');
+      const isSelected = btn.getAttribute('data-set-view') === viewName;
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      btn.setAttribute('tabindex', isSelected ? '0' : '-1');
+      if (isSelected) {
+        activeTab = btn;
+      }
     });
+
+    stagePanels.forEach(function (panel) {
+      panel.hidden = panel.id !== targetPanelId;
+    });
+
     updateCliPreview(viewName);
+
+    if (opts.focusTarget === 'tab') {
+      if (activeTab && typeof activeTab.focus === 'function') {
+        activeTab.focus();
+      }
+    } else if (opts.focusTarget === 'panel-heading' || activeElementInHidingPanel) {
+      const heading = document.getElementById('heading-' + viewName);
+      if (heading && typeof heading.focus === 'function') {
+        heading.focus();
+      }
+    }
   }
 
   function parseUnifiedDiffLines(unifiedDiff) {
@@ -243,8 +385,9 @@
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
-  function renderPolicySourceLines(policyFile, sourceText, diagnostics) {
+  function renderPolicySourceLines(policyFile, sourceText, diagnostics, options) {
     const isBroken = (diagnostics && diagnostics.length > 0) || policyFile === 'broken_fail_open.rego';
+    const shouldAnnounce = !options || options.announce !== false;
     const banner = document.getElementById('verify-diag-banner');
     const badge = document.getElementById('rego-ast-badge');
     const title = document.getElementById('rego-pane-title');
@@ -264,6 +407,10 @@
     }
 
     if (diagnostics && diagnostics.length > 0) {
+      const firstDiag = diagnostics[0];
+      const lineNum = (firstDiag && firstDiag.line) || 14;
+      const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || 'https_only_enabled';
+      const resType = (firstDiag && firstDiag.resource_type) || 'azurerm_storage_account';
       if (banner) {
         banner.hidden = false;
         const countLabel = diagnostics.length + ' schema error' + (diagnostics.length === 1 ? '' : 's');
@@ -297,6 +444,24 @@
         badge.className = 'badge-stamp stamp-blocked';
         badge.textContent = '[SCHEMA ERROR] ' + diagnostics.length + ' UNDEFINED ATTRIBUTE' + (diagnostics.length === 1 ? '' : 'S');
       }
+      if (shouldAnnounce) {
+        announceStatus(
+          'Fail-open schema error: ' +
+            diagnostics.length +
+            ' undefined attribute' +
+            (diagnostics.length === 1 ? '' : 's') +
+            ' in ' +
+            policyFile +
+            ' at line ' +
+            lineNum +
+            ' (' +
+            attrPath +
+            ' on ' +
+            resType +
+            ').',
+          'assertive'
+        );
+      }
     } else if (isBroken) {
       if (banner) {
         banner.hidden = false;
@@ -314,6 +479,12 @@
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
         badge.textContent = '[SCHEMA ERROR] 2 UNDEFINED ATTRIBUTES';
+      }
+      if (shouldAnnounce) {
+        announceStatus(
+          'Fail-open schema error: undefined attribute https_only_enabled on azurerm_storage_account in ' + policyFile + '.',
+          'assertive'
+        );
       }
     } else {
       if (banner) {
@@ -413,29 +584,62 @@
     }
   }
 
-  function applyProviderFilter(prov) {
+  function applyProviderFilter(prov, options) {
     activeFilterProvider = prov || 'all';
     filterBtns.forEach(function (b) {
       b.setAttribute('aria-pressed', b.getAttribute('data-filter-provider') === activeFilterProvider ? 'true' : 'false');
     });
+    let visibleCount = 0;
     document.querySelectorAll('#backtest-tbody tr[data-provider]').forEach(function (row) {
-      row.style.display = (activeFilterProvider === 'all' || row.getAttribute('data-provider') === activeFilterProvider) ? '' : 'none';
+      const show = activeFilterProvider === 'all' || row.getAttribute('data-provider') === activeFilterProvider;
+      row.style.display = show ? '' : 'none';
+      if (show) visibleCount++;
     });
+    if (options && options.announce) {
+      const labelMap = { all: 'all providers', aws: 'AWS', azurerm: 'Azure', google: 'GCP' };
+      const provLabel = labelMap[activeFilterProvider] || activeFilterProvider;
+      announceStatus(
+        'Showing ' + visibleCount + ' ' + (visibleCount === 1 ? 'repository' : 'repositories') + ' for ' + provLabel + '.',
+        'polite'
+      );
+    }
   }
 
-  function setLoaderDrawerOpen(open) {
+  function setLoaderDrawerOpen(open, triggerEl) {
     const loaderDrawer = document.getElementById('workspace-loader-drawer');
     const openLoaderBtn = document.getElementById('btn-open-loader');
     if (!loaderDrawer) return;
+    const wasOpen = !loaderDrawer.hidden;
     const isOpen = open === undefined ? loaderDrawer.hidden : Boolean(open);
+    if (isOpen) {
+      if (triggerEl) {
+        lastLoaderTrigger = triggerEl;
+      } else if (!wasOpen) {
+        lastLoaderTrigger = openLoaderBtn || null;
+      }
+    }
     loaderDrawer.hidden = !isOpen;
     loaderDrawer.style.display = isOpen ? 'block' : 'none';
-    if (openLoaderBtn) {
-      openLoaderBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-      openLoaderBtn.setAttribute('aria-pressed', isOpen ? 'true' : 'false');
-    }
-    if (isOpen && typeof loaderDrawer.scrollIntoView === 'function') {
-      loaderDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    document.querySelectorAll('[data-open-loader]').forEach(function (el) {
+      el.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    });
+    if (isOpen) {
+      if (typeof loaderDrawer.scrollIntoView === 'function') {
+        loaderDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      const focusTarget =
+        document.getElementById('upload-plan-files') ||
+        loaderDrawer.querySelector('input, button, select, textarea, a[href], [tabindex]:not([tabindex="-1"])');
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        focusTarget.focus({ preventScroll: false });
+      }
+    } else if (wasOpen) {
+      const returnFocusTarget =
+        (lastLoaderTrigger && lastLoaderTrigger.isConnected && !lastLoaderTrigger.hidden) ? lastLoaderTrigger : openLoaderBtn;
+      lastLoaderTrigger = null;
+      if (returnFocusTarget && returnFocusTarget.isConnected && typeof returnFocusTarget.focus === 'function') {
+        returnFocusTarget.focus();
+      }
     }
   }
 
@@ -444,42 +648,15 @@
       btn.onclick = function (ev) {
         ev.stopPropagation();
         renderPatch(btn.getAttribute('data-open-patch'));
-        setView('remediate');
+        setView('remediate', { focusTarget: 'panel-heading' });
       };
     });
     document.querySelectorAll('#backtest-tbody [data-goto-view]').forEach(function (btn) {
       btn.onclick = function (ev) {
         ev.stopPropagation();
-        setView(btn.getAttribute('data-goto-view'));
+        setView(btn.getAttribute('data-goto-view'), { focusTarget: 'panel-heading' });
       };
     });
-    document.querySelectorAll('#backtest-tbody tr[data-row-patch]').forEach(function (row) {
-      row.onclick = function (ev) {
-        if (ev.target && ev.target.closest('button')) return;
-        const patchKey = row.getAttribute('data-row-patch');
-        if (patchKey) {
-          renderPatch(patchKey);
-          setView('remediate');
-        }
-      };
-      row.onkeydown = function (ev) {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          if (ev.target && ev.target.tagName === 'BUTTON') return;
-          ev.preventDefault();
-          const patchKey = row.getAttribute('data-row-patch');
-          if (patchKey) {
-            renderPatch(patchKey);
-            setView('remediate');
-          }
-        }
-      };
-    });
-    const emptyLoadBtn = document.getElementById('btn-empty-open-loader');
-    if (emptyLoadBtn) {
-      emptyLoadBtn.onclick = function () {
-        setLoaderDrawerOpen(true);
-      };
-    }
     const emptyDemoBtn = document.getElementById('btn-empty-load-demo');
     if (emptyDemoBtn) {
       emptyDemoBtn.onclick = function () {
@@ -499,7 +676,7 @@
             '<div><strong>0 Terraform Plan Snapshots Loaded</strong></div>' +
             '<div style="margin-top:0.35rem;">Pass your own <code>plan.json</code>, <code>.rego</code>, and <code>.tf</code> files using the browser uploader, or load the 3-cloud sample corpus.</div>' +
             '<div class="verdict-actions" style="justify-content:center; margin-top:0.85rem;">' +
-              '<button type="button" class="tactile-btn cta-primary" id="btn-empty-open-loader" data-open-loader="open">+ Upload / Configure Files</button>' +
+              '<button type="button" class="tactile-btn cta-primary" id="btn-empty-open-loader" data-open-loader="open" aria-expanded="false" aria-controls="workspace-loader-drawer">+ Upload / Configure Files</button>' +
               '<button type="button" class="tactile-btn" id="btn-empty-load-demo">Load Sample 3-Cloud Corpus (testdata/)</button>' +
             '</div>' +
           '</td>' +
@@ -544,11 +721,11 @@
       const patchKey = r.patch_key || r.repo_name;
 
       return (
-        '<tr data-provider="' + escapeHtml(provShort) + '" data-row-patch="' + escapeHtml(patchKey) + '" tabindex="0" aria-label="Repository ' + escapeHtml(r.repo_name) + ' · Click to preview HCL remediation patch">' +
-          '<td class="sticky-repo-col">' +
+        '<tr data-provider="' + escapeHtml(provShort) + '" data-row-patch="' + escapeHtml(patchKey) + '">' +
+          '<th scope="row" class="sticky-repo-col">' +
             '<div class="repo-name">' + escapeHtml(r.repo_name) + '</div>' +
             '<span class="repo-path">' + escapeHtml(r.source_path) + '</span>' +
-          '</td>' +
+          '</th>' +
           '<td><span class="code-inline">' + escapeHtml(provBadgeLabel) + '</span></td>' +
           '<td class="tabular">' +
             '<div>' + totalRes + ' resource' + (totalRes === 1 ? '' : 's') + '</div>' +
@@ -561,8 +738,8 @@
           '</td>' +
           '<td>' +
             '<div class="row-actions">' +
-              '<button type="button" class="tactile-btn" data-open-patch="' + escapeHtml(patchKey) + '">Preview HCL Patch &rarr;</button>' +
-              '<button type="button" class="tactile-btn" data-goto-view="verify">Inspect Rule</button>' +
+              '<button type="button" class="tactile-btn" data-open-patch="' + escapeHtml(patchKey) + '" aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '">Preview HCL Patch &rarr;</button>' +
+              '<button type="button" class="tactile-btn" data-goto-view="verify" aria-label="Inspect Rule for ' + escapeHtml(r.repo_name) + '">Inspect Rule</button>' +
             '</div>' +
           '</td>' +
         '</tr>'
@@ -695,6 +872,11 @@
     const astPill = document.getElementById('verdict-ast-pill');
     const title = document.getElementById('verdict-title');
     const desc = document.getElementById('verdict-desc');
+    const verdictUploadBtn = document.getElementById('btn-verdict-open-loader');
+
+    if (verdictUploadBtn) {
+      verdictUploadBtn.hidden = !isEmpty;
+    }
 
     if (isEmpty) {
       if (stamp) {
@@ -703,7 +885,7 @@
       }
       if (astPill) astPill.textContent = 'AST & Schema Check: IDLE (0 Loaded)';
       if (title) {
-        title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded · Click <button type="button" class="state-pill" data-open-loader="open">+ Load / Upload Files</button> to evaluate plans';
+        title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded';
       }
       if (desc) {
         desc.textContent = 'No Terraform plan snapshots or Rego policies are currently loaded. Upload your own plan.json and .rego files from the browser, configure local workspace paths, or load the 3-cloud sample corpus.';
@@ -818,14 +1000,14 @@
       const patchKeys = Object.keys(livePatches);
       if (patchKeys.length > 0) {
         patchSelectorGroup.innerHTML =
-          '<span class="filter-label">Repository Target:</span>' +
+          '<span class="kv-label">Repository Target:</span>' +
           patchKeys.map(function (k, idx) {
             const p = livePatches[k];
-            return '<button type="button" class="filter-btn" data-select-patch="' + escapeHtml(k) + '" aria-pressed="' + (idx === 0 ? 'true' : 'false') + '">' + escapeHtml(k) + ' (' + escapeHtml(p.addr || 'main.tf') + ')</button>';
+            return '<button type="button" class="deep-link-btn" data-select-patch="' + escapeHtml(k) + '" aria-pressed="' + (idx === 0 ? 'true' : 'false') + '">' + escapeHtml(k) + ' (' + escapeHtml(p.addr || 'main.tf') + ')</button>';
           }).join('');
         bindPatchSelectButtons();
       } else {
-        patchSelectorGroup.innerHTML = '<span class="filter-label">Repository Target: None Staged</span>';
+        patchSelectorGroup.innerHTML = '<span class="kv-label">Repository Target: None Staged</span>';
       }
     }
 
@@ -865,6 +1047,10 @@
     const title = document.getElementById('verdict-title');
     const desc = document.getElementById('verdict-desc');
     const polPill = document.getElementById('active-policy-pill');
+    const verdictUploadBtn = document.getElementById('btn-verdict-open-loader');
+    if (verdictUploadBtn) {
+      verdictUploadBtn.hidden = true;
+    }
 
     if (stateName === 'fail-open-caught') {
       activePolicyFile = 'broken_fail_open.rego';
@@ -936,12 +1122,13 @@
       if (res.ok) {
         const ws = await res.json();
         renderFullWorkspaceFromAPI(ws);
-        return;
+        return ws;
       }
     } catch (_err) {
       // Offline or standalone HTML mode: fall back to deterministic in-memory state.
     }
     applyDomState(stateName);
+    return null;
   }
 
   async function loadInitialWorkspace() {
@@ -960,9 +1147,27 @@
   }
 
   // Stage navigation tabs
-  stageTabs.forEach(function (btn) {
+  stageTabs.forEach(function (btn, index) {
     btn.addEventListener('click', function () {
       setView(btn.getAttribute('data-set-view'));
+    });
+    btn.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      let nextIndex = -1;
+      if (ev.key === 'ArrowRight') {
+        nextIndex = (index + 1) % stageTabs.length;
+      } else if (ev.key === 'ArrowLeft') {
+        nextIndex = (index - 1 + stageTabs.length) % stageTabs.length;
+      } else if (ev.key === 'Home') {
+        nextIndex = 0;
+      } else if (ev.key === 'End') {
+        nextIndex = stageTabs.length - 1;
+      }
+      if (nextIndex !== -1) {
+        ev.preventDefault();
+        const targetTab = stageTabs[nextIndex];
+        setView(targetTab.getAttribute('data-set-view'), { focusTarget: 'tab' });
+      }
     });
   });
 
@@ -978,7 +1183,7 @@
   document.querySelectorAll('[data-goto-view]').forEach(function (btn) {
     btn.addEventListener('click', function (ev) {
       ev.stopPropagation();
-      setView(btn.getAttribute('data-goto-view'));
+      setView(btn.getAttribute('data-goto-view'), { focusTarget: 'panel-heading' });
     });
   });
 
@@ -1001,7 +1206,7 @@
   // Provider filter buttons in Stage A
   filterBtns.forEach(function (btn) {
     btn.addEventListener('click', function () {
-      applyProviderFilter(btn.getAttribute('data-filter-provider'));
+      applyProviderFilter(btn.getAttribute('data-filter-provider'), { announce: true });
     });
   });
 
@@ -1019,11 +1224,20 @@
     ev.preventDefault();
     const mode = trigger.getAttribute('data-open-loader');
     if (mode === 'open') {
-      setLoaderDrawerOpen(true);
+      setLoaderDrawerOpen(true, trigger);
     } else if (mode === 'close') {
       setLoaderDrawerOpen(false);
     } else {
-      setLoaderDrawerOpen();
+      setLoaderDrawerOpen(undefined, trigger);
+    }
+  });
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape') return;
+    const loaderDrawer = document.getElementById('workspace-loader-drawer');
+    if (loaderDrawer && !loaderDrawer.hidden) {
+      ev.preventDefault();
+      setLoaderDrawerOpen(false);
     }
   });
 
@@ -1041,14 +1255,31 @@
   }
 
   const submitUploadBtn = document.getElementById('btn-submit-upload');
+  const uploadStatusEl = document.getElementById('upload-status-msg');
+  const uploadPlanInput = document.getElementById('upload-plan-files');
+  const uploadPolicyInput = document.getElementById('upload-policy-file');
+  const uploadErrorInputs = [uploadPlanInput, uploadPolicyInput];
+
+  uploadErrorInputs.forEach(function (input) {
+    if (!input) return;
+    input.addEventListener('change', function () {
+      if (input.getAttribute('aria-invalid') === 'true' || (uploadStatusEl && uploadStatusEl.classList.contains('status-msg-error'))) {
+        clearFieldError(uploadErrorInputs, uploadStatusEl, 'Ready for local browser file selection');
+      }
+    });
+  });
+
   if (submitUploadBtn) {
     submitUploadBtn.addEventListener('click', async function () {
-      const statusEl = document.getElementById('upload-status-msg');
-      const planInput = document.getElementById('upload-plan-files');
-      const policyInput = document.getElementById('upload-policy-file');
+      const statusEl = uploadStatusEl;
+      const planInput = uploadPlanInput;
+      const policyInput = uploadPolicyInput;
       const schemaInput = document.getElementById('upload-schema-file');
       const builtinSchemaChk = document.getElementById('upload-use-builtin-schema');
       const tfInput = document.getElementById('upload-tf-files');
+
+      clearFieldError(uploadErrorInputs, statusEl);
+      submitUploadBtn.setAttribute('aria-busy', 'true');
 
       try {
         if (statusEl) statusEl.textContent = 'Reading selected files...';
@@ -1074,11 +1305,13 @@
         }
 
         if (planFiles.length === 0 && !policyFile) {
-          if (statusEl) statusEl.textContent = 'Select at least one plan.json file or .rego policy file first.';
+          setFieldError(uploadErrorInputs, statusEl, 'Select at least one plan.json file or .rego policy file first.');
           return;
         }
 
-        if (statusEl) statusEl.textContent = 'Uploading & evaluating in local sandbox...';
+        const uploadingMsg = 'Uploading & evaluating in local sandbox...';
+        if (statusEl) statusEl.textContent = uploadingMsg;
+        announceStatus(uploadingMsg, 'polite');
         const res = await fetch('/api/workspace/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1090,29 +1323,58 @@
             tf_files: tfFiles
           })
         });
-        const data = await res.json();
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_parseErr) {
+          data = {};
+        }
         if (!res.ok) {
-          if (statusEl) statusEl.textContent = 'Error: ' + (data.error || 'Upload failed');
+          setFieldError(uploadErrorInputs, statusEl, 'Error: ' + (data.error || ('Upload failed (HTTP ' + res.status + ')')));
           return;
         }
+        const successMsg = 'Loaded ' + planFiles.length + ' plan(s) into local sandbox.';
         if (statusEl) {
-          statusEl.textContent = 'Loaded ' + planFiles.length + ' plan(s) into local sandbox.';
+          statusEl.textContent = successMsg;
         }
+        announceStatus(successMsg, 'polite');
         renderFullWorkspaceFromAPI(data);
         setLoaderDrawerOpen(false);
       } catch (err) {
-        if (statusEl) statusEl.textContent = 'Upload failed: ' + (err && err.message ? err.message : 'network error');
+        setFieldError(uploadErrorInputs, statusEl, 'Upload failed: ' + (err && err.message ? err.message : 'network error'));
+      } finally {
+        submitUploadBtn.removeAttribute('aria-busy');
       }
     });
   }
 
   const applyPathsBtn = document.getElementById('btn-apply-paths');
+  const pathStatusEl = document.getElementById('cfg-paths-status-msg');
+  const cfgCorpusInput = document.getElementById('cfg-corpus-dir');
+  const cfgPolicyInput = document.getElementById('cfg-policy-path');
+  const cfgSchemaInput = document.getElementById('cfg-schema-path');
+  const cfgReposInput = document.getElementById('cfg-repos-dir');
+  const pathInputs = [cfgCorpusInput, cfgPolicyInput, cfgSchemaInput, cfgReposInput];
+
+  pathInputs.forEach(function (input) {
+    if (!input) return;
+    input.addEventListener('input', function () {
+      if (input.getAttribute('aria-invalid') === 'true' || (pathStatusEl && pathStatusEl.classList.contains('status-msg-error'))) {
+        clearFieldError(pathInputs, pathStatusEl, 'Ready to load workspace paths');
+      }
+    });
+  });
+
   if (applyPathsBtn) {
     applyPathsBtn.addEventListener('click', async function () {
-      const corpusVal = (document.getElementById('cfg-corpus-dir') || {}).value || '';
-      const policyVal = (document.getElementById('cfg-policy-path') || {}).value || '';
-      const schemaVal = (document.getElementById('cfg-schema-path') || {}).value || '';
-      const reposVal = (document.getElementById('cfg-repos-dir') || {}).value || '';
+      const corpusVal = (cfgCorpusInput || {}).value || '';
+      const policyVal = (cfgPolicyInput || {}).value || '';
+      const schemaVal = (cfgSchemaInput || {}).value || '';
+      const reposVal = (cfgReposInput || {}).value || '';
+
+      clearFieldError(pathInputs, pathStatusEl, 'Loading workspace paths...');
+      applyPathsBtn.setAttribute('aria-busy', 'true');
+
       try {
         const res = await fetch('/api/workspace/configure', {
           method: 'POST',
@@ -1125,13 +1387,33 @@
             repos_dir: reposVal
           })
         });
-        if (res.ok) {
-          const ws = await res.json();
-          renderFullWorkspaceFromAPI(ws);
-          setLoaderDrawerOpen(false);
+        let payload = {};
+        try {
+          payload = await res.json();
+        } catch (_parseErr) {
+          payload = {};
         }
-      } catch (_err) {
-        // Ignore offline error
+        if (!res.ok) {
+          const errMsg = payload.error
+            ? ('Workspace path error: ' + payload.error)
+            : ('Failed to load workspace paths (HTTP ' + res.status + ').');
+          setFieldError(pathInputs, pathStatusEl, errMsg);
+          return;
+        }
+        if (pathStatusEl) {
+          pathStatusEl.textContent = 'Workspace paths loaded.';
+        }
+        announceStatus('Workspace paths loaded. ' + getVerdictAnnouncement(payload), 'polite');
+        renderFullWorkspaceFromAPI(payload);
+        setLoaderDrawerOpen(false);
+      } catch (err) {
+        setFieldError(
+          pathInputs,
+          pathStatusEl,
+          'Workspace path request failed: ' + (err && err.message ? err.message : 'network error')
+        );
+      } finally {
+        applyPathsBtn.removeAttribute('aria-busy');
       }
     });
   }
@@ -1163,9 +1445,14 @@
     toggleEditorBtn.addEventListener('click', function () {
       const nextHidden = !editorWrap.hidden;
       editorWrap.hidden = nextHidden;
-      toggleEditorBtn.setAttribute('aria-pressed', nextHidden ? 'false' : 'true');
-      if (!nextHidden && liveTextarea && !liveTextarea.value) {
-        liveTextarea.value = policySources[activePolicyFile] || '';
+      toggleEditorBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
+      if (!nextHidden && liveTextarea) {
+        if (!liveTextarea.value) {
+          liveTextarea.value = policySources[activePolicyFile] || '';
+        }
+        if (typeof liveTextarea.focus === 'function') {
+          liveTextarea.focus();
+        }
       }
     });
   }
@@ -1173,6 +1460,7 @@
   if (verifyLiveBtn && liveTextarea) {
     verifyLiveBtn.addEventListener('click', async function () {
       const content = liveTextarea.value;
+      verifyLiveBtn.setAttribute('aria-busy', 'true');
       try {
         const res = await fetch('/api/backtest', {
           method: 'POST',
@@ -1185,21 +1473,51 @@
         if (res.ok) {
           const data = await res.json();
           const diags = data.diagnostics || [];
-          renderPolicySourceLines(activePolicyFile, content, diags);
           if (diags.length > 0) {
+            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
             applyDomState('fail-open-caught', { diagCount: diags.length, diagnostics: diags });
           } else if (data.blocked_plans_count === 0) {
+            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
             applyDomState('enforce-ready');
+            announceStatus('Live verification complete: 0 repositories blocked, safe to enforce.', 'polite');
           } else {
+            const totalRepos = data.total_repos_analyzed || 3;
+            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
             applyDomState('violations-detected', {
-              totalRepos: data.total_repos_analyzed || 3,
+              totalRepos: totalRepos,
               blockedRepos: data.blocked_plans_count,
               totalViolations: data.total_violations
             });
+            announceStatus(
+              'Live verification complete: ' +
+                data.blocked_plans_count +
+                ' of ' +
+                totalRepos +
+                ' repositories blocked with ' +
+                data.total_violations +
+                ' violation' +
+                (data.total_violations === 1 ? '' : 's') +
+                '.',
+              'polite'
+            );
           }
+        } else {
+          let errData = {};
+          try {
+            errData = await res.json();
+          } catch (_parseErr) {
+            errData = {};
+          }
+          announceStatus(
+            'Live verification failed: ' + (errData.error || ('HTTP ' + res.status)),
+            'assertive'
+          );
         }
       } catch (_err) {
-        renderPolicySourceLines(activePolicyFile, content, []);
+        renderPolicySourceLines(activePolicyFile, content, [], { announce: false });
+        announceStatus('Live verification failed due to a network error.', 'assertive');
+      } finally {
+        verifyLiveBtn.removeAttribute('aria-busy');
       }
     });
   }
@@ -1216,6 +1534,7 @@
   const applyPatchBtn = document.getElementById('btn-apply-patch');
   if (applyPatchBtn) {
     applyPatchBtn.addEventListener('click', async function () {
+      applyPatchBtn.setAttribute('aria-busy', 'true');
       try {
         const res = await fetch('/api/apply', {
           method: 'POST',
@@ -1225,14 +1544,18 @@
         if (res.ok) {
           const ws = await res.json();
           renderFullWorkspaceFromAPI(ws);
-          setView('backtest');
+          setView('backtest', { focusTarget: 'panel-heading' });
+          announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
           return;
         }
       } catch (_err) {
         // Fallback
+      } finally {
+        applyPatchBtn.removeAttribute('aria-busy');
       }
-      await syncFromServerState('enforce-ready');
-      setView('backtest');
+      const ws = await syncFromServerState('enforce-ready');
+      setView('backtest', { focusTarget: 'panel-heading' });
+      announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
     });
   }
 
@@ -1257,9 +1580,17 @@
   // Verdict CTA Run Full Corpus Simulation button
   const runSimBtn = document.getElementById('btn-run-sim');
   if (runSimBtn) {
-    runSimBtn.addEventListener('click', function () {
+    runSimBtn.addEventListener('click', async function () {
       const cur = root.getAttribute('data-state') || 'violations-detected';
-      syncFromServerState(cur === 'empty' ? 'violations-detected' : cur);
+      runSimBtn.setAttribute('aria-busy', 'true');
+      try {
+        const ws = await syncFromServerState(cur === 'empty' ? 'violations-detected' : cur);
+        if (!ws || ws.state !== 'fail-open-caught') {
+          announceStatus('Simulation complete. ' + getVerdictAnnouncement(ws), 'polite');
+        }
+      } finally {
+        runSimBtn.removeAttribute('aria-busy');
+      }
     });
   }
 
