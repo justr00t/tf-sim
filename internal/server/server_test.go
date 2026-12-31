@@ -198,7 +198,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			t.Fatalf("expected 200 OK for GET /app.js, got %d", rec.Code)
 		}
 		js := rec.Body.String()
-		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/remediate", "/api/apply"} {
+		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/apply"} {
 			if !strings.Contains(js, endpoint) {
 				t.Errorf("expected app.js to reference endpoint %q", endpoint)
 			}
@@ -593,6 +593,39 @@ func TestServer_PostRemediateAndApply_SandboxVsDisk(t *testing.T) {
 			t.Errorf("expected 0 blocked plans and 0 violations after apply, got blocked=%d violations=%d",
 				applyResp.BlockedPlansCount, applyResp.TotalViolations)
 		}
+		if applyResp.EmptyWorkspace {
+			t.Error("expected EmptyWorkspace == false after apply")
+		}
+		if applyResp.CustomUploaded {
+			t.Error("expected CustomUploaded == false for default workspace")
+		}
+		if applyResp.ActivePolicy != "testdata/policies/storage_encryption.rego" {
+			t.Errorf("expected ActivePolicy %q, got %q", "testdata/policies/storage_encryption.rego", applyResp.ActivePolicy)
+		}
+		if applyResp.ActivePolicyName != "storage_encryption.rego" {
+			t.Errorf("expected ActivePolicyName %q, got %q", "storage_encryption.rego", applyResp.ActivePolicyName)
+		}
+		if applyResp.CorpusDir != "testdata/plans" {
+			t.Errorf("expected CorpusDir %q, got %q", "testdata/plans", applyResp.CorpusDir)
+		}
+		if applyResp.SchemaPath != "testdata/schemas/multicloud_schema.json" {
+			t.Errorf("expected SchemaPath %q, got %q", "testdata/schemas/multicloud_schema.json", applyResp.SchemaPath)
+		}
+		if applyResp.ReposDir != "testdata/repos" {
+			t.Errorf("expected ReposDir %q, got %q", "testdata/repos", applyResp.ReposDir)
+		}
+		if applyResp.EvalDurationMs < 0 {
+			t.Errorf("expected EvalDurationMs >= 0, got %v", applyResp.EvalDurationMs)
+		}
+		if applyResp.EvalDurationMs != applyResp.EvalMs {
+			t.Errorf("expected EvalDurationMs (%v) == EvalMs (%v)", applyResp.EvalDurationMs, applyResp.EvalMs)
+		}
+		if applyResp.Workers <= 0 {
+			t.Errorf("expected Workers > 0, got %d", applyResp.Workers)
+		}
+		if !strings.Contains(applyResp.RawPolicySource, "package tfsim") || !strings.Contains(applyResp.RawPolicySource, "https_traffic_only_enabled") {
+			t.Errorf("expected RawPolicySource to contain default policy source, got %q", applyResp.RawPolicySource)
+		}
 
 		// Subsequent POST /api/backtest must report 0 impacted repos (Enforce-Ready).
 		btReq := newJSONRequest(http.MethodPost, "/api/backtest", bytes.NewReader([]byte(`{}`)))
@@ -625,6 +658,65 @@ func TestServer_PostRemediateAndApply_SandboxVsDisk(t *testing.T) {
 		if resetResp.State != StateViolationsDetected || resetResp.BlockedPlansCount != 3 || resetResp.TotalViolations != 3 {
 			t.Errorf("expected reset state %q with 3 blocked plans, got state=%q blocked=%d violations=%d",
 				StateViolationsDetected, resetResp.State, resetResp.BlockedPlansCount, resetResp.TotalViolations)
+		}
+		if resetResp.EmptyWorkspace {
+			t.Error("expected EmptyWorkspace == false after reset")
+		}
+		if resetResp.CustomUploaded {
+			t.Error("expected CustomUploaded == false after reset")
+		}
+		if resetResp.ActivePolicy != "testdata/policies/storage_encryption.rego" {
+			t.Errorf("expected reset ActivePolicy %q, got %q", "testdata/policies/storage_encryption.rego", resetResp.ActivePolicy)
+		}
+		if resetResp.ActivePolicyName != "storage_encryption.rego" {
+			t.Errorf("expected reset ActivePolicyName %q, got %q", "storage_encryption.rego", resetResp.ActivePolicyName)
+		}
+		if resetResp.CorpusDir != "testdata/plans" {
+			t.Errorf("expected reset CorpusDir %q, got %q", "testdata/plans", resetResp.CorpusDir)
+		}
+		if resetResp.SchemaPath != "testdata/schemas/multicloud_schema.json" {
+			t.Errorf("expected reset SchemaPath %q, got %q", "testdata/schemas/multicloud_schema.json", resetResp.SchemaPath)
+		}
+		if resetResp.ReposDir != "testdata/repos" {
+			t.Errorf("expected reset ReposDir %q, got %q", "testdata/repos", resetResp.ReposDir)
+		}
+		if resetResp.EvalDurationMs < 0 {
+			t.Errorf("expected reset EvalDurationMs >= 0, got %v", resetResp.EvalDurationMs)
+		}
+		if resetResp.Workers <= 0 {
+			t.Errorf("expected reset Workers > 0, got %d", resetResp.Workers)
+		}
+		if !strings.Contains(resetResp.RawPolicySource, "package tfsim") || !strings.Contains(resetResp.RawPolicySource, "https_traffic_only_enabled") {
+			t.Errorf("expected reset RawPolicySource to contain default policy source, got %q", resetResp.RawPolicySource)
+		}
+
+		// Switching from broken_fail_open.rego via POST /api/apply should return the default policy metadata.
+		srv.mu.Lock()
+		srv.activePolicyRel = "testdata/policies/broken_fail_open.rego"
+		srv.mu.Unlock()
+		failOpenApplyReq := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader([]byte(`{"write":false}`)))
+		failOpenApplyRec := httptest.NewRecorder()
+		srv.ServeHTTP(failOpenApplyRec, failOpenApplyReq)
+		if failOpenApplyRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK when applying from broken_fail_open.rego, got %d: %s", failOpenApplyRec.Code, failOpenApplyRec.Body.String())
+		}
+		var switchedResp ApplyResponse
+		if err := json.Unmarshal(failOpenApplyRec.Body.Bytes(), &switchedResp); err != nil {
+			t.Fatalf("unmarshaling switched ApplyResponse: %v", err)
+		}
+		if switchedResp.ActivePolicy != "testdata/policies/storage_encryption.rego" || switchedResp.ActivePolicyName != "storage_encryption.rego" {
+			t.Errorf("expected apply from broken_fail_open.rego to switch to default policy, got active_policy=%q active_policy_name=%q",
+				switchedResp.ActivePolicy, switchedResp.ActivePolicyName)
+		}
+		if !strings.Contains(switchedResp.RawPolicySource, "package tfsim") || !strings.Contains(switchedResp.RawPolicySource, "https_traffic_only_enabled") {
+			t.Errorf("expected switched RawPolicySource to contain default policy source, got %q", switchedResp.RawPolicySource)
+		}
+		// Reset again so subsequent assertions see clean state.
+		cleanResetReq := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader(resetBody))
+		cleanResetRec := httptest.NewRecorder()
+		srv.ServeHTTP(cleanResetRec, cleanResetReq)
+		if cleanResetRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK on cleanup reset, got %d", cleanResetRec.Code)
 		}
 
 		// Verify git-tracked testdata/repos/*.tf files on disk are 100% unmodified.
@@ -1718,6 +1810,226 @@ resource "aws_ebs_volume" "var_driven" {
 	})
 }
 
+// TestServer_Security_RestrictPolicyReadsToBoundedRego verifies that all HTTP policy entry points
+// reject non-.rego files, directories, escaping/non-.rego symlinks, and oversized .rego files
+// with HTTP 400 without leaking file contents, while allowing valid .rego and .REGO files.
+func TestServer_Security_RestrictPolicyReadsToBoundedRego(t *testing.T) {
+	wsDir := copyWorkspaceToTemp(t)
+
+	const canaryMarker = "TF_SIM_SECRET_CANARY_DO_NOT_LEAK_9f1c8495"
+
+	nonRegoFiles := map[string]string{
+		"canary.env":       "API_KEY=" + canaryMarker + "\n",
+		"terraform.tfvars": "db_password = \"" + canaryMarker + "\"\n",
+		".git/config":      "[core]\n\trepositoryformatversion = 0\n\t# " + canaryMarker + "\n",
+	}
+	for rel, content := range nonRegoFiles {
+		abs := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir for %s: %v", rel, err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Create a directory with a .rego suffix to ensure directories are rejected.
+	if err := os.MkdirAll(filepath.Join(wsDir, "dir.rego"), 0o755); err != nil {
+		t.Fatalf("mkdir dir.rego: %v", err)
+	}
+
+	// Create an uppercase .REGO valid policy file.
+	validPolicyBytes, err := os.ReadFile(filepath.Join(wsDir, "testdata", "policies", "storage_encryption.rego"))
+	if err != nil {
+		t.Fatalf("read baseline policy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "testdata", "policies", "UPPER_POLICY.REGO"), validPolicyBytes, 0o600); err != nil {
+		t.Fatalf("write UPPER_POLICY.REGO: %v", err)
+	}
+
+	// Create an oversized .rego file (> MaxPolicyFileBytes) with a unique canary prefix.
+	const oversizedMarker = "TF_SIM_OVERSIZED_CANARY_MARKER_7b2e"
+	oversizedContent := []byte("# " + oversizedMarker + "\n" + strings.Repeat("a", MaxPolicyFileBytes+1024))
+	if err := os.WriteFile(filepath.Join(wsDir, "testdata", "policies", "oversized.rego"), oversizedContent, 0o600); err != nil {
+		t.Fatalf("write oversized.rego: %v", err)
+	}
+
+	// Create symlinks where supported: one pointing to canary.env inside workspace, one escaping workspace.
+	outsideDir := t.TempDir()
+	outsidePolicy := filepath.Join(outsideDir, "outside.rego")
+	if err := os.WriteFile(outsidePolicy, []byte("# "+canaryMarker+"\npackage terraform.security\n"), 0o600); err != nil {
+		t.Fatalf("write outside.rego: %v", err)
+	}
+	symlinkToEnvPath := filepath.Join(wsDir, "testdata", "policies", "link_to_env.rego")
+	symlinkEscapePath := filepath.Join(wsDir, "testdata", "policies", "escape.rego")
+	symlinksCreated := os.Symlink(filepath.Join(wsDir, "canary.env"), symlinkToEnvPath) == nil &&
+		os.Symlink(outsidePolicy, symlinkEscapePath) == nil
+
+	newIsolatedServer := func(t *testing.T) *Server {
+		t.Helper()
+		srv, err := NewServer(Config{
+			Addr:         "127.0.0.1:0",
+			WorkspaceDir: wsDir,
+			PolicyPath:   "testdata/policies/storage_encryption.rego",
+			SchemaPath:   "testdata/schemas/multicloud_schema.json",
+			CorpusDir:    "testdata/plans",
+			ReposDir:     "testdata/repos",
+			Workers:      2,
+			AllowWrite:   false,
+		})
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
+		return srv
+	}
+
+	type endpointCase struct {
+		name   string
+		method string
+		target func(policyPath string) string
+		body   func(policyPath string) any
+	}
+	endpoints := []endpointCase{
+		{
+			name:   "POST_Verify",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/verify" },
+			body:   func(p string) any { return VerifyRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_WorkspaceConfigure_WithState",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/workspace/configure" },
+			body:   func(p string) any { return WorkspaceConfigureRequest{State: StateViolationsDetected, PolicyPath: p} },
+		},
+		{
+			name:   "POST_Backtest",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/backtest" },
+			body:   func(p string) any { return BacktestRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_WorkspaceConfigure",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/workspace/configure" },
+			body:   func(p string) any { return WorkspaceConfigureRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_Remediate",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/remediate" },
+			body:   func(p string) any { return RemediateRequest{PolicyPath: p} },
+		},
+		{
+			name:   "POST_Apply",
+			method: http.MethodPost,
+			target: func(string) string { return "/api/apply" },
+			body:   func(p string) any { return ApplyRequest{PolicyPath: p} },
+		},
+	}
+
+	sendReq := func(srv *Server, ep endpointCase, policyPath string) *httptest.ResponseRecorder {
+		var bodyReader io.Reader
+		if ep.body != nil {
+			raw, _ := json.Marshal(ep.body(policyPath))
+			bodyReader = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(ep.method, "http://127.0.0.1"+ep.target(policyPath), bodyReader)
+		if ep.body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("RejectsNonRegoFilesAcrossAllEndpoints", func(t *testing.T) {
+		badPaths := []string{"canary.env", "terraform.tfvars", ".git/config", "dir.rego"}
+		if symlinksCreated {
+			badPaths = append(badPaths,
+				"testdata/policies/link_to_env.rego",
+				"testdata/policies/escape.rego",
+			)
+		}
+		for _, badPath := range badPaths {
+			for _, ep := range endpoints {
+				t.Run(ep.name+"_"+badPath, func(t *testing.T) {
+					srv := newIsolatedServer(t)
+					rec := sendReq(srv, ep, badPath)
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("expected 400 Bad Request for %s with %q, got %d: %s", ep.name, badPath, rec.Code, rec.Body.String())
+					}
+					if strings.Contains(rec.Body.String(), canaryMarker) {
+						t.Fatalf("response leaked canary marker for %s with %q: %s", ep.name, badPath, rec.Body.String())
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("RejectsOversizedRegoFilesAcrossEndpoints", func(t *testing.T) {
+		oversizedEndpoints := endpoints[:4] // verify, workspace/configure (state), backtest, workspace/configure
+		for _, ep := range oversizedEndpoints {
+			t.Run(ep.name, func(t *testing.T) {
+				srv := newIsolatedServer(t)
+				rec := sendReq(srv, ep, "testdata/policies/oversized.rego")
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400 Bad Request for oversized.rego on %s, got %d: %s", ep.name, rec.Code, rec.Body.String())
+				}
+				body := rec.Body.String()
+				if strings.Contains(body, oversizedMarker) {
+					t.Fatalf("response leaked oversized file content on %s", ep.name)
+				}
+				if !strings.Contains(body, "maximum allowed size") {
+					t.Errorf("expected size limit error message on %s, got %s", ep.name, body)
+				}
+			})
+		}
+	})
+
+	t.Run("AllowsValidRegoAndUppercaseRegoFiles", func(t *testing.T) {
+		validPaths := []string{
+			"testdata/policies/storage_encryption.rego",
+			"testdata/policies/UPPER_POLICY.REGO",
+		}
+		for _, vp := range validPaths {
+			for _, ep := range endpoints[:4] {
+				t.Run(ep.name+"_"+filepath.Base(vp), func(t *testing.T) {
+					srv := newIsolatedServer(t)
+					rec := sendReq(srv, ep, vp)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("expected 200 OK for valid policy %q on %s, got %d: %s", vp, ep.name, rec.Code, rec.Body.String())
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("ReadPolicyFileUnderRoot_ExactBoundaryCap", func(t *testing.T) {
+		exactPath := filepath.Join(wsDir, "testdata", "policies", "exact_cap.rego")
+		exactData := bytes.Repeat([]byte("#"), MaxPolicyFileBytes)
+		if err := os.WriteFile(exactPath, exactData, 0o600); err != nil {
+			t.Fatalf("write exact_cap.rego: %v", err)
+		}
+		got, err := readPolicyFileUnderRoot(wsDir, exactPath)
+		if err != nil {
+			t.Fatalf("expected file of exact MaxPolicyFileBytes to succeed, got %v", err)
+		}
+		if len(got) != MaxPolicyFileBytes {
+			t.Fatalf("expected %d bytes, got %d", MaxPolicyFileBytes, len(got))
+		}
+
+		overPath := filepath.Join(wsDir, "testdata", "policies", "over_cap.rego")
+		overData := bytes.Repeat([]byte("#"), MaxPolicyFileBytes+1)
+		if err := os.WriteFile(overPath, overData, 0o600); err != nil {
+			t.Fatalf("write over_cap.rego: %v", err)
+		}
+		if _, err := readPolicyFileUnderRoot(wsDir, overPath); err == nil {
+			t.Fatal("expected file of MaxPolicyFileBytes+1 to be rejected, got nil error")
+		}
+	})
+}
+
 // TestServer_Security_HostHeaderValidation verifies DNS rebinding protection via Host header validation
 // across GET and POST routes, loopback bindings, explicit bind hosts, wildcard bindings, and AllowedHosts.
 func TestServer_Security_HostHeaderValidation(t *testing.T) {
@@ -2375,5 +2687,65 @@ func BenchmarkServer_GetWorkspacePayload(b *testing.B) {
 			totalBytes += int64(rec.Body.Len())
 		}
 		b.ReportMetric(float64(totalBytes)/float64(b.N), "B/response")
+	})
+}
+
+// TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify ensures Stage C Apply Patch renders
+// POST /api/apply directly without a follow-up GET /api/workspace and Stage B Live Verify
+// executes only POST /api/backtest without a discarded POST /api/remediate request.
+func TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify(t *testing.T) {
+	raw, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+	src := string(raw)
+
+	extractBlock := func(startMarker, endMarker string) string {
+		t.Helper()
+		startIdx := strings.Index(src, startMarker)
+		if startIdx == -1 {
+			t.Fatalf("start marker %q not found in embedded static/app.js", startMarker)
+		}
+		rest := src[startIdx:]
+		endIdx := strings.Index(rest, endMarker)
+		if endIdx == -1 {
+			t.Fatalf("end marker %q not found after %q in embedded static/app.js", endMarker, startMarker)
+		}
+		return rest[:endIdx]
+	}
+
+	t.Run("LiveVerify_SingleBacktestRequest_NoRemediateCall", func(t *testing.T) {
+		block := extractBlock("if (verifyLiveBtn && liveTextarea)", "if (resetEditorBtn && liveTextarea)")
+		if !strings.Contains(block, "fetch('/api/backtest'") {
+			t.Error("expected btn-verify-live handler to call fetch('/api/backtest')")
+		}
+		if strings.Contains(block, "/api/remediate") {
+			t.Error("btn-verify-live handler must not call /api/remediate")
+		}
+		if got := strings.Count(block, "fetch("); got != 1 {
+			t.Errorf("expected exactly 1 fetch() call in btn-verify-live handler, got %d", got)
+		}
+	})
+
+	t.Run("ApplyPatch_SingleApplyRequest_NoWorkspaceRefetch", func(t *testing.T) {
+		block := extractBlock("const applyPatchBtn = document.getElementById('btn-apply-patch');", "// Stage C Export .patch File button")
+		if !strings.Contains(block, "fetch('/api/apply'") {
+			t.Error("expected btn-apply-patch handler to call fetch('/api/apply')")
+		}
+		if strings.Contains(block, "/api/workspace") {
+			t.Error("btn-apply-patch handler must not call /api/workspace")
+		}
+		if !strings.Contains(block, "await res.json()") {
+			t.Error("expected btn-apply-patch handler to parse POST /api/apply JSON response")
+		}
+		if !strings.Contains(block, "renderFullWorkspaceFromAPI(") {
+			t.Error("expected btn-apply-patch handler to pass ApplyResponse directly to renderFullWorkspaceFromAPI")
+		}
+		if !strings.Contains(block, "syncFromServerState('enforce-ready')") {
+			t.Error("expected btn-apply-patch handler to retain fallback to syncFromServerState('enforce-ready')")
+		}
+		if got := strings.Count(block, "fetch("); got != 1 {
+			t.Errorf("expected exactly 1 fetch() call in btn-apply-patch handler, got %d", got)
+		}
 	})
 }

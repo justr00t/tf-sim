@@ -1132,18 +1132,6 @@
               blockedRepos: data.blocked_plans_count,
               totalViolations: data.total_violations
             });
-            try {
-              await fetch('/api/remediate', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  policy_path: activePolicyRelPath || ('testdata/policies/' + activePolicyFile),
-                  policy_content: content
-                })
-              });
-            } catch (_remErr) {
-              // Ignore optional remediate refresh failure
-            }
           }
         }
       } catch (_err) {
@@ -1171,13 +1159,10 @@
           body: JSON.stringify({ repo: 'all', write: Boolean(workspaceAllowWrite) })
         });
         if (res.ok) {
-          const wsRes = await fetch('/api/workspace');
-          if (wsRes.ok) {
-            const ws = await wsRes.json();
-            renderFullWorkspaceFromAPI(ws);
-            setView('backtest');
-            return;
-          }
+          const ws = await res.json();
+          renderFullWorkspaceFromAPI(ws);
+          setView('backtest');
+          return;
         }
       } catch (_err) {
         // Fallback
