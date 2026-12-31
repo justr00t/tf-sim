@@ -250,6 +250,8 @@ select.tactile-select {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
+  min-height: 24px;
+  min-width: 24px;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -268,8 +270,10 @@ button.state-pill:active,
 button.stage-tab:active,
 button.deep-link-btn:active,
 button.state-pill[aria-pressed="true"],
+button.state-pill[aria-expanded="true"],
 button.stage-tab[aria-selected="true"],
-button.deep-link-btn[aria-pressed="true"] {
+button.deep-link-btn[aria-pressed="true"],
+button.deep-link-btn[aria-expanded="true"] {
   background-color: var(--accent-solid);
   color: var(--accent-on-solid);
   transform: translate(2px, 2px);
@@ -755,6 +759,10 @@ span.code-inline {
   background-color: var(--surface);
   display: flex;
   flex-direction: column;
+}
+
+.rego-editor-drawer[hidden] {
+  display: none;
 }
 
 textarea.rego-live-textarea {
