@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1490,6 +1491,279 @@ func TestCLI_InvalidSeverityAndExceptionsFlags_ReturnExitError2(t *testing.T) {
 			code := Execute(ctx, tc.args, &stdout, &stderr)
 			if code != ExitError {
 				t.Errorf("%s: expected ExitError (%d), got %d; stderr: %s", tc.name, ExitError, code, stderr.String())
+			}
+			if stderr.Len() == 0 {
+				t.Errorf("%s: expected non-empty stderr", tc.name)
+			}
+		})
+	}
+}
+
+type cliJUnitTestSuites struct {
+	XMLName  xml.Name `xml:"testsuites"`
+	Tests    int      `xml:"tests,attr"`
+	Failures int      `xml:"failures,attr"`
+	Skipped  int      `xml:"skipped,attr"`
+}
+
+func TestCLI_MultiOutputAndJUnit(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	brokenPolicyPath := filepath.Join("..", "..", "testdata", "policies", "broken_fail_open.rego")
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	planPath := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+	plansDir := filepath.Join("..", "..", "testdata", "plans")
+	tfDir := filepath.Join("..", "..", "testdata", "repos", "payments-aws")
+
+	t.Run("Eval_MultipleFilesOnly_NoStdout", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		mdPath := filepath.Join(tmpDir, "nested", "reports", "eval.md")
+		sarifPath := filepath.Join(tmpDir, "nested", "reports", "eval.sarif")
+		junitPath := filepath.Join(tmpDir, "nested", "reports", "eval-junit.xml")
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--output", "markdown=" + mdPath,
+			"--output", "sarif=" + sarifPath,
+			"--output", "junit=" + junitPath,
+		}, &stdout, &stderr)
+
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s", ExitViolation, code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout when --output is set without --format or stdout target, got:\n%s", stdout.String())
+		}
+
+		mdBytes, err := os.ReadFile(mdPath)
+		if err != nil {
+			t.Fatalf("read markdown output: %v", err)
+		}
+		if !strings.Contains(string(mdBytes), "AWS-S3-ENCRYPT-001") {
+			t.Errorf("expected markdown file to contain AWS-S3-ENCRYPT-001, got:\n%s", string(mdBytes))
+		}
+
+		sarifBytes, err := os.ReadFile(sarifPath)
+		if err != nil {
+			t.Fatalf("read sarif output: %v", err)
+		}
+		if !strings.Contains(string(sarifBytes), `"version": "2.1.0"`) {
+			t.Errorf("expected SARIF 2.1.0 content, got:\n%s", string(sarifBytes))
+		}
+
+		junitBytes, err := os.ReadFile(junitPath)
+		if err != nil {
+			t.Fatalf("read junit output: %v", err)
+		}
+		var suites cliJUnitTestSuites
+		if err := xml.Unmarshal(junitBytes, &suites); err != nil {
+			t.Fatalf("unmarshal junit XML: %v\n%s", err, string(junitBytes))
+		}
+		if suites.Failures < 1 {
+			t.Errorf("expected >= 1 JUnit failure, got %+v", suites)
+		}
+	})
+
+	t.Run("Eval_FormatPlusFileOutput_WritesBoth", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		junitPath := filepath.Join(tmpDir, "junit.xml")
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--format", "table",
+			"--output", "junit=" + junitPath,
+		}, &stdout, &stderr)
+
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s", ExitViolation, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "AWS-S3-ENCRYPT-001") {
+			t.Errorf("expected table output on stdout, got:\n%s", stdout.String())
+		}
+		if _, err := os.Stat(junitPath); err != nil {
+			t.Errorf("expected junit file to exist: %v", err)
+		}
+	})
+
+	t.Run("Verify_OutputStdoutDashAndFile", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		junitPath := filepath.Join(tmpDir, "verify.xml")
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"verify",
+			"--policy", brokenPolicyPath,
+			"--schema", schemaPath,
+			"--output", "json=-",
+			"--output", "junit=" + junitPath,
+		}, &stdout, &stderr)
+
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s", ExitViolation, code, stderr.String())
+		}
+		var res model.VerificationResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("expected JSON on stdout, got error %v:\n%s", err, stdout.String())
+		}
+		if res.Valid {
+			t.Errorf("expected invalid verification result")
+		}
+		junitBytes, err := os.ReadFile(junitPath)
+		if err != nil {
+			t.Fatalf("read verify junit: %v", err)
+		}
+		var suites cliJUnitTestSuites
+		if err := xml.Unmarshal(junitBytes, &suites); err != nil {
+			t.Fatalf("unmarshal verify junit XML: %v", err)
+		}
+		if suites.Failures < 1 {
+			t.Errorf("expected >= 1 verify JUnit failure, got %+v", suites)
+		}
+	})
+
+	t.Run("Backtest_OutputOmittedPathStdoutAndJUnitFile", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		junitPath := filepath.Join(tmpDir, "backtest.xml")
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"backtest",
+			"--policy", policyPath,
+			"--plans-dir", plansDir,
+			"--output", "table",
+			"--output", "junit=" + junitPath,
+		}, &stdout, &stderr)
+
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s", ExitViolation, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "BLAST-RADIUS SIMULATION REPORT") {
+			t.Errorf("expected table report on stdout, got:\n%s", stdout.String())
+		}
+		junitBytes, err := os.ReadFile(junitPath)
+		if err != nil {
+			t.Fatalf("read backtest junit: %v", err)
+		}
+		var suites cliJUnitTestSuites
+		if err := xml.Unmarshal(junitBytes, &suites); err != nil {
+			t.Fatalf("unmarshal backtest junit XML: %v", err)
+		}
+		if suites.Failures != 3 {
+			t.Errorf("expected 3 backtest JUnit failures, got %+v", suites)
+		}
+	})
+
+	t.Run("Remediate_MultiOutput_MarkdownAndJUnit", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		mdPath := filepath.Join(tmpDir, "remediate.md")
+		junitPath := filepath.Join(tmpDir, "remediate.xml")
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate",
+			"--policy", policyPath,
+			"--plan", planPath,
+			"--tf-dir", tfDir,
+			"--output", "markdown=" + mdPath,
+			"--output", "junit=" + junitPath,
+		}, &stdout, &stderr)
+
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout, got:\n%s", stdout.String())
+		}
+		mdBytes, err := os.ReadFile(mdPath)
+		if err != nil {
+			t.Fatalf("read remediate markdown: %v", err)
+		}
+		if !strings.Contains(string(mdBytes), "```diff") {
+			t.Errorf("expected diff block in remediate markdown, got:\n%s", string(mdBytes))
+		}
+		junitBytes, err := os.ReadFile(junitPath)
+		if err != nil {
+			t.Fatalf("read remediate junit: %v", err)
+		}
+		var suites cliJUnitTestSuites
+		if err := xml.Unmarshal(junitBytes, &suites); err != nil {
+			t.Fatalf("unmarshal remediate junit XML: %v", err)
+		}
+		if suites.Tests < 1 || suites.Failures != 0 {
+			t.Errorf("expected passing remediate JUnit cases, got %+v", suites)
+		}
+	})
+}
+
+func TestCLI_InvalidOutputTargets_ReturnExitError2(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	planPath := filepath.Join("..", "..", "testdata", "plans", "repo_payments_aws.json")
+	tmpDir := t.TempDir()
+	dupFile := filepath.Join(tmpDir, "dup.json")
+	existingDir := filepath.Join(tmpDir, "existing_dir")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatalf("mkdir existing_dir: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "BadFormatInOutput",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--output", "yaml=" + filepath.Join(tmpDir, "out.yaml")},
+		},
+		{
+			name: "EmptyOutputValue",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--output", ""},
+		},
+		{
+			name: "EmptyPathAfterEquals",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--output", "json="},
+		},
+		{
+			name: "DuplicateFilePath",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--output", "json=" + dupFile, "--output", "sarif=" + dupFile},
+		},
+		{
+			name: "DuplicateNormalizedFilePath",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--output", "json=" + dupFile, "--output", "sarif=" + filepath.Join(tmpDir, ".", "dup.json")},
+		},
+		{
+			name: "MultipleStdoutTargets",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--output", "table", "--output", "json=-"},
+		},
+		{
+			name: "FormatAndStdoutOutputConflict",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--format", "table", "--output", "json"},
+		},
+		{
+			name: "FormatAndDashOutputConflict",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--format", "table", "--output", "json=-"},
+		},
+		{
+			name: "UnwritableTargetIsDirectory",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--output", "json=" + existingDir},
+		},
+		{
+			name: "PreEvalValidationFailsBeforeMissingPlanRead",
+			args: []string{"eval", "--policy", "nonexistent.rego", "--plan", "nonexistent.json", "--output", "bogus=out.txt"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, tc.args, &stdout, &stderr)
+			if code != ExitError {
+				t.Errorf("%s: expected ExitError (%d), got %d; stderr: %s; stdout: %s", tc.name, ExitError, code, stderr.String(), stdout.String())
 			}
 			if stderr.Len() == 0 {
 				t.Errorf("%s: expected non-empty stderr", tc.name)

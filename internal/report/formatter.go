@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ const (
 	FormatJSON     = "json"
 	FormatMarkdown = "markdown"
 	FormatSARIF    = "sarif"
+	FormatJUnit    = "junit"
 )
 
 const (
@@ -94,14 +96,19 @@ type sarifLogicalLocation struct {
 	Kind               string `json:"kind,omitempty"`
 }
 
+// NormalizeFormat validates and canonicalizes the requested output format.
+func NormalizeFormat(format string) (string, error) {
+	return normalizeFormat(format)
+}
+
 // normalizeFormat validates and canonicalizes the requested output format.
 func normalizeFormat(format string) (string, error) {
 	norm := strings.ToLower(strings.TrimSpace(format))
 	switch norm {
-	case FormatTable, FormatJSON, FormatMarkdown, FormatSARIF:
+	case FormatTable, FormatJSON, FormatMarkdown, FormatSARIF, FormatJUnit:
 		return norm, nil
 	default:
-		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF)
+		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF, FormatJUnit)
 	}
 }
 
@@ -152,7 +159,7 @@ func newSARIFLog(rules []sarifReportingDescriptor, results []sarifResult) (strin
 	return string(data), nil
 }
 
-// FormatVerificationResult formats a static AST verification result across table, json, markdown, or sarif formats.
+// FormatVerificationResult formats a static AST verification result across table, json, markdown, sarif, or junit formats.
 func FormatVerificationResult(res *model.VerificationResult, format string) (string, error) {
 	if res == nil {
 		return "", fmt.Errorf("verification result cannot be nil")
@@ -172,6 +179,9 @@ func FormatVerificationResult(res *model.VerificationResult, format string) (str
 
 	case FormatSARIF:
 		return formatVerificationSARIF(res)
+
+	case FormatJUnit:
+		return formatVerificationJUnit(res)
 
 	case FormatTable:
 		var b strings.Builder
@@ -219,7 +229,7 @@ func FormatVerificationResult(res *model.VerificationResult, format string) (str
 		return b.String(), nil
 
 	default:
-		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF)
+		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF, FormatJUnit)
 	}
 }
 
@@ -296,7 +306,7 @@ func formatVerificationSARIF(res *model.VerificationResult) (string, error) {
 	return newSARIFLog(rules, results)
 }
 
-// FormatEvalResult formats a single plan evaluation result across table, json, markdown, or sarif formats.
+// FormatEvalResult formats a single plan evaluation result across table, json, markdown, sarif, or junit formats.
 func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 	if res == nil {
 		return "", fmt.Errorf("eval result cannot be nil")
@@ -316,6 +326,9 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 
 	case FormatSARIF:
 		return formatEvalSARIF(res)
+
+	case FormatJUnit:
+		return formatEvalJUnit(res)
 
 	case FormatTable:
 		var b strings.Builder
@@ -399,7 +412,7 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 		return b.String(), nil
 
 	default:
-		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF)
+		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF, FormatJUnit)
 	}
 }
 
@@ -426,7 +439,7 @@ func formatEvalSARIF(res *model.EvalResult) (string, error) {
 	return newSARIFLog(rules, results)
 }
 
-// FormatBlastRadiusReport formats a cross-repo blast-radius backtest report across table, json, markdown, or sarif formats.
+// FormatBlastRadiusReport formats a cross-repo blast-radius backtest report across table, json, markdown, sarif, or junit formats.
 func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (string, error) {
 	if rep == nil {
 		return "", fmt.Errorf("blast radius report cannot be nil")
@@ -446,6 +459,9 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 
 	case FormatSARIF:
 		return formatBlastRadiusSARIF(rep)
+
+	case FormatJUnit:
+		return formatBlastRadiusJUnit(rep)
 
 	case FormatTable:
 		var b strings.Builder
@@ -623,7 +639,7 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 		return b.String(), nil
 
 	default:
-		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF)
+		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF, FormatJUnit)
 	}
 }
 
@@ -783,7 +799,7 @@ func buildSARIFWaiverSuppression(w *model.WaiverInfo) []sarifSuppression {
 	}
 }
 
-// FormatRemediationPatches formats a slice of remediation patches across table, json, markdown, or sarif formats.
+// FormatRemediationPatches formats a slice of remediation patches across table, json, markdown, sarif, or junit formats.
 func FormatRemediationPatches(patches []model.RemediationPatch, format string) (string, error) {
 	norm, err := normalizeFormat(format)
 	if err != nil {
@@ -792,6 +808,9 @@ func FormatRemediationPatches(patches []model.RemediationPatch, format string) (
 
 	if norm == FormatSARIF {
 		return formatRemediationSARIF(patches)
+	}
+	if norm == FormatJUnit {
+		return formatRemediationPatchesJUnit(patches)
 	}
 
 	if len(patches) == 0 {
@@ -820,11 +839,11 @@ func FormatRemediationPatches(patches []model.RemediationPatch, format string) (
 		return b.String(), nil
 
 	default:
-		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF)
+		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF, FormatJUnit)
 	}
 }
 
-// FormatRemediationReport formats a full RemediationReport (patches, skipped diagnostics, and summary) across table, json, markdown, or sarif formats.
+// FormatRemediationReport formats a full RemediationReport (patches, skipped diagnostics, and summary) across table, json, markdown, sarif, or junit formats.
 func FormatRemediationReport(rep *model.RemediationReport, format string) (string, error) {
 	norm, err := normalizeFormat(format)
 	if err != nil {
@@ -843,6 +862,9 @@ func FormatRemediationReport(rep *model.RemediationReport, format string) (strin
 
 	case FormatSARIF:
 		return formatRemediationReportSARIF(&outRep)
+
+	case FormatJUnit:
+		return formatRemediationReportJUnit(&outRep)
 
 	case FormatTable:
 		if len(outRep.Patches) == 0 && len(outRep.Skipped) == 0 {
@@ -899,7 +921,7 @@ func FormatRemediationReport(rep *model.RemediationReport, format string) (strin
 		return b.String(), nil
 
 	default:
-		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF)
+		return "", fmt.Errorf("unsupported output format %q: expected %q, %q, %q, %q, or %q", format, FormatTable, FormatJSON, FormatMarkdown, FormatSARIF, FormatJUnit)
 	}
 }
 
@@ -1142,4 +1164,368 @@ func buildRemediationSARIFLocation(filePath, resourceAddress string) sarifLocati
 		}
 	}
 	return loc
+}
+
+type junitTestSuites struct {
+	XMLName  xml.Name         `xml:"testsuites"`
+	Name     string           `xml:"name,attr"`
+	Tests    int              `xml:"tests,attr"`
+	Failures int              `xml:"failures,attr"`
+	Errors   int              `xml:"errors,attr"`
+	Skipped  int              `xml:"skipped,attr"`
+	Suites   []junitTestSuite `xml:"testsuite"`
+}
+
+type junitTestSuite struct {
+	Name      string          `xml:"name,attr"`
+	Tests     int             `xml:"tests,attr"`
+	Failures  int             `xml:"failures,attr"`
+	Errors    int             `xml:"errors,attr"`
+	Skipped   int             `xml:"skipped,attr"`
+	TestCases []junitTestCase `xml:"testcase"`
+}
+
+type junitTestCase struct {
+	Name      string        `xml:"name,attr"`
+	ClassName string        `xml:"classname,attr"`
+	Failure   *junitFailure `xml:"failure,omitempty"`
+	Skipped   *junitSkipped `xml:"skipped,omitempty"`
+}
+
+type junitFailure struct {
+	Message string `xml:"message,attr"`
+	Type    string `xml:"type,attr,omitempty"`
+	Body    string `xml:",chardata"`
+}
+
+type junitSkipped struct {
+	Message string `xml:"message,attr,omitempty"`
+	Type    string `xml:"type,attr,omitempty"`
+}
+
+func marshalJUnitXML(name string, suites []junitTestSuite) (string, error) {
+	root := junitTestSuites{
+		Name:   name,
+		Suites: make([]junitTestSuite, len(suites)),
+	}
+	for i, s := range suites {
+		s.Tests = len(s.TestCases)
+		s.Failures = 0
+		s.Errors = 0
+		s.Skipped = 0
+		for _, tc := range s.TestCases {
+			if tc.Failure != nil {
+				s.Failures++
+			}
+			if tc.Skipped != nil {
+				s.Skipped++
+			}
+		}
+		root.Suites[i] = s
+		root.Tests += s.Tests
+		root.Failures += s.Failures
+		root.Errors += s.Errors
+		root.Skipped += s.Skipped
+	}
+
+	data, err := xml.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("marshaling JUnit XML: %w", err)
+	}
+	return xml.Header + string(data), nil
+}
+
+func formatVerificationJUnit(res *model.VerificationResult) (string, error) {
+	suiteName := strings.TrimSpace(res.PolicyPath)
+	if suiteName == "" {
+		suiteName = "tf-sim verify"
+	}
+	defaultClass := strings.TrimSpace(res.PackageName)
+	if defaultClass == "" {
+		defaultClass = "tf-sim.verify"
+	}
+
+	cases := make([]junitTestCase, 0, max(len(res.Diagnostics), 1))
+	if len(res.Diagnostics) == 0 {
+		cases = append(cases, junitTestCase{
+			Name:      "policy verification",
+			ClassName: defaultClass,
+		})
+	} else {
+		for _, d := range res.Diagnostics {
+			className := strings.TrimSpace(d.PolicyFile)
+			if className == "" {
+				className = suiteName
+			}
+			caseName := "diagnostic"
+			switch {
+			case d.ResourceType != "" && d.InvalidPath != "":
+				caseName = fmt.Sprintf("%s.%s (line %d)", d.ResourceType, d.InvalidPath, d.Line)
+			case d.ResourceType != "":
+				caseName = fmt.Sprintf("%s (line %d)", d.ResourceType, d.Line)
+			case d.PolicyFile != "":
+				caseName = fmt.Sprintf("%s:%d", d.PolicyFile, d.Line)
+			case d.Line > 0:
+				caseName = fmt.Sprintf("line %d", d.Line)
+			}
+
+			sev := strings.TrimSpace(d.Severity)
+			if sev == "" {
+				sev = "ERROR"
+			}
+
+			var details []string
+			if d.PolicyFile != "" {
+				details = append(details, fmt.Sprintf("File: %s", d.PolicyFile))
+			}
+			if d.Line > 0 {
+				details = append(details, fmt.Sprintf("Line: %d", d.Line))
+			}
+			if d.ResourceType != "" {
+				details = append(details, fmt.Sprintf("Resource Type: %s", d.ResourceType))
+			}
+			if d.InvalidPath != "" {
+				details = append(details, fmt.Sprintf("Invalid Path: %s", d.InvalidPath))
+			}
+			details = append(details, fmt.Sprintf("Severity: %s", sev))
+			if d.Message != "" {
+				details = append(details, fmt.Sprintf("Message: %s", d.Message))
+			}
+
+			cases = append(cases, junitTestCase{
+				Name:      caseName,
+				ClassName: className,
+				Failure: &junitFailure{
+					Message: d.Message,
+					Type:    sev,
+					Body:    strings.Join(details, "\n"),
+				},
+			})
+		}
+	}
+
+	return marshalJUnitXML("tf-sim verify", []junitTestSuite{
+		{
+			Name:      suiteName,
+			TestCases: cases,
+		},
+	})
+}
+
+func formatEvalJUnit(res *model.EvalResult) (string, error) {
+	suiteName := strings.TrimSpace(res.RepoName)
+	if suiteName == "" {
+		suiteName = strings.TrimSpace(res.SnapshotID)
+	}
+	if suiteName == "" {
+		suiteName = "tf-sim eval"
+	}
+
+	cases := buildPolicyViolationJUnitCases(suiteName, res.Violations, res.WaivedViolations, true)
+	return marshalJUnitXML("tf-sim eval", []junitTestSuite{
+		{
+			Name:      suiteName,
+			TestCases: cases,
+		},
+	})
+}
+
+func formatBlastRadiusJUnit(rep *model.BlastRadiusReport) (string, error) {
+	if len(rep.RepoImpacts) == 0 {
+		suiteName := strings.TrimSpace(rep.PolicyPath)
+		if suiteName == "" {
+			suiteName = "tf-sim backtest"
+		}
+		return marshalJUnitXML("tf-sim backtest", []junitTestSuite{
+			{
+				Name: suiteName,
+				TestCases: []junitTestCase{
+					{
+						Name:      "blast-radius simulation",
+						ClassName: "tf-sim.backtest",
+					},
+				},
+			},
+		})
+	}
+
+	suites := make([]junitTestSuite, 0, len(rep.RepoImpacts))
+	for _, imp := range rep.RepoImpacts {
+		repoName := strings.TrimSpace(imp.RepoName)
+		if repoName == "" {
+			repoName = "tf-sim.backtest"
+		}
+		suites = append(suites, junitTestSuite{
+			Name:      repoName,
+			TestCases: buildPolicyViolationJUnitCases(repoName, imp.Violations, imp.WaivedViolations, false),
+		})
+	}
+	return marshalJUnitXML("tf-sim backtest", suites)
+}
+
+func buildPolicyViolationJUnitCases(className string, violations, waived []model.PolicyViolation, includeRemediation bool) []junitTestCase {
+	cases := make([]junitTestCase, 0, len(violations)+len(waived)+1)
+	if len(violations) == 0 {
+		cases = append(cases, junitTestCase{
+			Name:      "policy evaluation",
+			ClassName: className,
+		})
+	} else {
+		for _, v := range violations {
+			ruleID := strings.TrimSpace(v.RuleID)
+			if ruleID == "" {
+				ruleID = "TFSIM-POLICY"
+			}
+			caseName := ruleID
+			if strings.TrimSpace(v.ResourceAddress) != "" {
+				caseName = fmt.Sprintf("%s: %s", ruleID, v.ResourceAddress)
+			}
+			msg := formatViolationDisplayMessage(v)
+			details := []string{
+				fmt.Sprintf("Rule ID: %s", ruleID),
+				fmt.Sprintf("Severity: %s", v.Severity),
+			}
+			if v.ResourceAddress != "" {
+				details = append(details, fmt.Sprintf("Resource: %s", v.ResourceAddress))
+			}
+			details = append(details, fmt.Sprintf("Message: %s", msg))
+			if includeRemediation && v.Remediation != nil && strings.TrimSpace(v.Remediation.Description) != "" {
+				details = append(details, fmt.Sprintf("Remediation: %s", v.Remediation.Description))
+			}
+
+			cases = append(cases, junitTestCase{
+				Name:      caseName,
+				ClassName: className,
+				Failure: &junitFailure{
+					Message: msg,
+					Type:    strings.TrimSpace(v.Severity),
+					Body:    strings.Join(details, "\n"),
+				},
+			})
+		}
+	}
+
+	for _, v := range waived {
+		ruleID := strings.TrimSpace(v.RuleID)
+		if ruleID == "" {
+			ruleID = "TFSIM-POLICY"
+		}
+		caseName := ruleID
+		if strings.TrimSpace(v.ResourceAddress) != "" {
+			caseName = fmt.Sprintf("%s: %s", ruleID, v.ResourceAddress)
+		}
+		sup := buildSARIFWaiverSuppression(v.Waiver)
+		skipMsg := "Waived by policy exception"
+		if len(sup) > 0 && sup[0].Justification != "" {
+			skipMsg = sup[0].Justification
+		}
+		cases = append(cases, junitTestCase{
+			Name:      caseName,
+			ClassName: className,
+			Skipped: &junitSkipped{
+				Message: skipMsg,
+				Type:    "waived",
+			},
+		})
+	}
+
+	return cases
+}
+
+func formatRemediationPatchesJUnit(patches []model.RemediationPatch) (string, error) {
+	cases := buildRemediationPatchJUnitCases(patches)
+	if len(cases) == 0 {
+		cases = append(cases, junitTestCase{
+			Name:      "remediation",
+			ClassName: "tf-sim.remediate",
+		})
+	}
+	return marshalJUnitXML("tf-sim remediate", []junitTestSuite{
+		{
+			Name:      "tf-sim remediate",
+			TestCases: cases,
+		},
+	})
+}
+
+func formatRemediationReportJUnit(rep *model.RemediationReport) (string, error) {
+	cases := make([]junitTestCase, 0, len(rep.Patches)+len(rep.Skipped)+1)
+	if len(rep.Patches) == 0 {
+		cases = append(cases, junitTestCase{
+			Name:      "remediation",
+			ClassName: "tf-sim.remediate",
+		})
+	} else {
+		cases = append(cases, buildRemediationPatchJUnitCases(rep.Patches)...)
+	}
+
+	for _, d := range rep.Skipped {
+		ruleID := strings.TrimSpace(d.RuleID)
+		if ruleID == "" {
+			ruleID = "TFSIM-REMEDIATE-SKIPPED"
+		}
+		caseName := ruleID
+		if strings.TrimSpace(d.ResourceAddress) != "" {
+			caseName = fmt.Sprintf("%s: %s", ruleID, d.ResourceAddress)
+		}
+		className := strings.TrimSpace(d.FilePath)
+		if className == "" {
+			className = "tf-sim.remediate"
+		}
+		msgParts := make([]string, 0, 3)
+		if d.Reason != "" {
+			msgParts = append(msgParts, fmt.Sprintf("[%s]", d.Reason))
+		}
+		if strings.TrimSpace(d.Detail) != "" {
+			msgParts = append(msgParts, strings.TrimSpace(d.Detail))
+		}
+		if strings.TrimSpace(d.Guidance) != "" {
+			msgParts = append(msgParts, fmt.Sprintf("Guidance: %s", strings.TrimSpace(d.Guidance)))
+		}
+		skipMsg := strings.Join(msgParts, " ")
+		if skipMsg == "" {
+			skipMsg = "Skipped for manual remediation"
+		}
+		cases = append(cases, junitTestCase{
+			Name:      caseName,
+			ClassName: className,
+			Skipped: &junitSkipped{
+				Message: skipMsg,
+				Type:    string(d.Reason),
+			},
+		})
+	}
+
+	return marshalJUnitXML("tf-sim remediate", []junitTestSuite{
+		{
+			Name:      "tf-sim remediate",
+			TestCases: cases,
+		},
+	})
+}
+
+func buildRemediationPatchJUnitCases(patches []model.RemediationPatch) []junitTestCase {
+	cases := make([]junitTestCase, 0, len(patches))
+	for _, p := range patches {
+		className := strings.TrimSpace(p.FilePath)
+		if className == "" {
+			className = "tf-sim.remediate"
+		}
+		caseName := strings.TrimSpace(p.ResourceAddress)
+		if strings.TrimSpace(p.RuleID) != "" {
+			if caseName != "" {
+				caseName = fmt.Sprintf("%s: %s", strings.TrimSpace(p.RuleID), caseName)
+			} else {
+				caseName = strings.TrimSpace(p.RuleID)
+			}
+		}
+		if caseName == "" {
+			caseName = "remediation patch"
+		}
+		cases = append(cases, junitTestCase{
+			Name:      caseName,
+			ClassName: className,
+		})
+	}
+	return cases
 }
