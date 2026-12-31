@@ -955,7 +955,7 @@ func generateSyntheticPlanJSON(tb testing.TB, totalResources int, noOpRatio floa
 	configResources := make([]map[string]any, totalResources)
 	resourceChanges := make([]map[string]any, totalResources)
 
-	for i := 0; i < totalResources; i++ {
+	for i := range totalResources {
 		name := fmt.Sprintf("bucket_%04d", i)
 		addr := "aws_s3_bucket." + name
 		attrs := map[string]any{

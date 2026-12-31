@@ -2,11 +2,12 @@ package policy
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -470,14 +471,12 @@ func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *Ex
 	if len(waived) == 0 {
 		waived = nil
 	} else {
-		sort.Slice(waived, func(i, j int) bool {
-			if waived[i].ResourceAddress != waived[j].ResourceAddress {
-				return waived[i].ResourceAddress < waived[j].ResourceAddress
-			}
-			if waived[i].RuleID != waived[j].RuleID {
-				return waived[i].RuleID < waived[j].RuleID
-			}
-			return waived[i].Message < waived[j].Message
+		slices.SortFunc(waived, func(a, b model.PolicyViolation) int {
+			return cmp.Or(
+				cmp.Compare(a.ResourceAddress, b.ResourceAddress),
+				cmp.Compare(a.RuleID, b.RuleID),
+				cmp.Compare(a.Message, b.Message),
+			)
 		})
 	}
 

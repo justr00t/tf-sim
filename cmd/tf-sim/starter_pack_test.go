@@ -826,7 +826,7 @@ func containsNormalizedHCLAssignment(hclText, want string) bool {
 		return strings.Join(parts, " ")
 	}
 	wantNorm := norm(want)
-	for _, line := range strings.Split(hclText, "\n") {
+	for line := range strings.SplitSeq(hclText, "\n") {
 		if strings.Contains(norm(line), wantNorm) {
 			return true
 		}
