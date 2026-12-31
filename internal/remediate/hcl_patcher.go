@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -194,9 +195,7 @@ func resolveRoots(tfDir, repoRoot string) (resolvedRoots, error) {
 
 	startDirRel := "."
 	if len(segs) > 0 {
-		for i, j := 0, len(segs)-1; i < j; i, j = i+1, j-1 {
-			segs[i], segs[j] = segs[j], segs[i]
-		}
+		slices.Reverse(segs)
 		startDirRel = strings.Join(segs, "/")
 	}
 	reanchoredTFDir := filepath.Clean(filepath.Join(absRepoRoot, filepath.FromSlash(startDirRel)))
@@ -568,7 +567,7 @@ func (ws *tfWorkspace) ensureDirLoaded(ctx context.Context, dirRel string) ([]*p
 	dirAbs := filepath.Join(ws.absRoot, filepath.FromSlash(dirKey))
 	lstat, err := os.Lstat(dirAbs)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			ws.loadedDirs[dirKey] = true
 			return nil, nil
 		}

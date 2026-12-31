@@ -944,7 +944,7 @@ func TestScrubFile_MalformedJSONLeavesNoPartialOut(t *testing.T) {
 		t.Fatalf("expected error on malformed JSON")
 	}
 
-	if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(outPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected outPath not to exist after failure, got err=%v", err)
 	}
 	entries, err := os.ReadDir(tmpDir)

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -367,7 +368,7 @@ func TestActionInstall_TamperedChecksumRejected(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		installedBin += ".exe"
 	}
-	if _, statErr := os.Stat(installedBin); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(installedBin); !errors.Is(statErr, os.ErrNotExist) {
 		t.Errorf("expected binary NOT to be installed at %s on checksum failure", installedBin)
 	}
 }

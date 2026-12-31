@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,7 +78,7 @@ func copyWorkspaceToTemp(t *testing.T) string {
 	srcRoot := resolveTestWorkspaceRoot(t)
 	dstRoot := t.TempDir()
 
-	err := filepath.Walk(filepath.Join(srcRoot, "testdata"), func(path string, info os.FileInfo, walkErr error) error {
+	err := filepath.WalkDir(filepath.Join(srcRoot, "testdata"), func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -86,7 +87,7 @@ func copyWorkspaceToTemp(t *testing.T) string {
 			return err
 		}
 		target := filepath.Join(dstRoot, rel)
-		if info.IsDir() {
+		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 		data, err := os.ReadFile(path)
@@ -2836,7 +2837,7 @@ func buildLargeSchemaTestServer(tb testing.TB) *Server {
 	}
 
 	dstRoot := tb.TempDir()
-	err := filepath.Walk(filepath.Join(srcRoot, "testdata"), func(p string, info os.FileInfo, walkErr error) error {
+	err := filepath.WalkDir(filepath.Join(srcRoot, "testdata"), func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -2845,7 +2846,7 @@ func buildLargeSchemaTestServer(tb testing.TB) *Server {
 			return err
 		}
 		target := filepath.Join(dstRoot, rel)
-		if info.IsDir() {
+		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 		data, err := os.ReadFile(p)
