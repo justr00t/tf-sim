@@ -118,6 +118,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 		passFixtures []string
 		failFixtures []string
 		format       string
+		outputs      []string
 	)
 
 	cmd := &cobra.Command{
@@ -126,6 +127,10 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			targets, err := resolveOutputTargets(cmd, format, outputs)
+			if err != nil {
+				return err
+			}
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
@@ -147,11 +152,11 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("verifying policy: %w", err)
 			}
 
-			out, err := report.FormatVerificationResult(res, format)
-			if err != nil {
+			if err := writeOutputTargets(stdout, targets, func(fmtName string) (string, error) {
+				return report.FormatVerificationResult(res, fmtName)
+			}); err != nil {
 				return err
 			}
-			writeOutput(stdout, out)
 
 			if !res.Valid {
 				return errExitViolation
@@ -165,7 +170,8 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&schemaPath, "schema", "", "Path to the Terraform provider schema JSON file")
 	cmd.Flags().StringSliceVar(&passFixtures, "pass-fixtures", nil, "Path(s) to compliant Terraform plan JSON file(s) or directory that must pass policy evaluation (0 violations)")
 	cmd.Flags().StringSliceVar(&failFixtures, "fail-fixtures", nil, "Path(s) to non-compliant Terraform plan JSON file(s) or directory that must trigger policy violations (>= 1 violation)")
-	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
+	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
+	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
 
 	return cmd
 }
@@ -179,6 +185,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 		planPath         string
 		repoName         string
 		format           string
+		outputs          []string
 		includeNoOp      bool
 		failOnSeverity   string
 		exceptionsPath   string
@@ -190,6 +197,10 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			targets, err := resolveOutputTargets(cmd, format, outputs)
+			if err != nil {
+				return err
+			}
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
@@ -226,11 +237,11 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("evaluating plan: %w", err)
 			}
 
-			out, err := report.FormatEvalResult(res, format)
-			if err != nil {
+			if err := writeOutputTargets(stdout, targets, func(fmtName string) (string, error) {
+				return report.FormatEvalResult(res, fmtName)
+			}); err != nil {
 				return err
 			}
-			writeOutput(stdout, out)
 
 			if !res.Passed {
 				return errExitViolation
@@ -245,7 +256,8 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem, or 'stdin' when reading from stdin)")
-	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
+	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
+	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans")
 	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
 	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
@@ -263,6 +275,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 		plansDir         string
 		concurrency      int
 		format           string
+		outputs          []string
 		includeNoOp      bool
 		failOnSeverity   string
 		exceptionsPath   string
@@ -274,6 +287,10 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			targets, err := resolveOutputTargets(cmd, format, outputs)
+			if err != nil {
+				return err
+			}
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
@@ -315,11 +332,11 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("running backtest: %w", err)
 			}
 
-			out, err := report.FormatBlastRadiusReport(rep, format)
-			if err != nil {
+			if err := writeOutputTargets(stdout, targets, func(fmtName string) (string, error) {
+				return report.FormatBlastRadiusReport(rep, fmtName)
+			}); err != nil {
 				return err
 			}
-			writeOutput(stdout, out)
 
 			if rep.BlockedPlansCount > 0 {
 				return errExitViolation
@@ -334,7 +351,8 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&plansDir, "plans-dir", "", "Directory containing historical Terraform plan JSON files")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Worker pool concurrency (defaults to runtime.NumCPU())")
-	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif)")
+	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
+	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when loading historical plans")
 	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to count a plan as blocked and fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
 	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
@@ -358,6 +376,7 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 		includeNoOp      bool
 		exceptionsPath   string
 		format           string
+		outputs          []string
 	)
 
 	cmd := &cobra.Command{
@@ -366,6 +385,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			targets, err := resolveOutputTargets(cmd, format, outputs)
+			if err != nil {
+				return err
+			}
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
@@ -410,16 +433,14 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("generating remediation report: %w", err)
 			}
 
-			var out string
-			if strings.EqualFold(strings.TrimSpace(format), report.FormatJSON) && !includeSkipped {
-				out, err = report.FormatRemediationPatches(rep.Patches, format)
-			} else {
-				out, err = report.FormatRemediationReport(rep, format)
-			}
-			if err != nil {
+			if err := writeOutputTargets(stdout, targets, func(fmtName string) (string, error) {
+				if fmtName == report.FormatJSON && !includeSkipped {
+					return report.FormatRemediationPatches(rep.Patches, fmtName)
+				}
+				return report.FormatRemediationReport(rep, fmtName)
+			}); err != nil {
 				return err
 			}
-			writeOutput(stdout, out)
 
 			return nil
 		},
@@ -437,7 +458,8 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().BoolVar(&includeSkipped, "include-skipped", false, "Include skipped/manual-review diagnostics and summary envelope in --format json output")
 	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans for remediation")
 	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file (excludes active-waived violations from patching)")
-	cmd.Flags().StringVar(&format, "format", report.FormatMarkdown, "Output format (table|json|markdown|sarif)")
+	cmd.Flags().StringVar(&format, "format", report.FormatMarkdown, "Output format (table|json|markdown|sarif|junit)")
+	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
 	_ = cmd.MarkFlagRequired("plan")
 	_ = cmd.MarkFlagRequired("tf-dir")
 
@@ -753,4 +775,115 @@ func writeOutput(w io.Writer, out string) {
 	} else {
 		fmt.Fprintln(w, out)
 	}
+}
+
+type outputTarget struct {
+	format string
+	path   string // empty string selects stdout
+}
+
+func resolveOutputTargets(cmd *cobra.Command, formatFlag string, outputSpecs []string) ([]outputTarget, error) {
+	outputChanged := cmd.Flags().Changed("output")
+	formatChanged := cmd.Flags().Changed("format")
+
+	if !outputChanged {
+		norm, err := report.NormalizeFormat(formatFlag)
+		if err != nil {
+			return nil, err
+		}
+		return []outputTarget{{format: norm, path: ""}}, nil
+	}
+
+	if len(outputSpecs) == 0 {
+		return nil, fmt.Errorf("--output value cannot be empty")
+	}
+
+	targets := make([]outputTarget, 0, len(outputSpecs)+1)
+	hasStdout := false
+	seenPaths := make(map[string]bool)
+
+	if formatChanged {
+		norm, err := report.NormalizeFormat(formatFlag)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, outputTarget{format: norm, path: ""})
+		hasStdout = true
+	}
+
+	for _, raw := range outputSpecs {
+		if strings.TrimSpace(raw) == "" {
+			return nil, fmt.Errorf("--output value cannot be empty")
+		}
+		formatPart, pathPart, hasEq := strings.Cut(raw, "=")
+		norm, err := report.NormalizeFormat(formatPart)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --output %q: %w", raw, err)
+		}
+
+		targetPath := ""
+		if hasEq {
+			trimmedPath := strings.TrimSpace(pathPart)
+			if trimmedPath == "" {
+				return nil, fmt.Errorf("invalid --output %q: output path cannot be empty", raw)
+			}
+			if trimmedPath != "-" {
+				targetPath = trimmedPath
+			}
+		}
+
+		if targetPath == "" {
+			if hasStdout {
+				return nil, fmt.Errorf("multiple output targets cannot write to stdout")
+			}
+			hasStdout = true
+		} else {
+			pathKey := filepath.Clean(targetPath)
+			if abs, err := filepath.Abs(targetPath); err == nil {
+				pathKey = abs
+			}
+			if seenPaths[pathKey] {
+				return nil, fmt.Errorf("duplicate --output path %q", targetPath)
+			}
+			seenPaths[pathKey] = true
+		}
+
+		targets = append(targets, outputTarget{format: norm, path: targetPath})
+	}
+
+	return targets, nil
+}
+
+func writeOutputTargets(stdout io.Writer, targets []outputTarget, render func(format string) (string, error)) error {
+	rendered := make(map[string]string, len(targets))
+	for _, t := range targets {
+		out, ok := rendered[t.format]
+		if !ok {
+			var err error
+			out, err = render(t.format)
+			if err != nil {
+				return err
+			}
+			if !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			rendered[t.format] = out
+		}
+
+		if t.path == "" {
+			fmt.Fprint(stdout, out)
+			continue
+		}
+
+		dir := filepath.Dir(t.path)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("creating output directory %q: %w", dir, err)
+			}
+		}
+		if err := os.WriteFile(t.path, []byte(out), 0o600); err != nil {
+			return fmt.Errorf("writing output file %q: %w", t.path, err)
+		}
+	}
+	return nil
 }

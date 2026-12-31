@@ -2,6 +2,7 @@ package report_test
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"strings"
 	"testing"
 
@@ -1527,4 +1528,383 @@ func TestFormatMarkdown_WaiverReasonInjectionEscaped(t *testing.T) {
 	if strings.Contains(repMd, "<!-- tf-sim-sticky-comment") || strings.Contains(repMd, "<script>") {
 		t.Errorf("expected HTML/comment tags to be escaped in BlastRadius Markdown, got:\n%s", repMd)
 	}
+}
+
+type testJUnitTestSuites struct {
+	XMLName  xml.Name             `xml:"testsuites"`
+	Name     string               `xml:"name,attr"`
+	Tests    int                  `xml:"tests,attr"`
+	Failures int                  `xml:"failures,attr"`
+	Errors   int                  `xml:"errors,attr"`
+	Skipped  int                  `xml:"skipped,attr"`
+	Suites   []testJUnitTestSuite `xml:"testsuite"`
+}
+
+type testJUnitTestSuite struct {
+	Name      string              `xml:"name,attr"`
+	Tests     int                 `xml:"tests,attr"`
+	Failures  int                 `xml:"failures,attr"`
+	Errors    int                 `xml:"errors,attr"`
+	Skipped   int                 `xml:"skipped,attr"`
+	TestCases []testJUnitTestCase `xml:"testcase"`
+}
+
+type testJUnitTestCase struct {
+	Name      string `xml:"name,attr"`
+	ClassName string `xml:"classname,attr"`
+	Failure   *struct {
+		Message string `xml:"message,attr"`
+		Type    string `xml:"type,attr"`
+		Body    string `xml:",chardata"`
+	} `xml:"failure"`
+	Skipped *struct {
+		Message string `xml:"message,attr"`
+		Type    string `xml:"type,attr"`
+	} `xml:"skipped"`
+}
+
+func parseJUnitXML(t *testing.T, raw string) testJUnitTestSuites {
+	t.Helper()
+	if !strings.HasPrefix(raw, xml.Header) {
+		t.Errorf("expected JUnit XML output to start with XML header, got:\n%s", raw)
+	}
+	var suites testJUnitTestSuites
+	if err := xml.Unmarshal([]byte(raw), &suites); err != nil {
+		t.Fatalf("failed to unmarshal JUnit XML: %v\nOutput:\n%s", err, raw)
+	}
+	return suites
+}
+
+func TestNormalizeFormat(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"table", report.FormatTable},
+		{" JSON ", report.FormatJSON},
+		{"Markdown", report.FormatMarkdown},
+		{"SARIF", report.FormatSARIF},
+		{" JUnit ", report.FormatJUnit},
+	}
+	for _, tc := range valid {
+		got, err := report.NormalizeFormat(tc.in)
+		if err != nil {
+			t.Errorf("NormalizeFormat(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeFormat(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if _, err := report.NormalizeFormat("xml"); err == nil {
+		t.Errorf("expected error for unsupported format 'xml'")
+	}
+}
+
+func TestFormatVerificationResult_JUnit(t *testing.T) {
+	t.Run("Valid_EmitsPassingTestCase", func(t *testing.T) {
+		res := &model.VerificationResult{
+			PolicyPath:  "policies/storage_encryption.rego",
+			PackageName: "tfsim",
+			Valid:       true,
+		}
+		out, err := report.FormatVerificationResult(res, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 1 || parsed.Failures != 0 || parsed.Skipped != 0 {
+			t.Fatalf("expected 1 passing test, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+		if len(parsed.Suites) != 1 || len(parsed.Suites[0].TestCases) != 1 {
+			t.Fatalf("expected 1 suite with 1 testcase, got %+v", parsed.Suites)
+		}
+		if parsed.Suites[0].TestCases[0].Failure != nil || parsed.Suites[0].TestCases[0].Skipped != nil {
+			t.Errorf("expected passing testcase without failure/skipped, got %+v", parsed.Suites[0].TestCases[0])
+		}
+	})
+
+	t.Run("Invalid_MapsDiagnosticsToFailures", func(t *testing.T) {
+		res := &model.VerificationResult{
+			PolicyPath:  "policies/broken.rego",
+			PackageName: "tfsim",
+			Valid:       false,
+			Diagnostics: []model.SchemaDiagnostic{
+				{
+					PolicyFile:   "policies/broken.rego",
+					Line:         15,
+					ResourceType: "azurerm_storage_account",
+					InvalidPath:  "https_only_enabled",
+					Message:      "attribute https_only_enabled does not exist",
+					Severity:     "ERROR",
+				},
+				{
+					PolicyFile: "policies/broken.rego",
+					Line:       22,
+					Message:    "syntax error",
+					Severity:   "WARNING",
+				},
+			},
+		}
+		out, err := report.FormatVerificationResult(res, " JUNIT ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 2 || parsed.Failures != 2 || parsed.Skipped != 0 {
+			t.Fatalf("expected 2 failures, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+		tc0 := parsed.Suites[0].TestCases[0]
+		if tc0.Failure == nil || tc0.Failure.Type != "ERROR" || !strings.Contains(tc0.Failure.Message, "https_only_enabled") {
+			t.Errorf("unexpected failure element: %+v", tc0.Failure)
+		}
+		if !strings.Contains(tc0.Failure.Body, "azurerm_storage_account") {
+			t.Errorf("expected failure body to include resource type, got: %s", tc0.Failure.Body)
+		}
+	})
+}
+
+func TestFormatEvalResult_JUnit(t *testing.T) {
+	t.Run("Passed_EmitsPassingTestCase", func(t *testing.T) {
+		res := &model.EvalResult{
+			SnapshotID:     "snap-1",
+			RepoName:       "payments-aws",
+			TotalResources: 3,
+			Passed:         true,
+		}
+		out, err := report.FormatEvalResult(res, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 1 || parsed.Failures != 0 || parsed.Skipped != 0 {
+			t.Fatalf("expected 1 passing test, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+	})
+
+	t.Run("BlockedAndWaived_MapsFailuresAndSkipped", func(t *testing.T) {
+		res := &model.EvalResult{
+			SnapshotID:     "snap-2",
+			RepoName:       "data-aws",
+			TotalResources: 4,
+			Passed:         false,
+			Violations: []model.PolicyViolation{
+				{
+					RuleID:          "AWS-S3-ENCRYPT-001",
+					Severity:        "HIGH",
+					Message:         "S3 bucket must have server-side encryption enabled",
+					ResourceAddress: "aws_s3_bucket.logs",
+					Remediation: &model.RemediationSpec{
+						Description: "Enable KMS encryption",
+					},
+				},
+			},
+			WaivedViolations: []model.PolicyViolation{
+				{
+					RuleID:          "AWS-S3-LOG-001",
+					Severity:        "MEDIUM",
+					Message:         "S3 bucket should enable access logging",
+					ResourceAddress: "aws_s3_bucket.legacy",
+					Waiver: &model.WaiverInfo{
+						Status:  model.WaiverStatusActive,
+						Reason:  "Legacy bucket pending migration",
+						Expires: "2027-06-01",
+					},
+				},
+			},
+		}
+		out, err := report.FormatEvalResult(res, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 2 || parsed.Failures != 1 || parsed.Skipped != 1 {
+			t.Fatalf("expected tests=2 failures=1 skipped=1, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+		tcFail := parsed.Suites[0].TestCases[0]
+		if tcFail.Failure == nil || tcFail.Failure.Type != "HIGH" || !strings.Contains(tcFail.Failure.Body, "Enable KMS encryption") {
+			t.Errorf("unexpected failure testcase: %+v", tcFail)
+		}
+		tcSkip := parsed.Suites[0].TestCases[1]
+		if tcSkip.Skipped == nil || tcSkip.Skipped.Type != "waived" || !strings.Contains(tcSkip.Skipped.Message, "Legacy bucket pending migration") {
+			t.Errorf("unexpected skipped testcase: %+v", tcSkip)
+		}
+	})
+
+	t.Run("AllWaived_ZeroFailuresEmitsPassingAndSkipped", func(t *testing.T) {
+		res := &model.EvalResult{
+			SnapshotID:     "snap-3",
+			RepoName:       "waived-only",
+			TotalResources: 1,
+			Passed:         true,
+			WaivedViolations: []model.PolicyViolation{
+				{
+					RuleID:          "AWS-S3-ENCRYPT-001",
+					Severity:        "HIGH",
+					Message:         "S3 bucket must have encryption",
+					ResourceAddress: "aws_s3_bucket.waived",
+					Waiver: &model.WaiverInfo{
+						Status: model.WaiverStatusActive,
+						Reason: "Approved waiver",
+					},
+				},
+			},
+		}
+		out, err := report.FormatEvalResult(res, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 2 || parsed.Failures != 0 || parsed.Skipped != 1 {
+			t.Fatalf("expected tests=2 failures=0 skipped=1, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+		if parsed.Suites[0].TestCases[0].Failure != nil || parsed.Suites[0].TestCases[0].Skipped != nil {
+			t.Errorf("expected first testcase to be passing, got %+v", parsed.Suites[0].TestCases[0])
+		}
+		if parsed.Suites[0].TestCases[1].Skipped == nil {
+			t.Errorf("expected second testcase to be skipped, got %+v", parsed.Suites[0].TestCases[1])
+		}
+	})
+}
+
+func TestFormatBlastRadiusReport_JUnit(t *testing.T) {
+	t.Run("MultiRepo_WithFailuresAndWaivedAndClean", func(t *testing.T) {
+		rep := &model.BlastRadiusReport{
+			PolicyPath: "policies/storage.rego",
+			RepoImpacts: []model.RepoImpact{
+				{
+					RepoName: "repo-impacted",
+					Violations: []model.PolicyViolation{
+						{
+							RuleID:          "AWS-S3-ENCRYPT-001",
+							Severity:        "HIGH",
+							Message:         "Missing encryption",
+							ResourceAddress: "aws_s3_bucket.raw",
+						},
+					},
+					WaivedViolations: []model.PolicyViolation{
+						{
+							RuleID:          "AWS-S3-LOG-001",
+							Severity:        "LOW",
+							Message:         "Missing logging",
+							ResourceAddress: "aws_s3_bucket.raw",
+							Waiver:          &model.WaiverInfo{Status: model.WaiverStatusActive, Reason: "Temp waiver"},
+						},
+					},
+				},
+				{
+					RepoName: "repo-clean",
+				},
+			},
+		}
+		out, err := report.FormatBlastRadiusReport(rep, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if len(parsed.Suites) != 2 {
+			t.Fatalf("expected 2 suites, got %d", len(parsed.Suites))
+		}
+		if parsed.Tests != 3 || parsed.Failures != 1 || parsed.Skipped != 1 {
+			t.Fatalf("expected tests=3 failures=1 skipped=1, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+		if parsed.Suites[1].Tests != 1 || parsed.Suites[1].Failures != 0 {
+			t.Errorf("expected clean repo suite to have 1 passing test, got %+v", parsed.Suites[1])
+		}
+	})
+
+	t.Run("EmptyRepoImpacts_EmitsPassingTestCase", func(t *testing.T) {
+		rep := &model.BlastRadiusReport{PolicyPath: "policies/clean.rego"}
+		out, err := report.FormatBlastRadiusReport(rep, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 1 || parsed.Failures != 0 || parsed.Skipped != 0 {
+			t.Fatalf("expected 1 passing test, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+	})
+}
+
+func TestFormatRemediation_JUnit(t *testing.T) {
+	t.Run("Patches_Empty_EmitsPassingTestCase", func(t *testing.T) {
+		out, err := report.FormatRemediationPatches(nil, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 1 || parsed.Failures != 0 || parsed.Skipped != 0 {
+			t.Fatalf("expected 1 passing test, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+	})
+
+	t.Run("Patches_NonEmpty_EmitsPassingCases", func(t *testing.T) {
+		patches := []model.RemediationPatch{
+			{
+				FilePath:        "main.tf",
+				ResourceAddress: "aws_s3_bucket.logs",
+				RuleID:          "AWS-S3-ENCRYPT-001",
+				UnifiedDiff:     "+ sse_algorithm = \"aws:kms\"",
+			},
+		}
+		out, err := report.FormatRemediationPatches(patches, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 1 || parsed.Failures != 0 || parsed.Skipped != 0 {
+			t.Fatalf("expected 1 passing test, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+		if !strings.Contains(parsed.Suites[0].TestCases[0].Name, "AWS-S3-ENCRYPT-001") {
+			t.Errorf("expected testcase name to include rule ID, got %q", parsed.Suites[0].TestCases[0].Name)
+		}
+	})
+
+	t.Run("Report_PatchesAndSkipped", func(t *testing.T) {
+		rep := &model.RemediationReport{
+			Patches: []model.RemediationPatch{
+				{
+					FilePath:        "main.tf",
+					ResourceAddress: "aws_s3_bucket.logs",
+					RuleID:          "AWS-S3-ENCRYPT-001",
+				},
+			},
+			Skipped: []model.RemediationDiagnostic{
+				{
+					RuleID:          "GCP-STORAGE-001",
+					Severity:        "HIGH",
+					ResourceAddress: "module.ext.google_storage_bucket.data",
+					Reason:          model.SkipReasonExternalModuleSource,
+					FilePath:        "main.tf",
+					Detail:          "External registry module cannot be patched locally",
+					Guidance:        "Update module inputs",
+				},
+			},
+		}
+		out, err := report.FormatRemediationReport(rep, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 2 || parsed.Failures != 0 || parsed.Skipped != 1 {
+			t.Fatalf("expected tests=2 failures=0 skipped=1, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+		tcSkip := parsed.Suites[0].TestCases[1]
+		if tcSkip.Skipped == nil || tcSkip.Skipped.Type != string(model.SkipReasonExternalModuleSource) {
+			t.Errorf("unexpected skipped remediation testcase: %+v", tcSkip)
+		}
+		if !strings.Contains(tcSkip.Skipped.Message, "Update module inputs") {
+			t.Errorf("expected guidance in skipped message, got: %q", tcSkip.Skipped.Message)
+		}
+	})
+
+	t.Run("Report_Nil_EmitsPassingTestCase", func(t *testing.T) {
+		out, err := report.FormatRemediationReport(nil, report.FormatJUnit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		parsed := parseJUnitXML(t, out)
+		if parsed.Tests != 1 || parsed.Failures != 0 || parsed.Skipped != 0 {
+			t.Fatalf("expected 1 passing test, got tests=%d failures=%d skipped=%d", parsed.Tests, parsed.Failures, parsed.Skipped)
+		}
+	})
 }
