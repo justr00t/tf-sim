@@ -864,6 +864,63 @@ span.code-inline {
   padding: 0.15rem 0.35rem;
 }
 
+.diagnostic-jump-btn {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--error-11);
+  background-color: var(--background);
+  border: 1px solid var(--error-11);
+  padding: 0.05rem 0.35rem;
+  cursor: pointer;
+  margin-right: 0.25rem;
+}
+
+.diagnostic-jump-btn:hover,
+.diagnostic-jump-btn:focus-visible {
+  background-color: var(--error-11);
+  color: var(--background);
+}
+
+.code-line.line-jump-highlight {
+  background-color: var(--accent-bg-subtle);
+  outline: 2px solid var(--accent-text);
+  outline-offset: -2px;
+}
+
+.schema-attr-list {
+  list-style: none;
+  margin-top: 0.45rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.schema-attr-valid {
+  color: var(--text-secondary);
+}
+
+.schema-attr-invalid {
+  color: var(--error-11);
+  background-color: var(--error-3);
+  border-left: 3px solid var(--error-11);
+  padding: 0.15rem 0.4rem;
+  margin-top: 0.15rem;
+}
+
+.schema-item-error {
+  border-left: 4px solid var(--error-11);
+  background-color: var(--error-3);
+}
+
+.fixture-diag-item {
+  color: var(--error-11);
+  background-color: var(--error-3);
+  border-left: 3px solid var(--error-11);
+  padding: 0.2rem 0.45rem;
+  margin-top: 0.3rem;
+}
+
 .rego-editor-drawer {
   border-top: 1px solid var(--border);
   background-color: var(--surface);
