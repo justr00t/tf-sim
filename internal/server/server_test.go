@@ -3248,3 +3248,107 @@ func TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify(t *testing.T) {
 		}
 	})
 }
+
+// TestServer_StageATableAccessibilitySemantics verifies that Stage A table markup, dynamic
+// rendering, and CSS enforce WCAG 2.2 table header scopes, contextual button labels,
+// non-interactive rows, and high-contrast button focus indicators.
+func TestServer_StageATableAccessibilitySemantics(t *testing.T) {
+	srv := newTestServer(t)
+
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	t.Run("StaticIndexHTML", func(t *testing.T) {
+		html := getAsset("/")
+		tableStart := strings.Index(html, `<table class="swiss-matrix"`)
+		tableEnd := strings.Index(html[tableStart:], `</table>`)
+		if tableStart == -1 || tableEnd == -1 {
+			t.Fatal("could not locate table.swiss-matrix in index.html")
+		}
+		tableHTML := html[tableStart : tableStart+tableEnd]
+
+		if got := strings.Count(tableHTML, `<th scope="col">`); got != 6 {
+			t.Errorf("expected 6 <th scope=\"col\"> headers in thead, got %d", got)
+		}
+		if got := strings.Count(tableHTML, `<th scope="row">`); got != 3 {
+			t.Errorf("expected 3 <th scope=\"row\"> cells in tbody, got %d", got)
+		}
+		if strings.Contains(tableHTML, `tabindex="0"`) {
+			t.Error("table.swiss-matrix must not set tabindex=\"0\" on rows")
+		}
+		for _, repo := range []string{"repo_payments_aws", "repo_data_azure", "repo_ml_gcp"} {
+			wantPreview := fmt.Sprintf(`aria-label="Preview HCL Patch for %s"`, repo)
+			wantInspect := fmt.Sprintf(`aria-label="Inspect Rule for %s"`, repo)
+			if !strings.Contains(tableHTML, wantPreview) {
+				t.Errorf("expected static table to contain %s", wantPreview)
+			}
+			if !strings.Contains(tableHTML, wantInspect) {
+				t.Errorf("expected static table to contain %s", wantInspect)
+			}
+		}
+	})
+
+	t.Run("DynamicAppJS", func(t *testing.T) {
+		js := getAsset("/app.js")
+		bindStart := strings.Index(js, "function bindDynamicTableActions()")
+		renderStart := strings.Index(js, "function renderSnapshotRowsTable(")
+		renderEnd := strings.Index(js, "function updateProviderFilterCountsAndStrip(")
+		if bindStart == -1 || renderStart == -1 || renderEnd == -1 {
+			t.Fatal("could not locate dynamic table functions in app.js")
+		}
+
+		bindBlock := js[bindStart:renderStart]
+		if strings.Contains(bindBlock, "row.onclick") || strings.Contains(bindBlock, "row.onkeydown") {
+			t.Error("bindDynamicTableActions must not bind row.onclick or row.onkeydown")
+		}
+
+		renderBlock := js[renderStart:renderEnd]
+		if strings.Contains(renderBlock, `tabindex="0"`) {
+			t.Error("renderSnapshotRowsTable must not emit tabindex=\"0\" on tr elements")
+		}
+		if !strings.Contains(renderBlock, `<th scope="row" class="sticky-repo-col">`) {
+			t.Error("renderSnapshotRowsTable must render repository cells as <th scope=\"row\" class=\"sticky-repo-col\">")
+		}
+		if !strings.Contains(renderBlock, `aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '"`) {
+			t.Error("renderSnapshotRowsTable must set escaped contextual aria-label on Preview HCL Patch button")
+		}
+		if !strings.Contains(renderBlock, `aria-label="Inspect Rule for ' + escapeHtml(r.repo_name) + '"`) {
+			t.Error("renderSnapshotRowsTable must set escaped contextual aria-label on Inspect Rule button")
+		}
+	})
+
+	t.Run("StylesCSS", func(t *testing.T) {
+		css := getAsset("/styles.css")
+		for _, want := range []string{
+			"table.swiss-matrix thead th {",
+			"table.swiss-matrix tbody th {",
+			"table.swiss-matrix thead th:first-child,",
+			"table.swiss-matrix tbody th:first-child {",
+			"table.swiss-matrix tbody tr:focus-within td,",
+			"table.swiss-matrix tbody tr:focus-within th {",
+			"table.swiss-matrix .row-actions button:focus-visible {",
+			"outline: 2px solid var(--text);",
+		} {
+			if !strings.Contains(css, want) {
+				t.Errorf("expected styles.css to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{
+			`tbody tr[tabindex="0"]`,
+			`tbody tr:focus-visible td`,
+		} {
+			if strings.Contains(css, forbidden) {
+				t.Errorf("expected styles.css not to contain %q", forbidden)
+			}
+		}
+	})
+}
+
