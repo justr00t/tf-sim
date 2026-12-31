@@ -2,6 +2,7 @@ package policy_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -495,6 +496,189 @@ func TestParseExceptionsBytes_RejectsBraceAlternationDoS(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := policy.ParseExceptionsBytes([]byte(tc.yaml), "waivers.yaml"); err == nil {
 				t.Errorf("%s: expected error rejecting brace alternation, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestExceptionSet_RuleIDIndexLookupAndDeclarationOrderPrecedence(t *testing.T) {
+	t.Parallel()
+
+	// Zero-value ExceptionSet must not panic and must return nil.
+	var zeroSet policy.ExceptionSet
+	if got := zeroSet.MatchViolation("repo", model.PolicyViolation{
+		RuleID:          "RULE-A",
+		ResourceAddress: "aws_s3_bucket.a",
+	}, time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)); got != nil {
+		t.Fatalf("zero-value ExceptionSet.MatchViolation = %+v, want nil", got)
+	}
+	if _, err := policy.ApplyEvalGovernance(&model.EvalResult{
+		SnapshotID: "snap-zero",
+		RepoName:   "repo",
+		Violations: []model.PolicyViolation{{RuleID: "RULE-A", Severity: model.SeverityHigh, ResourceAddress: "aws_s3_bucket.a"}},
+	}, model.SeverityHigh, &zeroSet, time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("ApplyEvalGovernance with zero-value ExceptionSet failed: %v", err)
+	}
+
+	yamlDoc := `exceptions:
+  - rule_id: RULE-OTHER
+    resource_address: aws_s3_bucket.*
+    reason: Other rule active waiver
+    expires: "2027-06-30"
+  - rule_id: RULE-A
+    resource_address: aws_s3_bucket.*
+    reason: First expired broad waiver
+    expires: "2026-12-01"
+  - rule_id: RULE-A
+    resource_address: aws_s3_bucket.target
+    reason: Second expired specific waiver
+    expires: "2026-12-05"
+  - rule_id: RULE-A
+    resource_address: aws_s3_bucket.target
+    reason: First active specific waiver
+    expires: "2026-12-20"
+  - rule_id: RULE-A
+    resource_address: aws_s3_bucket.*
+    reason: Second active broad waiver
+    expires: "2027-06-30"
+`
+	set, err := policy.ParseExceptionsBytes([]byte(yamlDoc), "waivers.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptionsBytes failed: %v", err)
+	}
+
+	// Verify Rules() preserves original declaration order across all rule IDs.
+	rules := set.Rules()
+	if len(rules) != 5 {
+		t.Fatalf("expected 5 rules, got %d", len(rules))
+	}
+	wantReasons := []string{
+		"Other rule active waiver",
+		"First expired broad waiver",
+		"Second expired specific waiver",
+		"First active specific waiver",
+		"Second active broad waiver",
+	}
+	for i, want := range wantReasons {
+		if rules[i].Reason != want {
+			t.Errorf("Rules()[%d].Reason = %q, want %q", i, rules[i].Reason, want)
+		}
+	}
+
+	// Unindexed rule ID must return nil.
+	nowMid := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	if got := set.MatchViolation("repo", model.PolicyViolation{
+		RuleID:          "RULE-UNKNOWN",
+		ResourceAddress: "aws_s3_bucket.target",
+	}, nowMid); got != nil {
+		t.Errorf("expected nil for unindexed rule ID, got %+v", got)
+	}
+
+	// Active rule wins over earlier expired rules, and first active rule in declaration order wins over later active rule.
+	vTarget := model.PolicyViolation{
+		RuleID:          "RULE-A",
+		Severity:        model.SeverityHigh,
+		ResourceAddress: "aws_s3_bucket.target",
+	}
+	gotActive := set.MatchViolation("repo", vTarget, nowMid)
+	if gotActive == nil || gotActive.Status != model.WaiverStatusActive || gotActive.Reason != "First active specific waiver" {
+		t.Fatalf("expected first active specific waiver, got %+v", gotActive)
+	}
+
+	// After all RULE-A waivers expire, the first expired rule in declaration order wins.
+	nowLate := time.Date(2027, 7, 1, 0, 0, 0, 0, time.UTC)
+	gotExpired := set.MatchViolation("repo", vTarget, nowLate)
+	if gotExpired == nil || gotExpired.Status != model.WaiverStatusExpired || gotExpired.Reason != "First expired broad waiver" {
+		t.Fatalf("expected first expired broad waiver, got %+v", gotExpired)
+	}
+
+	// ApplyEvalGovernance should hoist thresholdRank and todayUTC consistently across multiple violations.
+	evalRes, err := policy.ApplyEvalGovernance(&model.EvalResult{
+		SnapshotID: "snap-multi",
+		RepoName:   "repo",
+		Violations: []model.PolicyViolation{
+			vTarget,
+			{RuleID: "RULE-UNKNOWN", Severity: model.SeverityLow, ResourceAddress: "aws_s3_bucket.low"},
+			{RuleID: "RULE-UNKNOWN", Severity: "UNRECOGNIZED", ResourceAddress: "aws_s3_bucket.unknown_sev"},
+		},
+	}, model.SeverityHigh, set, nowMid)
+	if err != nil {
+		t.Fatalf("ApplyEvalGovernance failed: %v", err)
+	}
+	if evalRes.Passed {
+		t.Error("expected Passed=false because unrecognized severity fails closed at CRITICAL >= HIGH")
+	}
+	if evalRes.FailOnSeverity != model.SeverityHigh {
+		t.Errorf("expected FailOnSeverity=HIGH, got %q", evalRes.FailOnSeverity)
+	}
+	if len(evalRes.WaivedViolations) != 1 || evalRes.WaivedViolations[0].Waiver.Reason != "First active specific waiver" {
+		t.Errorf("unexpected WaivedViolations: %+v", evalRes.WaivedViolations)
+	}
+	if len(evalRes.Violations) != 2 {
+		t.Errorf("expected 2 unwaived violations, got %d", len(evalRes.Violations))
+	}
+}
+
+func BenchmarkApplyEvalGovernance(b *testing.B) {
+	ruleCounts := []int{1000, 10000}
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	for _, numRules := range ruleCounts {
+		b.Run(fmt.Sprintf("%d_rules", numRules), func(b *testing.B) {
+			var buf strings.Builder
+			buf.WriteString(`{"exceptions":[`)
+			for i := 0; i < numRules; i++ {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				ruleID := fmt.Sprintf("RULE-%04d", i%500)
+				expires := "2027-06-30"
+				if i%10 == 0 {
+					expires = "2026-01-01"
+				}
+				fmt.Fprintf(&buf, `{"rule_id":%q,"resource_address":%q,"expires":%q}`,
+					ruleID, fmt.Sprintf("aws_s3_bucket.waived_%d", i/500), expires)
+			}
+			buf.WriteString(`]}`)
+
+			excSet, err := policy.ParseExceptionsBytes([]byte(buf.String()), "bench.json")
+			if err != nil {
+				b.Fatalf("ParseExceptionsBytes(%d) failed: %v", numRules, err)
+			}
+
+			violations := make([]model.PolicyViolation, 50)
+			for i := range violations {
+				ruleID := fmt.Sprintf("RULE-%04d", i%5)
+				addr := fmt.Sprintf("aws_s3_bucket.res_%d", i)
+				if i%5 == 0 {
+					addr = "aws_s3_bucket.waived_1"
+				}
+				violations[i] = model.PolicyViolation{
+					RuleID:          ruleID,
+					Severity:        model.SeverityHigh,
+					Message:         "violation",
+					ResourceAddress: addr,
+					ResourceType:    "aws_s3_bucket",
+					ResourceName:    fmt.Sprintf("res_%d", i),
+				}
+			}
+			res := &model.EvalResult{
+				SnapshotID:     "snap-bench",
+				RepoName:       "payments-aws",
+				TotalResources: len(violations),
+				Violations:     violations,
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out, err := policy.ApplyEvalGovernance(res, model.SeverityHigh, excSet, now)
+				if err != nil {
+					b.Fatalf("ApplyEvalGovernance failed: %v", err)
+				}
+				if out == nil {
+					b.Fatal("expected non-nil EvalResult")
+				}
 			}
 		})
 	}

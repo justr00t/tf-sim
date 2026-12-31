@@ -1,8 +1,11 @@
 package parser
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -677,5 +680,420 @@ func TestParsePlanReader_AfterUnknown_DefensiveNormalization(t *testing.T) {
 	}
 	if !reflect.DeepEqual(snapshot.ResourceChanges[2].AfterUnknown, expectedMixed) {
 		t.Errorf("expected mixed map to drop non-boolean primitives:\ngot:  %#v\nwant: %#v", snapshot.ResourceChanges[2].AfterUnknown, expectedMixed)
+	}
+}
+
+func TestParsePlanReader_FilteringAndIncludeNoOpAttributes(t *testing.T) {
+	ctx := context.Background()
+
+	input := `{
+		"terraform_version": "1.9.0",
+		"resource_changes": [
+			{
+				"address": "aws_s3_bucket.noop_res",
+				"module_address": "module.storage",
+				"type": "aws_s3_bucket",
+				"name": "noop_res",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["no-op"],
+					"before": {"bucket": "noop-bucket", "acl": "private"},
+					"after": {"bucket": "noop-bucket", "acl": "private"},
+					"after_unknown": {"id": false},
+					"before_sensitive": {"bucket": false},
+					"after_sensitive": {"bucket": false}
+				}
+			},
+			{
+				"address": "data.aws_s3_bucket.read_res",
+				"type": "aws_s3_bucket",
+				"name": "read_res",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["read"],
+					"before": null,
+					"after": {"bucket": "read-bucket"},
+					"after_unknown": {"arn": true}
+				}
+			},
+			{
+				"address": "aws_s3_bucket.nil_change",
+				"type": "aws_s3_bucket",
+				"name": "nil_change",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": null
+			},
+			{
+				"address": "aws_s3_bucket.created_res",
+				"type": "aws_s3_bucket",
+				"name": "created_res",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["create"],
+					"before": null,
+					"after": {"bucket": "created-bucket"},
+					"after_unknown": {"id": true}
+				}
+			}
+		]
+	}`
+
+	// Default: no-op, read, and nil change are filtered out.
+	snapDefault, err := NewParser().ParsePlanReader(ctx, strings.NewReader(input), "repo", "plan.json")
+	if err != nil {
+		t.Fatalf("default parse failed: %v", err)
+	}
+	if len(snapDefault.ResourceChanges) != 1 {
+		t.Fatalf("expected 1 change in default mode, got %d", len(snapDefault.ResourceChanges))
+	}
+	if snapDefault.ResourceChanges[0].Address != "aws_s3_bucket.created_res" {
+		t.Errorf("expected created_res, got %q", snapDefault.ResourceChanges[0].Address)
+	}
+
+	// WithIncludeNoOp(true): no-op resource is included with full attributes decoded.
+	snapNoOp, err := NewParser(WithIncludeNoOp(true)).ParsePlanReader(ctx, strings.NewReader(input), "repo", "plan.json")
+	if err != nil {
+		t.Fatalf("includeNoOp parse failed: %v", err)
+	}
+	if len(snapNoOp.ResourceChanges) != 2 {
+		t.Fatalf("expected 2 changes with includeNoOp=true, got %d", len(snapNoOp.ResourceChanges))
+	}
+	noop := snapNoOp.ResourceChanges[0]
+	if noop.Address != "aws_s3_bucket.noop_res" || noop.ModuleAddress != "module.storage" {
+		t.Errorf("unexpected noop metadata: %+v", noop)
+	}
+	if noop.Before["bucket"] != "noop-bucket" || noop.After["acl"] != "private" {
+		t.Errorf("expected noop before/after attributes decoded, got before=%v after=%v", noop.Before, noop.After)
+	}
+	if !reflect.DeepEqual(noop.AfterUnknown, map[string]any{"id": false}) {
+		t.Errorf("expected noop after_unknown decoded, got %#v", noop.AfterUnknown)
+	}
+
+	// WithIncludeRead(true): read resource is included with full attributes decoded.
+	snapRead, err := NewParser(WithIncludeRead(true)).ParsePlanReader(ctx, strings.NewReader(input), "repo", "plan.json")
+	if err != nil {
+		t.Fatalf("includeRead parse failed: %v", err)
+	}
+	if len(snapRead.ResourceChanges) != 2 {
+		t.Fatalf("expected 2 changes with includeRead=true, got %d", len(snapRead.ResourceChanges))
+	}
+	if snapRead.ResourceChanges[0].Address != "data.aws_s3_bucket.read_res" {
+		t.Errorf("expected read_res first, got %q", snapRead.ResourceChanges[0].Address)
+	}
+	if snapRead.ResourceChanges[0].After["bucket"] != "read-bucket" {
+		t.Errorf("expected read_res after.bucket='read-bucket', got %v", snapRead.ResourceChanges[0].After)
+	}
+}
+
+func TestParsePlanReader_NullAndNonObjectAttributesAndEmptyActions(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+
+	input := `{
+		"terraform_version": "1.9.0",
+		"resource_changes": [
+			{
+				"address": "aws_s3_bucket.non_obj_attrs",
+				"type": "aws_s3_bucket",
+				"name": "non_obj_attrs",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["update"],
+					"before": "not-an-object",
+					"after": [1, 2, 3]
+				}
+			},
+			{
+				"address": "aws_s3_bucket.primitive_attrs",
+				"type": "aws_s3_bucket",
+				"name": "primitive_attrs",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": ["update"],
+					"before": 42,
+					"after": true
+				}
+			},
+			{
+				"address": "aws_s3_bucket.empty_and_omitted",
+				"type": "aws_s3_bucket",
+				"name": "empty_and_omitted",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"actions": [],
+					"before": null,
+					"after": {}
+				}
+			},
+			{
+				"address": "aws_s3_bucket.omitted_actions",
+				"type": "aws_s3_bucket",
+				"name": "omitted_actions",
+				"provider_name": "registry.terraform.io/hashicorp/aws",
+				"change": {
+					"before": {}
+				}
+			}
+		]
+	}`
+
+	snapshot, err := p.ParsePlanReader(ctx, strings.NewReader(input), "edge-repo", "edge.json")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(snapshot.ResourceChanges) != 4 {
+		t.Fatalf("expected 4 resource changes, got %d", len(snapshot.ResourceChanges))
+	}
+
+	// 0: string / array before & after -> nil maps
+	if snapshot.ResourceChanges[0].Before != nil || snapshot.ResourceChanges[0].After != nil {
+		t.Errorf("expected nil maps for string/array before/after, got before=%#v after=%#v",
+			snapshot.ResourceChanges[0].Before, snapshot.ResourceChanges[0].After)
+	}
+
+	// 1: number / bool before & after -> nil maps
+	if snapshot.ResourceChanges[1].Before != nil || snapshot.ResourceChanges[1].After != nil {
+		t.Errorf("expected nil maps for number/bool before/after, got before=%#v after=%#v",
+			snapshot.ResourceChanges[1].Before, snapshot.ResourceChanges[1].After)
+	}
+
+	// 2: empty actions -> non-nil empty slice; null before -> nil; {} after -> non-nil empty map
+	rc2 := snapshot.ResourceChanges[2]
+	if rc2.Actions == nil || len(rc2.Actions) != 0 {
+		t.Errorf("expected non-nil empty actions slice, got %#v", rc2.Actions)
+	}
+	if rc2.Before != nil {
+		t.Errorf("expected nil Before for null, got %#v", rc2.Before)
+	}
+	if rc2.After == nil || len(rc2.After) != 0 {
+		t.Errorf("expected non-nil empty After map for {}, got %#v", rc2.After)
+	}
+
+	// 3: omitted actions -> non-nil empty slice; {} before -> non-nil empty map; omitted after -> nil
+	rc3 := snapshot.ResourceChanges[3]
+	if rc3.Actions == nil || len(rc3.Actions) != 0 {
+		t.Errorf("expected non-nil empty actions slice when omitted, got %#v", rc3.Actions)
+	}
+	if rc3.Before == nil || len(rc3.Before) != 0 {
+		t.Errorf("expected non-nil empty Before map for {}, got %#v", rc3.Before)
+	}
+	if rc3.After != nil {
+		t.Errorf("expected nil After when omitted, got %#v", rc3.After)
+	}
+}
+
+func TestParsePlanReader_MalformedJSONInSkippedAndDiscardedSections(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "malformed prior_state object",
+			input: `{"prior_state": {"broken": [1, 2}}, "terraform_version": "1.9.0", "resource_changes": []}`,
+		},
+		{
+			name:  "truncated configuration section",
+			input: `{"terraform_version": "1.9.0", "configuration": {"root_module": `,
+		},
+		{
+			name:  "malformed discarded no-op before payload",
+			input: `{"terraform_version": "1.9.0", "resource_changes": [{"address": "aws_s3_bucket.noop", "change": {"actions": ["no-op"], "before": {"bad": [1, 2}}}}]}`,
+		},
+		{
+			name:  "malformed included change",
+			input: `{"terraform_version": "1.9.0", "resource_changes": [{"address": "aws_s3_bucket.c", "change": {"actions": ["create"], "after": {"bad": }}}]}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.ParsePlanReader(ctx, strings.NewReader(tc.input), "repo", "bad.json")
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestParsePlanFile_LargeBufferedFile(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+
+	planBytes := generateSyntheticPlanJSON(t, 200, 0.90)
+	if len(planBytes) <= 64*1024 {
+		t.Fatalf("expected synthetic plan > 64 KiB, got %d bytes", len(planBytes))
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "large_plan.json")
+	if err := os.WriteFile(tmpPath, planBytes, 0o600); err != nil {
+		t.Fatalf("write temp plan: %v", err)
+	}
+
+	snap, err := p.ParsePlanFile(ctx, tmpPath, "bench-repo")
+	if err != nil {
+		t.Fatalf("ParsePlanFile failed: %v", err)
+	}
+	if snap.TerraformVer != "1.9.0" {
+		t.Errorf("expected TerraformVer 1.9.0, got %q", snap.TerraformVer)
+	}
+	// 200 total resources with 90% no-op -> 20 included creates/updates.
+	if len(snap.ResourceChanges) != 20 {
+		t.Fatalf("expected 20 non-noop resource changes, got %d", len(snap.ResourceChanges))
+	}
+}
+
+// generateSyntheticPlanJSON builds a realistic Terraform plan JSON with large
+// prior_state and configuration sections and the specified no-op ratio.
+func generateSyntheticPlanJSON(tb testing.TB, totalResources int, noOpRatio float64) []byte {
+	tb.Helper()
+
+	noOpCount := int(float64(totalResources) * noOpRatio)
+	priorResources := make([]map[string]any, totalResources)
+	configResources := make([]map[string]any, totalResources)
+	resourceChanges := make([]map[string]any, totalResources)
+
+	for i := 0; i < totalResources; i++ {
+		name := fmt.Sprintf("bucket_%04d", i)
+		addr := "aws_s3_bucket." + name
+		attrs := map[string]any{
+			"id":            name,
+			"arn":           "arn:aws:s3:::" + name,
+			"bucket":        name,
+			"region":        "us-east-1",
+			"force_destroy": false,
+			"tags": map[string]any{
+				"Environment": "production",
+				"Owner":       "platform-team",
+				"CostCenter":  "cc-1234",
+				"Service":     fmt.Sprintf("service-%02d", i%10),
+			},
+			"server_side_encryption_configuration": []any{
+				map[string]any{
+					"rule": []any{
+						map[string]any{
+							"bucket_key_enabled": true,
+							"apply_server_side_encryption_by_default": []any{
+								map[string]any{
+									"sse_algorithm": "AES256",
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		priorResources[i] = map[string]any{
+			"address":       addr,
+			"mode":          "managed",
+			"type":          "aws_s3_bucket",
+			"name":          name,
+			"provider_name": "registry.terraform.io/hashicorp/aws",
+			"values":        attrs,
+		}
+		configResources[i] = map[string]any{
+			"address":             addr,
+			"mode":                "managed",
+			"type":                "aws_s3_bucket",
+			"name":                name,
+			"provider_config_key": "aws",
+			"expressions": map[string]any{
+				"bucket": map[string]any{"constant_value": name},
+				"tags":   map[string]any{"constant_value": attrs["tags"]},
+			},
+		}
+
+		actions := []string{"create"}
+		var before any
+		if i < noOpCount {
+			actions = []string{"no-op"}
+			before = attrs
+		}
+		resourceChanges[i] = map[string]any{
+			"address":       addr,
+			"mode":          "managed",
+			"type":          "aws_s3_bucket",
+			"name":          name,
+			"provider_name": "registry.terraform.io/hashicorp/aws",
+			"change": map[string]any{
+				"actions":          actions,
+				"before":           before,
+				"after":            attrs,
+				"after_unknown":    map[string]any{"id": true, "arn": true},
+				"before_sensitive": map[string]any{"tags": map[string]any{}},
+				"after_sensitive":  map[string]any{"tags": map[string]any{}},
+			},
+		}
+	}
+
+	plan := map[string]any{
+		"format_version":    "1.2",
+		"terraform_version": "1.9.0",
+		"prior_state": map[string]any{
+			"format_version":    "1.0",
+			"terraform_version": "1.9.0",
+			"values": map[string]any{
+				"root_module": map[string]any{
+					"resources": priorResources,
+				},
+			},
+		},
+		"configuration": map[string]any{
+			"root_module": map[string]any{
+				"resources": configResources,
+			},
+		},
+		"resource_changes": resourceChanges,
+	}
+
+	b, err := json.Marshal(plan)
+	if err != nil {
+		tb.Fatalf("marshal synthetic plan: %v", err)
+	}
+	return b
+}
+
+func BenchmarkParsePlanReader_90PctNoOp(b *testing.B) {
+	ctx := context.Background()
+	p := NewParser()
+	planBytes := generateSyntheticPlanJSON(b, 200, 0.90)
+
+	b.SetBytes(int64(len(planBytes)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap, err := p.ParsePlanReader(ctx, bytes.NewReader(planBytes), "bench-repo", "plan.json")
+		if err != nil {
+			b.Fatalf("ParsePlanReader failed: %v", err)
+		}
+		if len(snap.ResourceChanges) != 20 {
+			b.Fatalf("expected 20 changes, got %d", len(snap.ResourceChanges))
+		}
+	}
+}
+
+func BenchmarkParsePlanFile_90PctNoOp(b *testing.B) {
+	ctx := context.Background()
+	p := NewParser()
+	planBytes := generateSyntheticPlanJSON(b, 200, 0.90)
+	tmpPath := filepath.Join(b.TempDir(), "bench_plan.json")
+	if err := os.WriteFile(tmpPath, planBytes, 0o600); err != nil {
+		b.Fatalf("write temp plan: %v", err)
+	}
+
+	b.SetBytes(int64(len(planBytes)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap, err := p.ParsePlanFile(ctx, tmpPath, "bench-repo")
+		if err != nil {
+			b.Fatalf("ParsePlanFile failed: %v", err)
+		}
+		if len(snap.ResourceChanges) != 20 {
+			b.Fatalf("expected 20 changes, got %d", len(snap.ResourceChanges))
+		}
 	}
 }

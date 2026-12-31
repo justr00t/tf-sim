@@ -23,12 +23,13 @@ var _ model.ContentBacktestRunner = (*Runner)(nil)
 
 // Runner coordinates concurrent evaluation of historical plan snapshots against candidate policies.
 type Runner struct {
-	evaluator      model.PolicyEvaluator
-	parser         model.PlanParser
-	concurrency    int
-	failOnSeverity string
-	exceptions     *policy.ExceptionSet
-	nowFn          func() time.Time
+	evaluator        model.PolicyEvaluator
+	defaultEvaluator bool
+	parser           model.PlanParser
+	concurrency      int
+	failOnSeverity   string
+	exceptions       *policy.ExceptionSet
+	nowFn            func() time.Time
 }
 
 // Option configures Runner instances.
@@ -113,6 +114,7 @@ func NewRunner(opts ...Option) *Runner {
 			engine.WithExceptions(r.exceptions),
 			engine.WithNowFunc(r.nowFn),
 		)
+		r.defaultEvaluator = true
 	}
 	if r.parser == nil {
 		r.parser = parser.NewParser()
@@ -255,11 +257,14 @@ func (r *Runner) runBacktestWithEvalFn(
 		}
 	}
 
-	nowFn := r.nowFn
-	if nowFn == nil {
-		nowFn = time.Now
+	var evalNow time.Time
+	if !r.defaultEvaluator {
+		nowFn := r.nowFn
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		evalNow = nowFn().UTC()
 	}
-	evalNow := nowFn().UTC()
 
 	results := make([]*model.EvalResult, len(snapshots))
 	g, gctx := errgroup.WithContext(ctx)
@@ -277,9 +282,11 @@ func (r *Runner) runBacktestWithEvalFn(
 			if err != nil {
 				return fmt.Errorf("evaluating plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
 			}
-			res, err = policy.ApplyEvalGovernance(res, canonicalThreshold, r.exceptions, evalNow)
-			if err != nil {
-				return fmt.Errorf("applying governance to plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
+			if !r.defaultEvaluator {
+				res, err = policy.ApplyEvalGovernance(res, canonicalThreshold, r.exceptions, evalNow)
+				if err != nil {
+					return fmt.Errorf("applying governance to plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
+				}
 			}
 			results[idx] = res
 			return nil

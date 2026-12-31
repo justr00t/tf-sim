@@ -864,6 +864,274 @@ deny contains violation if {
 	}
 }
 
+type rawUngovernedEvaluator struct{}
+
+func (e *rawUngovernedEvaluator) EvaluatePlan(_ context.Context, _ []string, snapshot *model.PlanSnapshot) (*model.EvalResult, error) {
+	return &model.EvalResult{
+		SnapshotID:     snapshot.SnapshotID,
+		RepoName:       snapshot.RepoName,
+		TotalResources: len(snapshot.ResourceChanges),
+		Passed:         false,
+		Violations: []model.PolicyViolation{
+			{
+				RuleID:          "CUSTOM-WAIVED-001",
+				Severity:        model.SeverityCritical,
+				Message:         "critical finding",
+				ResourceAddress: "aws_s3_bucket.waived",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "waived",
+			},
+			{
+				RuleID:          "CUSTOM-LOW-001",
+				Severity:        model.SeverityLow,
+				Message:         "low advisory finding",
+				ResourceAddress: "aws_s3_bucket.advisory",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "advisory",
+			},
+		},
+	}, nil
+}
+
+func (e *rawUngovernedEvaluator) EvaluatePlanContents(ctx context.Context, _ []model.PolicyContent, snapshot *model.PlanSnapshot) (*model.EvalResult, error) {
+	return e.EvaluatePlan(ctx, nil, snapshot)
+}
+
+func TestRunner_CustomEvaluatorReceivesGovernance(t *testing.T) {
+	ctx := context.Background()
+
+	excSet, err := policy.ParseExceptionsBytes([]byte(`exceptions:
+  - rule_id: CUSTOM-WAIVED-001
+    resource_address: aws_s3_bucket.waived
+    repo: repo-custom
+    reason: Approved custom evaluator waiver
+    expires: "2027-06-30"
+`), "exceptions.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptionsBytes failed: %v", err)
+	}
+
+	var nowCalls atomic.Int64
+	fixedNow := func() time.Time {
+		nowCalls.Add(1)
+		return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	}
+
+	runner := NewRunner(
+		WithEvaluator(&rawUngovernedEvaluator{}),
+		WithFailOnSeverity("HIGH"),
+		WithExceptions(excSet),
+		WithNowFunc(fixedNow),
+	)
+	if runner.defaultEvaluator {
+		t.Fatal("expected defaultEvaluator=false when WithEvaluator is provided")
+	}
+
+	snaps := []*model.PlanSnapshot{
+		{SnapshotID: "snap-1", RepoName: "repo-custom", ResourceChanges: []model.ResourceChange{{Address: "aws_s3_bucket.waived", Type: "aws_s3_bucket"}}},
+		{SnapshotID: "snap-2", RepoName: "repo-custom", ResourceChanges: []model.ResourceChange{{Address: "aws_s3_bucket.waived", Type: "aws_s3_bucket"}}},
+	}
+
+	rep, err := runner.RunBacktestContents(ctx, []model.PolicyContent{{Path: "dummy.rego", Content: []byte("package tfsim")}}, snaps)
+	if err != nil {
+		t.Fatalf("RunBacktestContents failed: %v", err)
+	}
+	if rep.BlockedPlansCount != 0 {
+		t.Errorf("expected BlockedPlansCount=0 (waived CRITICAL + below-threshold LOW), got %d", rep.BlockedPlansCount)
+	}
+	if rep.WaivedViolationsCount != 2 {
+		t.Errorf("expected WaivedViolationsCount=2, got %d", rep.WaivedViolationsCount)
+	}
+	if rep.TotalViolations != 2 {
+		t.Errorf("expected TotalViolations=2 (unwaived LOW advisories), got %d", rep.TotalViolations)
+	}
+	if rep.FailOnSeverity != "HIGH" {
+		t.Errorf("expected FailOnSeverity=HIGH, got %q", rep.FailOnSeverity)
+	}
+	if nowCalls.Load() != 1 {
+		t.Errorf("expected nowFn called once in runBacktestWithEvalFn for custom evaluator, got %d", nowCalls.Load())
+	}
+}
+
+func TestRunner_DefaultBacktestRunsGovernanceOncePerSnapshot(t *testing.T) {
+	ctx := context.Background()
+
+	regoPolicy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	violation := {
+		"rule_id": "SINGLE-GOV-001",
+		"severity": "HIGH",
+		"message": "unencrypted bucket",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	excSet, err := policy.ParseExceptionsBytes([]byte(`exceptions:
+  - rule_id: SINGLE-GOV-001
+    resource_address: aws_s3_bucket.waived
+    reason: Approved waiver
+    expires: "2027-06-30"
+`), "exceptions.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptionsBytes failed: %v", err)
+	}
+
+	var nowCalls atomic.Int64
+	fixedNow := func() time.Time {
+		nowCalls.Add(1)
+		return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	}
+
+	runner := NewRunner(
+		WithFailOnSeverity("HIGH"),
+		WithExceptions(excSet),
+		WithNowFunc(fixedNow),
+		WithConcurrency(2),
+	)
+	if !runner.defaultEvaluator {
+		t.Fatal("expected defaultEvaluator=true when WithEvaluator is not provided")
+	}
+
+	const numSnapshots = 5
+	snaps := make([]*model.PlanSnapshot, numSnapshots)
+	for i := 0; i < numSnapshots; i++ {
+		snaps[i] = &model.PlanSnapshot{
+			SnapshotID: fmt.Sprintf("snap-%d", i),
+			RepoName:   "repo-default",
+			ResourceChanges: []model.ResourceChange{
+				{
+					Address:      "aws_s3_bucket.waived",
+					Type:         "aws_s3_bucket",
+					Name:         "waived",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+				},
+			},
+		}
+	}
+
+	rep, err := runner.RunBacktestContents(ctx, []model.PolicyContent{{Path: "single.rego", Content: []byte(regoPolicy)}}, snaps)
+	if err != nil {
+		t.Fatalf("RunBacktestContents failed: %v", err)
+	}
+	if rep.BlockedPlansCount != 0 {
+		t.Errorf("expected BlockedPlansCount=0 (all waived), got %d", rep.BlockedPlansCount)
+	}
+	if rep.WaivedViolationsCount != numSnapshots {
+		t.Errorf("expected WaivedViolationsCount=%d, got %d", numSnapshots, rep.WaivedViolationsCount)
+	}
+	// With defaultEvaluator=true, runBacktestWithEvalFn skips its own nowFn/ApplyEvalGovernance pass,
+	// so nowFn is invoked exactly once per snapshot inside engine.Evaluator.EvaluatePlanContents.
+	if got := nowCalls.Load(); got != numSnapshots {
+		t.Errorf("expected nowFn called %d times (once per snapshot), got %d", numSnapshots, got)
+	}
+}
+
+func BenchmarkRunBacktestContents_50Plans(b *testing.B) {
+	ctx := context.Background()
+
+	regoPolicy := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	violation := {
+		"rule_id": "AWS-S3-ENCRYPT-001",
+		"severity": "HIGH",
+		"message": "unencrypted bucket",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+	policies := []model.PolicyContent{
+		{Path: "bench_policy.rego", Content: []byte(regoPolicy)},
+	}
+
+	// Build 5,000 exception rules across 500 rule IDs (10 rules per rule ID).
+	var buf strings.Builder
+	buf.WriteString(`{"exceptions":[`)
+	const numRules = 5000
+	for i := 0; i < numRules; i++ {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		ruleID := fmt.Sprintf("RULE-%04d", i%500)
+		if i%500 == 0 {
+			ruleID = "AWS-S3-ENCRYPT-001"
+		}
+		fmt.Fprintf(&buf, `{"rule_id":%q,"resource_address":%q,"expires":"2027-06-30"}`,
+			ruleID, fmt.Sprintf("aws_s3_bucket.waived_%d", i/500))
+	}
+	buf.WriteString(`]}`)
+
+	excSet, err := policy.ParseExceptionsBytes([]byte(buf.String()), "bench.json")
+	if err != nil {
+		b.Fatalf("ParseExceptionsBytes failed: %v", err)
+	}
+
+	// Build 50 plan snapshots with 35 resources each (1,750 violations total).
+	snapshots := make([]*model.PlanSnapshot, 50)
+	for p := 0; p < 50; p++ {
+		rcs := make([]model.ResourceChange, 35)
+		for r := 0; r < 35; r++ {
+			name := fmt.Sprintf("bucket_%d", r)
+			if r < 5 {
+				name = fmt.Sprintf("waived_%d", r)
+			}
+			rcs[r] = model.ResourceChange{
+				Address:      "aws_s3_bucket." + name,
+				Type:         "aws_s3_bucket",
+				Name:         name,
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+			}
+		}
+		snapshots[p] = &model.PlanSnapshot{
+			SnapshotID:      fmt.Sprintf("snap-%02d", p),
+			RepoName:        fmt.Sprintf("repo-%02d", p%10),
+			TerraformVer:    "1.9.0",
+			ResourceChanges: rcs,
+		}
+	}
+
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	}
+	runner := NewRunner(
+		WithFailOnSeverity("HIGH"),
+		WithExceptions(excSet),
+		WithNowFunc(fixedNow),
+	)
+
+	// Warm up OPA prepared query cache.
+	if _, err := runner.RunBacktestContents(ctx, policies, snapshots[:1]); err != nil {
+		b.Fatalf("warmup RunBacktestContents failed: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rep, err := runner.RunBacktestContents(ctx, policies, snapshots)
+		if err != nil {
+			b.Fatalf("RunBacktestContents failed: %v", err)
+		}
+		if rep.TotalPlansAnalyzed != 50 {
+			b.Fatalf("expected 50 plans analyzed, got %d", rep.TotalPlansAnalyzed)
+		}
+	}
+}
+
 type mockPlanParser struct {
 	parseFn func(ctx context.Context, path string, repoName string) (*model.PlanSnapshot, error)
 }
