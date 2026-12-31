@@ -117,8 +117,11 @@ type EvalResult struct {
 	TotalResources   int               `json:"total_resources"`
 	Passed           bool              `json:"passed"`
 	FailOnSeverity   string            `json:"fail_on_severity,omitempty"`
+	FailOnWarn       bool              `json:"fail_on_warn,omitempty"`
 	Violations       []PolicyViolation `json:"violations"`
+	Warnings         []PolicyViolation `json:"warnings,omitempty"`
 	WaivedViolations []PolicyViolation `json:"waived_violations,omitempty"`
+	WaivedWarnings   []PolicyViolation `json:"waived_warnings,omitempty"`
 }
 
 // RepoImpact summarizes how a proposed policy affects a specific repository's historical plans.
@@ -126,21 +129,28 @@ type RepoImpact struct {
 	RepoName          string            `json:"repo_name"`
 	TotalPlansTested  int               `json:"total_plans_tested"`
 	BlockedPlansCount int               `json:"blocked_plans_count"`
+	WarnedPlansCount  int               `json:"warned_plans_count,omitempty"`
 	Violations        []PolicyViolation `json:"violations"`
+	Warnings          []PolicyViolation `json:"warnings,omitempty"`
 	WaivedViolations  []PolicyViolation `json:"waived_violations,omitempty"`
+	WaivedWarnings    []PolicyViolation `json:"waived_warnings,omitempty"`
 }
 
 // BlastRadiusReport aggregates the cross-repo impact of flipping a policy to "deny" mode.
 type BlastRadiusReport struct {
 	PolicyPath            string         `json:"policy_path"`
 	FailOnSeverity        string         `json:"fail_on_severity,omitempty"`
+	FailOnWarn            bool           `json:"fail_on_warn,omitempty"`
 	TotalReposAnalyzed    int            `json:"total_repos_analyzed"`
 	ImpactedReposCount    int            `json:"impacted_repos_count"`
 	TotalPlansAnalyzed    int            `json:"total_plans_analyzed"`
 	BlockedPlansCount     int            `json:"blocked_plans_count"`
+	WarnedPlansCount      int            `json:"warned_plans_count,omitempty"`
 	TotalResources        int            `json:"total_resources"`
 	TotalViolations       int            `json:"total_violations"`
+	TotalWarnings         int            `json:"total_warnings,omitempty"`
 	WaivedViolationsCount int            `json:"waived_violations_count,omitempty"`
+	WaivedWarningsCount   int            `json:"waived_warnings_count,omitempty"`
 	BreakdownByProvider   map[string]int `json:"breakdown_by_provider"`
 	RepoImpacts           []RepoImpact   `json:"repo_impacts"`
 }

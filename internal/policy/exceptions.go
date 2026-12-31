@@ -420,10 +420,22 @@ func (s *ExceptionSet) matchViolationWithDate(repoName string, v model.PolicyVio
 }
 
 // ApplyEvalGovernance partitions active-waived violations into EvalResult.WaivedViolations,
-// annotates expired-waiver violations in EvalResult.Violations, sets FailOnSeverity (only when
-// canonical threshold != "LOW"), and sets Passed = (count of unwaived violations meeting threshold == 0).
+// partitions active-waived warnings into EvalResult.WaivedWarnings, annotates expired-waiver
+// findings, sets FailOnSeverity (only when canonical threshold != "LOW"), and computes Passed.
+// By default warnings do not fail evaluation unless res.FailOnWarn is true.
 // Idempotent across repeated calls. If threshold == "", defaults to "LOW"; invalid non-empty threshold returns error.
 func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *ExceptionSet, now time.Time) (*model.EvalResult, error) {
+	failOnWarn := false
+	if res != nil {
+		failOnWarn = res.FailOnWarn
+	}
+	return ApplyEvalGovernanceWithOptions(res, threshold, failOnWarn, exceptions, now)
+}
+
+// ApplyEvalGovernanceWithOptions applies severity threshold, fail-on-warn gating, and scoped waivers
+// to an EvalResult's blocking violations and advisory warnings.
+// Idempotent across repeated calls. If threshold == "", defaults to "LOW"; invalid non-empty threshold returns error.
+func ApplyEvalGovernanceWithOptions(res *model.EvalResult, threshold string, failOnWarn bool, exceptions *ExceptionSet, now time.Time) (*model.EvalResult, error) {
 	if res == nil {
 		return nil, fmt.Errorf("eval result cannot be nil")
 	}
@@ -468,26 +480,61 @@ func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *Ex
 		}
 	}
 
+	unwaivedWarnings := make([]model.PolicyViolation, 0, len(res.Warnings))
+	waivedWarnings := make([]model.PolicyViolation, 0, len(res.WaivedWarnings))
+	waivedWarnings = append(waivedWarnings, res.WaivedWarnings...)
+
+	for _, w := range res.Warnings {
+		if waiver := exceptions.matchViolationWithDate(res.RepoName, w, todayUTC); waiver != nil {
+			w.Waiver = waiver
+			if waiver.Status == model.WaiverStatusActive {
+				waivedWarnings = append(waivedWarnings, w)
+				continue
+			}
+		} else if w.Waiver != nil && w.Waiver.Status == model.WaiverStatusActive {
+			waivedWarnings = append(waivedWarnings, w)
+			continue
+		}
+
+		unwaivedWarnings = append(unwaivedWarnings, w)
+	}
+
 	if len(waived) == 0 {
 		waived = nil
 	} else {
-		slices.SortFunc(waived, func(a, b model.PolicyViolation) int {
-			return cmp.Or(
-				cmp.Compare(a.ResourceAddress, b.ResourceAddress),
-				cmp.Compare(a.RuleID, b.RuleID),
-				cmp.Compare(a.Message, b.Message),
-			)
-		})
+		sortPolicyFindings(waived)
+	}
+
+	if len(unwaivedWarnings) == 0 {
+		unwaivedWarnings = nil
+	}
+	if len(waivedWarnings) == 0 {
+		waivedWarnings = nil
+	} else {
+		sortPolicyFindings(waivedWarnings)
 	}
 
 	out := *res
 	out.Violations = unwaived
+	out.Warnings = unwaivedWarnings
 	out.WaivedViolations = waived
-	out.Passed = failingUnwaivedCount == 0
+	out.WaivedWarnings = waivedWarnings
+	out.FailOnWarn = failOnWarn
+	out.Passed = failingUnwaivedCount == 0 && (!failOnWarn || len(unwaivedWarnings) == 0)
 	if canonicalThreshold != model.SeverityLow {
 		out.FailOnSeverity = canonicalThreshold
 	} else {
 		out.FailOnSeverity = ""
 	}
 	return &out, nil
+}
+
+func sortPolicyFindings(items []model.PolicyViolation) {
+	slices.SortFunc(items, func(a, b model.PolicyViolation) int {
+		return cmp.Or(
+			cmp.Compare(a.ResourceAddress, b.ResourceAddress),
+			cmp.Compare(a.RuleID, b.RuleID),
+			cmp.Compare(a.Message, b.Message),
+		)
+	})
 }

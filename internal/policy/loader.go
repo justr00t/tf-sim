@@ -417,7 +417,7 @@ func inspectEmbeddedPackRules(packName string) (fileCount int, rules []PackRuleI
 		}
 		for _, r := range mod.Rules {
 			head := r.Head.Name.String()
-			if head == "deny" || head == "violation" {
+			if head == "deny" || head == "violation" || head == "warn" {
 				rules = append(rules, extractRuleMetadata(packName, r))
 			}
 		}
