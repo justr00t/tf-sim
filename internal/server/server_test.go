@@ -196,7 +196,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			t.Fatalf("expected 200 OK for GET /app.js, got %d", rec.Code)
 		}
 		js := rec.Body.String()
-		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/remediate", "/api/apply"} {
+		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/apply"} {
 			if !strings.Contains(js, endpoint) {
 				t.Errorf("expected app.js to reference endpoint %q", endpoint)
 			}
@@ -542,6 +542,39 @@ func TestServer_PostRemediateAndApply_SandboxVsDisk(t *testing.T) {
 			t.Errorf("expected 0 blocked plans and 0 violations after apply, got blocked=%d violations=%d",
 				applyResp.BlockedPlansCount, applyResp.TotalViolations)
 		}
+		if applyResp.EmptyWorkspace {
+			t.Error("expected EmptyWorkspace == false after apply")
+		}
+		if applyResp.CustomUploaded {
+			t.Error("expected CustomUploaded == false for default workspace")
+		}
+		if applyResp.ActivePolicy != "testdata/policies/storage_encryption.rego" {
+			t.Errorf("expected ActivePolicy %q, got %q", "testdata/policies/storage_encryption.rego", applyResp.ActivePolicy)
+		}
+		if applyResp.ActivePolicyName != "storage_encryption.rego" {
+			t.Errorf("expected ActivePolicyName %q, got %q", "storage_encryption.rego", applyResp.ActivePolicyName)
+		}
+		if applyResp.CorpusDir != "testdata/plans" {
+			t.Errorf("expected CorpusDir %q, got %q", "testdata/plans", applyResp.CorpusDir)
+		}
+		if applyResp.SchemaPath != "testdata/schemas/multicloud_schema.json" {
+			t.Errorf("expected SchemaPath %q, got %q", "testdata/schemas/multicloud_schema.json", applyResp.SchemaPath)
+		}
+		if applyResp.ReposDir != "testdata/repos" {
+			t.Errorf("expected ReposDir %q, got %q", "testdata/repos", applyResp.ReposDir)
+		}
+		if applyResp.EvalDurationMs < 0 {
+			t.Errorf("expected EvalDurationMs >= 0, got %v", applyResp.EvalDurationMs)
+		}
+		if applyResp.EvalDurationMs != applyResp.EvalMs {
+			t.Errorf("expected EvalDurationMs (%v) == EvalMs (%v)", applyResp.EvalDurationMs, applyResp.EvalMs)
+		}
+		if applyResp.Workers <= 0 {
+			t.Errorf("expected Workers > 0, got %d", applyResp.Workers)
+		}
+		if !strings.Contains(applyResp.RawPolicySource, "package tfsim") || !strings.Contains(applyResp.RawPolicySource, "https_traffic_only_enabled") {
+			t.Errorf("expected RawPolicySource to contain default policy source, got %q", applyResp.RawPolicySource)
+		}
 
 		// Subsequent POST /api/backtest must report 0 impacted repos (Enforce-Ready).
 		btReq := newJSONRequest(http.MethodPost, "/api/backtest", bytes.NewReader([]byte(`{}`)))
@@ -574,6 +607,65 @@ func TestServer_PostRemediateAndApply_SandboxVsDisk(t *testing.T) {
 		if resetResp.State != StateViolationsDetected || resetResp.BlockedPlansCount != 3 || resetResp.TotalViolations != 3 {
 			t.Errorf("expected reset state %q with 3 blocked plans, got state=%q blocked=%d violations=%d",
 				StateViolationsDetected, resetResp.State, resetResp.BlockedPlansCount, resetResp.TotalViolations)
+		}
+		if resetResp.EmptyWorkspace {
+			t.Error("expected EmptyWorkspace == false after reset")
+		}
+		if resetResp.CustomUploaded {
+			t.Error("expected CustomUploaded == false after reset")
+		}
+		if resetResp.ActivePolicy != "testdata/policies/storage_encryption.rego" {
+			t.Errorf("expected reset ActivePolicy %q, got %q", "testdata/policies/storage_encryption.rego", resetResp.ActivePolicy)
+		}
+		if resetResp.ActivePolicyName != "storage_encryption.rego" {
+			t.Errorf("expected reset ActivePolicyName %q, got %q", "storage_encryption.rego", resetResp.ActivePolicyName)
+		}
+		if resetResp.CorpusDir != "testdata/plans" {
+			t.Errorf("expected reset CorpusDir %q, got %q", "testdata/plans", resetResp.CorpusDir)
+		}
+		if resetResp.SchemaPath != "testdata/schemas/multicloud_schema.json" {
+			t.Errorf("expected reset SchemaPath %q, got %q", "testdata/schemas/multicloud_schema.json", resetResp.SchemaPath)
+		}
+		if resetResp.ReposDir != "testdata/repos" {
+			t.Errorf("expected reset ReposDir %q, got %q", "testdata/repos", resetResp.ReposDir)
+		}
+		if resetResp.EvalDurationMs < 0 {
+			t.Errorf("expected reset EvalDurationMs >= 0, got %v", resetResp.EvalDurationMs)
+		}
+		if resetResp.Workers <= 0 {
+			t.Errorf("expected reset Workers > 0, got %d", resetResp.Workers)
+		}
+		if !strings.Contains(resetResp.RawPolicySource, "package tfsim") || !strings.Contains(resetResp.RawPolicySource, "https_traffic_only_enabled") {
+			t.Errorf("expected reset RawPolicySource to contain default policy source, got %q", resetResp.RawPolicySource)
+		}
+
+		// Switching from broken_fail_open.rego via POST /api/apply should return the default policy metadata.
+		srv.mu.Lock()
+		srv.activePolicyRel = "testdata/policies/broken_fail_open.rego"
+		srv.mu.Unlock()
+		failOpenApplyReq := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader([]byte(`{"write":false}`)))
+		failOpenApplyRec := httptest.NewRecorder()
+		srv.ServeHTTP(failOpenApplyRec, failOpenApplyReq)
+		if failOpenApplyRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK when applying from broken_fail_open.rego, got %d: %s", failOpenApplyRec.Code, failOpenApplyRec.Body.String())
+		}
+		var switchedResp ApplyResponse
+		if err := json.Unmarshal(failOpenApplyRec.Body.Bytes(), &switchedResp); err != nil {
+			t.Fatalf("unmarshaling switched ApplyResponse: %v", err)
+		}
+		if switchedResp.ActivePolicy != "testdata/policies/storage_encryption.rego" || switchedResp.ActivePolicyName != "storage_encryption.rego" {
+			t.Errorf("expected apply from broken_fail_open.rego to switch to default policy, got active_policy=%q active_policy_name=%q",
+				switchedResp.ActivePolicy, switchedResp.ActivePolicyName)
+		}
+		if !strings.Contains(switchedResp.RawPolicySource, "package tfsim") || !strings.Contains(switchedResp.RawPolicySource, "https_traffic_only_enabled") {
+			t.Errorf("expected switched RawPolicySource to contain default policy source, got %q", switchedResp.RawPolicySource)
+		}
+		// Reset again so subsequent assertions see clean state.
+		cleanResetReq := newJSONRequest(http.MethodPost, "/api/apply", bytes.NewReader(resetBody))
+		cleanResetRec := httptest.NewRecorder()
+		srv.ServeHTTP(cleanResetRec, cleanResetReq)
+		if cleanResetRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK on cleanup reset, got %d", cleanResetRec.Code)
 		}
 
 		// Verify git-tracked testdata/repos/*.tf files on disk are 100% unmodified.
@@ -1893,6 +1985,66 @@ func TestServer_Security_HostHeaderValidation(t *testing.T) {
 			if rec.Code != http.StatusForbidden {
 				t.Errorf("expected 403 Forbidden for unlisted Host %q, got %d", rejected, rec.Code)
 			}
+		}
+	})
+}
+
+// TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify ensures Stage C Apply Patch renders
+// POST /api/apply directly without a follow-up GET /api/workspace and Stage B Live Verify
+// executes only POST /api/backtest without a discarded POST /api/remediate request.
+func TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify(t *testing.T) {
+	raw, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+	src := string(raw)
+
+	extractBlock := func(startMarker, endMarker string) string {
+		t.Helper()
+		startIdx := strings.Index(src, startMarker)
+		if startIdx == -1 {
+			t.Fatalf("start marker %q not found in embedded static/app.js", startMarker)
+		}
+		rest := src[startIdx:]
+		endIdx := strings.Index(rest, endMarker)
+		if endIdx == -1 {
+			t.Fatalf("end marker %q not found after %q in embedded static/app.js", endMarker, startMarker)
+		}
+		return rest[:endIdx]
+	}
+
+	t.Run("LiveVerify_SingleBacktestRequest_NoRemediateCall", func(t *testing.T) {
+		block := extractBlock("if (verifyLiveBtn && liveTextarea)", "if (resetEditorBtn && liveTextarea)")
+		if !strings.Contains(block, "fetch('/api/backtest'") {
+			t.Error("expected btn-verify-live handler to call fetch('/api/backtest')")
+		}
+		if strings.Contains(block, "/api/remediate") {
+			t.Error("btn-verify-live handler must not call /api/remediate")
+		}
+		if got := strings.Count(block, "fetch("); got != 1 {
+			t.Errorf("expected exactly 1 fetch() call in btn-verify-live handler, got %d", got)
+		}
+	})
+
+	t.Run("ApplyPatch_SingleApplyRequest_NoWorkspaceRefetch", func(t *testing.T) {
+		block := extractBlock("const applyPatchBtn = document.getElementById('btn-apply-patch');", "// Stage C Export .patch File button")
+		if !strings.Contains(block, "fetch('/api/apply'") {
+			t.Error("expected btn-apply-patch handler to call fetch('/api/apply')")
+		}
+		if strings.Contains(block, "/api/workspace") {
+			t.Error("btn-apply-patch handler must not call /api/workspace")
+		}
+		if !strings.Contains(block, "await res.json()") {
+			t.Error("expected btn-apply-patch handler to parse POST /api/apply JSON response")
+		}
+		if !strings.Contains(block, "renderFullWorkspaceFromAPI(") {
+			t.Error("expected btn-apply-patch handler to pass ApplyResponse directly to renderFullWorkspaceFromAPI")
+		}
+		if !strings.Contains(block, "syncFromServerState('enforce-ready')") {
+			t.Error("expected btn-apply-patch handler to retain fallback to syncFromServerState('enforce-ready')")
+		}
+		if got := strings.Count(block, "fetch("); got != 1 {
+			t.Errorf("expected exactly 1 fetch() call in btn-apply-patch handler, got %d", got)
 		}
 	})
 }

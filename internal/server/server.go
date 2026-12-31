@@ -254,6 +254,15 @@ type ApplyRequest struct {
 // ApplyResponse defines the JSON response payload for POST /api/apply.
 type ApplyResponse struct {
 	State              string                        `json:"state"`
+	EmptyWorkspace     bool                          `json:"empty_workspace"`
+	CustomUploaded     bool                          `json:"custom_uploaded"`
+	ActivePolicy       string                        `json:"active_policy"`
+	ActivePolicyName   string                        `json:"active_policy_name"`
+	CorpusDir          string                        `json:"corpus_dir"`
+	SchemaPath         string                        `json:"schema_path"`
+	ReposDir           string                        `json:"repos_dir"`
+	EvalDurationMs     float64                       `json:"eval_duration_ms"`
+	RawPolicySource    string                        `json:"raw_policy_source"`
 	Applied            bool                          `json:"applied"`
 	WrittenToDisk      bool                          `json:"written_to_disk"`
 	AppliedCount       int                           `json:"applied_count"`
@@ -1413,9 +1422,20 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, ApplyResponse{
 			State:              wsResp.State,
+			EmptyWorkspace:     wsResp.EmptyWorkspace,
+			CustomUploaded:     wsResp.CustomUploaded,
+			ActivePolicy:       wsResp.ActivePolicy,
+			ActivePolicyName:   wsResp.ActivePolicyName,
+			CorpusDir:          wsResp.CorpusDir,
+			SchemaPath:         wsResp.SchemaPath,
+			ReposDir:           wsResp.ReposDir,
+			EvalDurationMs:     wsResp.EvalDurationMs,
+			RawPolicySource:    wsResp.RawPolicySource,
 			Applied:            false,
 			WrittenToDisk:      false,
 			AppliedCount:       0,
+			EvalMs:             wsResp.EvalDurationMs,
+			Workers:            wsResp.Workers,
 			Patches:            wsResp.Patches,
 			Skipped:            nonNilDiagnostics(wsResp.Skipped),
 			Backtest:           wsResp.Backtest,
@@ -1554,6 +1574,15 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, ApplyResponse{
 		State:              wsResp.State,
+		EmptyWorkspace:     wsResp.EmptyWorkspace,
+		CustomUploaded:     wsResp.CustomUploaded,
+		ActivePolicy:       wsResp.ActivePolicy,
+		ActivePolicyName:   wsResp.ActivePolicyName,
+		CorpusDir:          wsResp.CorpusDir,
+		SchemaPath:         wsResp.SchemaPath,
+		ReposDir:           wsResp.ReposDir,
+		EvalDurationMs:     wsResp.EvalDurationMs,
+		RawPolicySource:    wsResp.RawPolicySource,
 		Applied:            true,
 		WrittenToDisk:      writtenToDisk,
 		AppliedCount:       len(targetViews),
