@@ -1,12 +1,13 @@
 package backtest
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,10 +90,7 @@ func WithNowFunc(nowFn func() time.Time) Option {
 
 // NewRunner creates a new BacktestRunner instance with configured or default options.
 func NewRunner(opts ...Option) *Runner {
-	workers := runtime.NumCPU()
-	if workers < 1 {
-		workers = 1
-	}
+	workers := max(runtime.NumCPU(), 1)
 	r := &Runner{
 		concurrency: workers,
 		nowFn:       time.Now,
@@ -146,11 +144,6 @@ func ExtractProviderName(rcProviderName, resourceType string) string {
 		}
 	}
 	return "unknown"
-}
-
-// extractProviderName is an unexported alias delegating to ExtractProviderName.
-func extractProviderName(rcProviderName, resourceType string) string {
-	return ExtractProviderName(rcProviderName, resourceType)
 }
 
 // RunBacktest evaluates the given policy files concurrently across the provided plan snapshots.
@@ -268,10 +261,7 @@ func (r *Runner) runBacktestWithEvalFn(
 
 	results := make([]*model.EvalResult, len(snapshots))
 	g, gctx := errgroup.WithContext(ctx)
-	concurrency := r.concurrency
-	if concurrency < 1 {
-		concurrency = 1
-	}
+	concurrency := max(r.concurrency, 1)
 	g.SetLimit(concurrency)
 
 	for i, snap := range snapshots {
@@ -381,8 +371,8 @@ func (r *Runner) runBacktestWithEvalFn(
 	}
 
 	// Sort RepoImpacts: RepoName ASC
-	sort.Slice(repoImpacts, func(i, j int) bool {
-		return repoImpacts[i].RepoName < repoImpacts[j].RepoName
+	slices.SortFunc(repoImpacts, func(a, b model.RepoImpact) int {
+		return cmp.Compare(a.RepoName, b.RepoName)
 	})
 
 	report.TotalReposAnalyzed = len(repoMap)
@@ -399,14 +389,12 @@ func (r *Runner) runBacktestWithEvalFn(
 }
 
 func sortViolationsDeterministic(violations []model.PolicyViolation) {
-	sort.Slice(violations, func(i, j int) bool {
-		if violations[i].ResourceAddress != violations[j].ResourceAddress {
-			return violations[i].ResourceAddress < violations[j].ResourceAddress
-		}
-		if violations[i].RuleID != violations[j].RuleID {
-			return violations[i].RuleID < violations[j].RuleID
-		}
-		return violations[i].Message < violations[j].Message
+	slices.SortFunc(violations, func(a, b model.PolicyViolation) int {
+		return cmp.Or(
+			cmp.Compare(a.ResourceAddress, b.ResourceAddress),
+			cmp.Compare(a.RuleID, b.RuleID),
+			cmp.Compare(a.Message, b.Message),
+		)
 	})
 }
 
@@ -456,14 +444,11 @@ func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*m
 		return []*model.PlanSnapshot{}, nil
 	}
 
-	sort.Strings(jsonPaths)
+	slices.Sort(jsonPaths)
 
 	rawSnapshots := make([]*model.PlanSnapshot, len(jsonPaths))
 	g, gctx := errgroup.WithContext(ctx)
-	concurrency := r.concurrency
-	if concurrency < 1 {
-		concurrency = 1
-	}
+	concurrency := max(r.concurrency, 1)
 	g.SetLimit(concurrency)
 
 	for i, p := range jsonPaths {

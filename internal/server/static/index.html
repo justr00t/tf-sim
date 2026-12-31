@@ -11,6 +11,8 @@
   <script src="/app.js?v=2" defer></script>
 </head>
 <body>
+  <div id="a11y-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="a11y-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
   <div class="workbench-frame">
     <a class="skip-link" href="#main-content">Skip to main content</a>
     <!-- TOP CONTROL BAR -->
@@ -86,7 +88,7 @@
               <button type="button" class="tactile-btn cta-primary" id="btn-submit-upload">
                 &#9654; Upload &amp; Evaluate Files
               </button>
-              <span class="code-inline" id="upload-status-msg">Ready for local browser file selection</span>
+              <span class="code-inline status-msg" id="upload-status-msg">Ready for local browser file selection</span>
             </div>
           </div>
         </div>
@@ -123,6 +125,7 @@
                 Clear to Empty State (0 Loaded)
               </button>
             </div>
+            <span class="code-inline status-msg" id="cfg-paths-status-msg">Ready to load workspace paths</span>
           </div>
         </div>
       </div>
@@ -253,7 +256,7 @@
           </div>
         </div>
 
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Repository Backtest Results">
           <table class="swiss-matrix" aria-label="Repository Backtest Results">
             <thead>
               <tr>
@@ -378,7 +381,7 @@
           </div>
         </div>
 
-        <div id="verify-diag-banner" class="diagnostic-banner" hidden>
+        <div id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off" hidden>
           <strong>[FAIL-OPEN SCHEMA ERROR]</strong> Line 12-14 in <code>broken_fail_open.rego</code> references <code>rc.change.after.https_only_enabled</code> on <code>azurerm_storage_account</code>. Attribute does not exist in provider schema (Did you mean <code>https_traffic_only_enabled</code>?). Standard OPA silently evaluates undefined paths as <code>PASS</code>.
         </div>
 
@@ -388,7 +391,7 @@
               <h3 class="pane-heading" id="rego-pane-title">testdata/policies/storage_encryption.rego</h3>
               <span class="badge-stamp stamp-pass" id="rego-ast-badge">[AST VALID] 0 SCHEMA TYPOS</span>
             </div>
-            <div class="code-listing" id="rego-code-container" role="region" aria-label="Rego Policy Source">
+            <div class="code-listing" id="rego-code-container" tabindex="0" role="region" aria-label="Rego Policy Source">
               <div class="code-line"><span class="code-ln">1</span><span class="code-src">package tfsim</span></div>
               <div class="code-line"><span class="code-ln">2</span><span class="code-src">import rego.v1</span></div>
               <div class="code-line"><span class="code-ln">3</span><span class="code-src"></span></div>
@@ -489,7 +492,7 @@
               <h3 class="pane-heading" id="patch-file-title">Unified Git Diff · testdata/repos/data-azure/main.tf</h3>
               <span class="badge-stamp stamp-pass" id="patch-status-badge">COMMENTS PRESERVED</span>
             </div>
-            <div class="code-listing" id="hcl-diff-container" role="region" aria-label="Unified HCL Diff">
+            <div class="code-listing" id="hcl-diff-container" tabindex="0" role="region" aria-label="Unified HCL Diff">
               <div class="code-line"><span class="code-ln">14</span><span class="code-src"># Legacy data ingestion storage account (non-compliant HTTPS setting)</span></div>
               <div class="code-line"><span class="code-ln">15</span><span class="code-src">resource "azurerm_storage_account" "insecure_transfer" {</span></div>
               <div class="code-line"><span class="code-ln">16</span><span class="code-src">  name                     = "insecuretransfer"</span></div>

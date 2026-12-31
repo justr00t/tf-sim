@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,7 +139,6 @@ type WorkspaceResponse struct {
 // UploadedFile represents a single file uploaded from the browser UI.
 type UploadedFile struct {
 	Name    string `json:"name"`
-	Repo    string `json:"repo,omitempty"`
 	Content string `json:"content"`
 }
 
@@ -300,12 +300,11 @@ type Server struct {
 	workspaceAbs string
 	boundAddr    string
 
-	parser    *parser.Parser
-	verifier  *verifier.Verifier
-	evaluator *engine.Evaluator
-	runner    backtestRunner
-	patcher   remediationPatcher
-	mux       *http.ServeMux
+	parser   *parser.Parser
+	verifier *verifier.Verifier
+	runner   backtestRunner
+	patcher  remediationPatcher
+	mux      *http.ServeMux
 
 	mu                  sync.RWMutex
 	activePolicyRel     string
@@ -349,10 +348,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.ReposDir = DefaultReposDir
 	}
 	if cfg.Workers <= 0 {
-		cfg.Workers = runtime.NumCPU()
-		if cfg.Workers < 1 {
-			cfg.Workers = 1
-		}
+		cfg.Workers = max(runtime.NumCPU(), 1)
 	}
 
 	wsAbs, err := filepath.Abs(filepath.Clean(cfg.WorkspaceDir))
@@ -383,7 +379,6 @@ func NewServer(cfg Config) (*Server, error) {
 		boundAddr:           cfg.Addr,
 		parser:              p,
 		verifier:            v,
-		evaluator:           eval,
 		runner:              runner,
 		patcher:             patcher,
 		mux:                 http.NewServeMux(),
@@ -420,69 +415,28 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 		s.handleGetWorkspace(w, r)
 	})
-	s.mux.HandleFunc("/api/workspace/upload", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		if !s.validateMutatingRequest(w, r) {
-			return
-		}
-		s.handlePostWorkspaceUpload(w, r)
-	})
-	s.mux.HandleFunc("/api/workspace/configure", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		if !s.validateMutatingRequest(w, r) {
-			return
-		}
-		s.handlePostWorkspaceConfigure(w, r)
-	})
-	s.mux.HandleFunc("/api/verify", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		if !s.validateMutatingRequest(w, r) {
-			return
-		}
-		s.handlePostVerify(w, r)
-	})
-	s.mux.HandleFunc("/api/backtest", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		if !s.validateMutatingRequest(w, r) {
-			return
-		}
-		s.handlePostBacktest(w, r)
-	})
-	s.mux.HandleFunc("/api/remediate", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		if !s.validateMutatingRequest(w, r) {
-			return
-		}
-		s.handlePostRemediate(w, r)
-	})
-	s.mux.HandleFunc("/api/apply", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		if !s.validateMutatingRequest(w, r) {
-			return
-		}
-		s.handlePostApply(w, r)
-	})
+	s.handlePost("/api/workspace/upload", s.handlePostWorkspaceUpload)
+	s.handlePost("/api/workspace/configure", s.handlePostWorkspaceConfigure)
+	s.handlePost("/api/verify", s.handlePostVerify)
+	s.handlePost("/api/backtest", s.handlePostBacktest)
+	s.handlePost("/api/remediate", s.handlePostRemediate)
+	s.handlePost("/api/apply", s.handlePostApply)
 	s.mux.Handle("/", fileServer)
 
 	return s, nil
+}
+
+func (s *Server) handlePost(pattern string, handler http.HandlerFunc) {
+	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.validateMutatingRequest(w, r) {
+			return
+		}
+		handler(w, r)
+	})
 }
 
 // Addr returns the configured or bound TCP address (host:port) of the server.
@@ -591,7 +545,7 @@ func (w *gzipResponseWriter) Close() {
 }
 
 func acceptsGzip(acceptEncoding string) bool {
-	for _, part := range strings.Split(acceptEncoding, ",") {
+	for part := range strings.SplitSeq(acceptEncoding, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -604,7 +558,7 @@ func acceptsGzip(acceptEncoding string) bool {
 			return true
 		}
 		rejected := false
-		for _, param := range strings.Split(params, ";") {
+		for param := range strings.SplitSeq(params, ";") {
 			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
 			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
 				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q == 0 {
@@ -735,13 +689,6 @@ func (s *Server) isCustomUploaded() bool {
 	return s.uploadDirAbs != ""
 }
 
-// ResolveWorkspacePath resolves relOrAbs against the server's configured WorkspaceDir
-// and verifies that the resolved path (including any existing symlinks) stays strictly inside WorkspaceDir.
-func (s *Server) ResolveWorkspacePath(relOrAbs string) (string, error) {
-	absPath, _, err := s.ResolveWorkspaceRel(relOrAbs)
-	return absPath, err
-}
-
 // ResolveWorkspaceRel resolves userPath against the active workspace root, returning both the absolute path
 // and the forward-slash workspace-relative path, or ErrPathTraversal if the path escapes the workspace root.
 func (s *Server) ResolveWorkspaceRel(userPath string) (string, string, error) {
@@ -776,26 +723,43 @@ func resolvePathUnderRoot(rootAbs, userPath string) (string, string, error) {
 	if err != nil {
 		return "", "", ErrPathTraversal
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if isPathEscape(rel) {
 		return "", "", ErrPathTraversal
 	}
 
 	// Verify symlink containment when workspace and target (or its parent) exist on disk.
-	wsReal, wsErr := filepath.EvalSymlinks(rootAbs)
-	if wsErr == nil {
-		checkPath := targetAbs
-		if _, statErr := os.Lstat(checkPath); statErr != nil {
-			checkPath = filepath.Dir(targetAbs)
-		}
-		if targetReal, evalErr := filepath.EvalSymlinks(checkPath); evalErr == nil {
-			relReal, relErr := filepath.Rel(wsReal, targetReal)
-			if relErr != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || filepath.IsAbs(relReal) {
-				return "", "", ErrPathTraversal
-			}
-		}
+	checkPath := targetAbs
+	if _, statErr := os.Lstat(checkPath); statErr != nil {
+		checkPath = filepath.Dir(targetAbs)
+	}
+	if _, _, err := resolveSymlinkUnderRoot(rootAbs, checkPath, nil); errors.Is(err, ErrPathTraversal) {
+		return "", "", ErrPathTraversal
 	}
 
 	return targetAbs, filepath.ToSlash(rel), nil
+}
+
+func isPathEscape(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel)
+}
+
+func resolveSymlinkUnderRoot(rootAbs, targetAbs string, onTargetEvalErr func(error) error) (string, string, error) {
+	wsReal, wsErr := filepath.EvalSymlinks(rootAbs)
+	if wsErr != nil {
+		return "", "", fmt.Errorf("resolving workspace root: %w", wsErr)
+	}
+	targetReal, evalErr := filepath.EvalSymlinks(targetAbs)
+	if evalErr != nil {
+		if onTargetEvalErr != nil {
+			return "", "", onTargetEvalErr(evalErr)
+		}
+		return "", "", evalErr
+	}
+	relReal, relErr := filepath.Rel(wsReal, targetReal)
+	if relErr != nil || isPathEscape(relReal) {
+		return "", "", ErrPathTraversal
+	}
+	return targetReal, relReal, nil
 }
 
 // resolvePolicyFileRel resolves userPath against the active workspace root and enforces that it
@@ -826,17 +790,11 @@ func resolvePolicyFileUnderRoot(rootAbs, userPath string) (string, string, error
 	}
 
 	if lfi.Mode()&os.ModeSymlink != 0 {
-		wsReal, wsErr := filepath.EvalSymlinks(rootAbs)
-		if wsErr != nil {
-			return "", "", fmt.Errorf("resolving workspace root: %w", wsErr)
-		}
-		targetReal, evalErr := filepath.EvalSymlinks(targetAbs)
-		if evalErr != nil {
-			return "", "", fmt.Errorf("invalid policy path %q: cannot resolve symlink", rel)
-		}
-		relReal, relErr := filepath.Rel(wsReal, targetReal)
-		if relErr != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || filepath.IsAbs(relReal) {
-			return "", "", ErrPathTraversal
+		targetReal, _, err := resolveSymlinkUnderRoot(rootAbs, targetAbs, func(error) error {
+			return fmt.Errorf("invalid policy path %q: cannot resolve symlink", rel)
+		})
+		if err != nil {
+			return "", "", err
 		}
 		if !strings.EqualFold(filepath.Ext(targetReal), ".rego") {
 			return "", "", fmt.Errorf("invalid policy path %q: policy files must have a .rego extension", rel)
@@ -864,17 +822,9 @@ func (s *Server) readPolicyFileCapped(policyAbs string) ([]byte, error) {
 }
 
 func readPolicyFileUnderRoot(rootAbs, policyAbs string) ([]byte, error) {
-	wsReal, wsErr := filepath.EvalSymlinks(rootAbs)
-	if wsErr != nil {
-		return nil, fmt.Errorf("resolving workspace root: %w", wsErr)
-	}
-	targetReal, evalErr := filepath.EvalSymlinks(policyAbs)
-	if evalErr != nil {
-		return nil, evalErr
-	}
-	relReal, relErr := filepath.Rel(wsReal, targetReal)
-	if relErr != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || filepath.IsAbs(relReal) {
-		return nil, ErrPathTraversal
+	targetReal, relReal, err := resolveSymlinkUnderRoot(rootAbs, policyAbs, nil)
+	if err != nil {
+		return nil, err
 	}
 	if !strings.EqualFold(filepath.Ext(targetReal), ".rego") {
 		return nil, fmt.Errorf("invalid policy path %q: policy files must have a .rego extension", filepath.ToSlash(relReal))
@@ -1707,32 +1657,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, ApplyResponse{
-			State:              wsResp.State,
-			EmptyWorkspace:     wsResp.EmptyWorkspace,
-			CustomUploaded:     wsResp.CustomUploaded,
-			ActivePolicy:       wsResp.ActivePolicy,
-			ActivePolicyName:   wsResp.ActivePolicyName,
-			CorpusDir:          wsResp.CorpusDir,
-			SchemaPath:         wsResp.SchemaPath,
-			ReposDir:           wsResp.ReposDir,
-			EvalDurationMs:     wsResp.EvalDurationMs,
-			RawPolicySource:    wsResp.RawPolicySource,
-			Applied:            false,
-			WrittenToDisk:      false,
-			AppliedCount:       0,
-			EvalMs:             wsResp.EvalDurationMs,
-			Workers:            wsResp.Workers,
-			Patches:            wsResp.Patches,
-			Skipped:            nonNilDiagnostics(wsResp.Skipped),
-			Backtest:           wsResp.Backtest,
-			SnapshotRows:       wsResp.SnapshotRows,
-			Verification:       wsResp.Verification,
-			TotalReposAnalyzed: wsResp.Backtest.TotalReposAnalyzed,
-			BlockedPlansCount:  wsResp.Backtest.BlockedPlansCount,
-			TotalResources:     wsResp.Backtest.TotalResources,
-			TotalViolations:    wsResp.Backtest.TotalViolations,
-		})
+		writeJSON(w, http.StatusOK, buildApplyResponse(wsResp, false, false, 0))
 		return
 	}
 
@@ -1869,7 +1794,11 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, ApplyResponse{
+	writeJSON(w, http.StatusOK, buildApplyResponse(wsResp, true, writtenToDisk, len(targetViews)))
+}
+
+func buildApplyResponse(wsResp *WorkspaceResponse, applied, writtenToDisk bool, appliedCount int) ApplyResponse {
+	return ApplyResponse{
 		State:              wsResp.State,
 		EmptyWorkspace:     wsResp.EmptyWorkspace,
 		CustomUploaded:     wsResp.CustomUploaded,
@@ -1880,9 +1809,9 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		ReposDir:           wsResp.ReposDir,
 		EvalDurationMs:     wsResp.EvalDurationMs,
 		RawPolicySource:    wsResp.RawPolicySource,
-		Applied:            true,
+		Applied:            applied,
 		WrittenToDisk:      writtenToDisk,
-		AppliedCount:       len(targetViews),
+		AppliedCount:       appliedCount,
 		EvalMs:             wsResp.EvalDurationMs,
 		Workers:            wsResp.Workers,
 		Patches:            wsResp.Patches,
@@ -1894,7 +1823,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		BlockedPlansCount:  wsResp.Backtest.BlockedPlansCount,
 		TotalResources:     wsResp.Backtest.TotalResources,
 		TotalViolations:    wsResp.Backtest.TotalViolations,
-	})
+	}
 }
 
 // applyPatchesInternal records applied patches in the server's sandbox state and optionally writes
@@ -2498,9 +2427,7 @@ func (s *Server) loadCorpusSnapshots(ctx context.Context, corpusAbs string, appl
 func (s *Server) cloneSnapshotsWithSandboxRemediations(rawSnapshots []*model.PlanSnapshot) []*model.PlanSnapshot {
 	s.mu.RLock()
 	remediatedMap := make(map[string]*model.RemediationSpec, len(s.remediatedResources))
-	for k, v := range s.remediatedResources {
-		remediatedMap[k] = v
-	}
+	maps.Copy(remediatedMap, s.remediatedResources)
 	forceAll := s.forcedState == StateEnforceReady
 	s.mu.RUnlock()
 
@@ -2580,9 +2507,7 @@ func cloneMap(src map[string]any) map[string]any {
 	raw, err := json.Marshal(src)
 	if err != nil {
 		dst := make(map[string]any, len(src))
-		for k, v := range src {
-			dst[k] = v
-		}
+		maps.Copy(dst, src)
 		return dst
 	}
 	var dst map[string]any
@@ -2835,10 +2760,7 @@ func (s *Server) buildSnapshotRows(
 
 		totalRes := len(snap.ResourceChanges)
 		failedRes := len(violations)
-		passedRes := totalRes - failedRes
-		if passedRes < 0 {
-			passedRes = 0
-		}
+		passedRes := max(totalRes-failedRes, 0)
 
 		patchKey := patchKeyByRepo[snap.RepoName]
 		if patchKey == "" {
@@ -2873,7 +2795,7 @@ func (s *Server) discoverAvailablePolicies(policyDir string) []string {
 			names = append(names, e.Name())
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -3103,15 +3025,7 @@ func isLoopbackOrigin(originStr string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		return true
-	}
-	return false
+	return isLoopbackHost(u.Hostname())
 }
 
 func (s *Server) validateMutatingRequest(w http.ResponseWriter, r *http.Request) bool {

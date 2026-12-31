@@ -87,6 +87,110 @@
       .replace(/"/g, '&quot;');
   }
 
+  const announceTimers = {};
+
+  function announceStatus(message, politeness) {
+    const text = String(message || '').trim();
+    if (!text) return;
+    const isAssertive = politeness === 'assertive';
+    const targetId = isAssertive ? 'a11y-alert-announcer' : 'a11y-status-announcer';
+    const target = document.getElementById(targetId);
+    if (!target) return;
+    if (announceTimers[targetId]) {
+      clearTimeout(announceTimers[targetId]);
+    }
+    target.textContent = '';
+    announceTimers[targetId] = setTimeout(function () {
+      target.textContent = text;
+      delete announceTimers[targetId];
+    }, 30);
+  }
+
+  function addDescribedBy(el, id) {
+    if (!el || !id) return;
+    const existing = (el.getAttribute('aria-describedby') || '').trim();
+    const tokens = existing ? existing.split(/\s+/) : [];
+    if (tokens.indexOf(id) === -1) {
+      tokens.push(id);
+      el.setAttribute('aria-describedby', tokens.join(' '));
+    }
+  }
+
+  function removeDescribedBy(el, id) {
+    if (!el || !id) return;
+    const existing = (el.getAttribute('aria-describedby') || '').trim();
+    if (!existing) return;
+    const tokens = existing.split(/\s+/).filter(function (t) { return t && t !== id; });
+    if (tokens.length > 0) {
+      el.setAttribute('aria-describedby', tokens.join(' '));
+    } else {
+      el.removeAttribute('aria-describedby');
+    }
+  }
+
+  function setFieldError(inputs, statusEl, message) {
+    const fieldList = (Array.isArray(inputs) ? inputs : [inputs]).filter(Boolean);
+    const msg = String(message || '').trim();
+    const statusId = statusEl && statusEl.id ? statusEl.id : '';
+    fieldList.forEach(function (input) {
+      input.setAttribute('aria-invalid', 'true');
+      if (statusId) {
+        addDescribedBy(input, statusId);
+      }
+    });
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.classList.add('status-msg-error');
+      statusEl.textContent = msg;
+    }
+    if (msg) {
+      announceStatus(msg, 'assertive');
+    }
+  }
+
+  function clearFieldError(inputs, statusEl, defaultText) {
+    const fieldList = (Array.isArray(inputs) ? inputs : [inputs]).filter(Boolean);
+    const statusId = statusEl && statusEl.id ? statusEl.id : '';
+    fieldList.forEach(function (input) {
+      input.removeAttribute('aria-invalid');
+      if (statusId) {
+        removeDescribedBy(input, statusId);
+      }
+    });
+    if (statusEl) {
+      statusEl.classList.remove('status-msg-error');
+      if (defaultText !== undefined) {
+        statusEl.textContent = defaultText;
+      }
+    }
+  }
+
+  function getVerdictAnnouncement(ws) {
+    if (ws) {
+      const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
+      if (isEmpty) {
+        return 'Workspace empty: 0 repositories loaded.';
+      }
+      const bt = ws.backtest || {};
+      const totalRepos = bt.total_repos_analyzed || 0;
+      const blockedRepos = bt.blocked_plans_count || 0;
+      const totalViolations = bt.total_violations || 0;
+      const diags = (ws.verification && ws.verification.diagnostics) ? ws.verification.diagnostics : [];
+      if (ws.state === 'fail-open-caught' || diags.length > 0) {
+        return 'Fail-open schema error caught: ' + diags.length + ' undefined attribute' + (diags.length === 1 ? '' : 's') + '.';
+      }
+      if (ws.state === 'enforce-ready' || blockedRepos === 0) {
+        return 'Enforce-ready: 0 of ' + totalRepos + ' repositories blocked.';
+      }
+      return 'Blocked: ' + blockedRepos + ' of ' + totalRepos + ' repositories would fail CI/CD with ' + totalViolations + ' violation' + (totalViolations === 1 ? '' : 's') + '.';
+    }
+    const stampEl = document.getElementById('verdict-stamp');
+    const titleEl = document.getElementById('verdict-title');
+    const stampText = stampEl ? stampEl.textContent.trim() : '';
+    const titleText = titleEl ? titleEl.textContent.replace(/\s+/g, ' ').trim() : '';
+    return [stampText, titleText].filter(Boolean).join(' ');
+  }
+
   function updateCliPreview(viewName) {
     const cliEl = document.getElementById('cli-cmd-preview');
     if (!cliEl) return;
@@ -268,14 +372,22 @@
     if (attrEl) attrEl.innerHTML = '<code>' + escapeHtml(p.attr) + '</code>';
     if (container) {
       container.innerHTML = p.lines.map(function (l) {
-        return '<div class="code-line ' + l[2] + '"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        let srCue = '';
+        if (l[2] === 'line-add') {
+          srCue = '<span class="sr-only">Added: </span>';
+        } else if (l[2] === 'line-del') {
+          srCue = '<span class="sr-only">Removed: </span>';
+        }
+        const clsAttr = l[2] ? (' ' + l[2]) : '';
+        return '<div class="code-line' + clsAttr + '"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + srCue + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     }
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
-  function renderPolicySourceLines(policyFile, sourceText, diagnostics) {
+  function renderPolicySourceLines(policyFile, sourceText, diagnostics, options) {
     const isBroken = (diagnostics && diagnostics.length > 0) || policyFile === 'broken_fail_open.rego';
+    const shouldAnnounce = !options || options.announce !== false;
     const banner = document.getElementById('verify-diag-banner');
     const badge = document.getElementById('rego-ast-badge');
     const title = document.getElementById('rego-pane-title');
@@ -296,33 +408,89 @@
 
     if (diagnostics && diagnostics.length > 0) {
       const firstDiag = diagnostics[0];
+      const lineNum = (firstDiag && firstDiag.line) || 14;
+      const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || 'https_only_enabled';
+      const resType = (firstDiag && firstDiag.resource_type) || 'azurerm_storage_account';
       if (banner) {
         banner.hidden = false;
+        const countLabel = diagnostics.length + ' schema error' + (diagnostics.length === 1 ? '' : 's');
+        const listItems = diagnostics.map(function (d, idx) {
+          const diagId = 'diag-item-' + (idx + 1);
+          const lineLabel = d && d.line ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
+          const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+          const resType = (d && d.resource_type) || '';
+          const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
+          let detailHtml = '<strong>' + lineLabel + '</strong>';
+          if (attrPath) {
+            detailHtml += ': <code>' + escapeHtml(attrPath) + '</code>';
+          }
+          if (resType) {
+            detailHtml += ' on <code>' + escapeHtml(resType) + '</code>';
+          }
+          detailHtml += ' &mdash; ' + escapeHtml(msg);
+          return '<li id="' + diagId + '" class="diagnostic-item">' + detailHtml + '</li>';
+        }).join('');
         banner.innerHTML =
-          '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> Line ' +
-          escapeHtml(firstDiag.line || 14) +
-          ' in <code>' +
-          escapeHtml(policyFile) +
-          '</code> references <code>rc.change.after.' +
-          escapeHtml(firstDiag.attribute_path || 'https_only_enabled') +
-          '</code> on <code>' +
-          escapeHtml(firstDiag.resource_type || 'azurerm_storage_account') +
-          '</code>. ' +
-          escapeHtml(firstDiag.message || 'Attribute does not exist in provider schema.') +
-          ' Standard OPA silently evaluates undefined paths as <code>PASS</code>.';
+          '<div class="diagnostic-banner-heading">' +
+            '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> ' +
+            escapeHtml(countLabel) +
+            ' in <code>' +
+            escapeHtml(policyFile) +
+            '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
+          '</div>' +
+          '<ul class="diagnostic-list">' + listItems + '</ul>';
       }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
         badge.textContent = '[SCHEMA ERROR] ' + diagnostics.length + ' UNDEFINED ATTRIBUTE' + (diagnostics.length === 1 ? '' : 'S');
       }
+      if (shouldAnnounce) {
+        announceStatus(
+          'Fail-open schema error: ' +
+            diagnostics.length +
+            ' undefined attribute' +
+            (diagnostics.length === 1 ? '' : 's') +
+            ' in ' +
+            policyFile +
+            ' at line ' +
+            lineNum +
+            ' (' +
+            attrPath +
+            ' on ' +
+            resType +
+            ').',
+          'assertive'
+        );
+      }
     } else if (isBroken) {
-      if (banner) banner.hidden = false;
+      if (banner) {
+        banner.hidden = false;
+        banner.innerHTML =
+          '<div class="diagnostic-banner-heading">' +
+            '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> 2 schema errors in <code>' +
+            escapeHtml(policyFile) +
+            '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
+          '</div>' +
+          '<ul class="diagnostic-list">' +
+            '<li id="diag-item-1" class="diagnostic-item"><strong>Line 14</strong>: <code>https_only_enabled</code> on <code>azurerm_storage_account</code> &mdash; Attribute does not exist in provider schema.</li>' +
+            '<li id="diag-item-2" class="diagnostic-item"><strong>Line 30</strong>: <code>invalid_encrypt</code> on <code>aws_s3_bucket</code> &mdash; Attribute does not exist in provider schema.</li>' +
+          '</ul>';
+      }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
         badge.textContent = '[SCHEMA ERROR] 2 UNDEFINED ATTRIBUTES';
       }
+      if (shouldAnnounce) {
+        announceStatus(
+          'Fail-open schema error: undefined attribute https_only_enabled on azurerm_storage_account in ' + policyFile + '.',
+          'assertive'
+        );
+      }
     } else {
-      if (banner) banner.hidden = true;
+      if (banner) {
+        banner.hidden = true;
+        banner.innerHTML = '';
+      }
       if (badge) {
         badge.className = 'badge-stamp stamp-pass';
         badge.textContent = '[AST VALID] 0 SCHEMA TYPOS';
@@ -332,8 +500,11 @@
     if (sourceText && code) {
       const errLines = {};
       if (diagnostics) {
-        diagnostics.forEach(function (d) {
-          if (d.line) errLines[d.line] = true;
+        diagnostics.forEach(function (d, idx) {
+          if (d && d.line) {
+            if (!errLines[d.line]) errLines[d.line] = [];
+            errLines[d.line].push({ diag: d, diagId: 'diag-item-' + (idx + 1) });
+          }
         });
       }
       const rawLines = sourceText.replace(/\r\n/g, '\n').split('\n');
@@ -342,8 +513,25 @@
       }
       code.innerHTML = rawLines.map(function (lineText, idx) {
         const ln = idx + 1;
-        const cls = errLines[ln] ? 'line-error' : '';
-        return '<div class="code-line ' + cls + '"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
+        const lineDiags = errLines[ln];
+        if (lineDiags && lineDiags.length > 0) {
+          const summaryParts = lineDiags.map(function (entry) {
+            const d = entry.diag;
+            const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+            const resType = (d && d.resource_type) ? (' on ' + d.resource_type) : '';
+            const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
+            return (attrPath ? (attrPath + resType + ': ') : '') + msg;
+          });
+          const srText = 'Error on line ' + ln + ': ' + summaryParts.join('; ') + ' ';
+          const targetId = lineDiags[0].diagId;
+          const markerHtml =
+            '<a class="line-error-badge" href="#' + escapeHtml(targetId) + '">' +
+              '<span aria-hidden="true">[ERR]</span>' +
+              '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
+            '</a>';
+          return '<div class="code-line line-error"><span class="code-ln">' + ln + '</span><span class="code-src">' + markerHtml + escapeHtml(lineText) + '</span></div>';
+        }
+        return '<div class="code-line"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
       }).join('');
       return;
     }
@@ -355,20 +543,29 @@
     }
     if (isBroken) {
       code.innerHTML = [
-        ['1', 'package tfsim', ''],
-        ['3', 'import rego.v1', ''],
-        ['9', '# Silent Fail-Open Bug 1: Typo in attribute name (https_only_enabled)', ''],
-        ['10', 'deny contains violation if {', ''],
-        ['11', '  some rc in input.resource_changes', ''],
-        ['12', '  rc.type == "azurerm_storage_account"', 'line-error'],
-        ['13', '  not is_delete(rc)', ''],
-        ['14', '  rc.change.after.https_only_enabled == false  # <\x2d\x2d ERROR: attribute undefined in azurerm schema', 'line-error'],
-        ['15', '  violation := {"rule_id": "AZURE-STORAGE-BROKEN-001", "severity": "HIGH"}', ''],
-        ['23', '}', ''],
-        ['28', '  rc.type == "aws_s3_bucket"', 'line-error'],
-        ['30', '  rc.change.after.server_side_encryption_configuration[_].rule[_].invalid_encrypt == true', 'line-error']
+        ['1', 'package tfsim', '', ''],
+        ['3', 'import rego.v1', '', ''],
+        ['9', '# Silent Fail-Open Bug 1: Typo in attribute name (https_only_enabled)', '', ''],
+        ['10', 'deny contains violation if {', '', ''],
+        ['11', '  some rc in input.resource_changes', '', ''],
+        ['12', '  rc.type == "azurerm_storage_account"', 'line-error', 'diag-item-1'],
+        ['13', '  not is_delete(rc)', '', ''],
+        ['14', '  rc.change.after.https_only_enabled == false  # <\x2d\x2d ERROR: attribute undefined in azurerm schema', 'line-error', 'diag-item-1'],
+        ['15', '  violation := {"rule_id": "AZURE-STORAGE-BROKEN-001", "severity": "HIGH"}', '', ''],
+        ['23', '}', '', ''],
+        ['28', '  rc.type == "aws_s3_bucket"', 'line-error', 'diag-item-2'],
+        ['30', '  rc.change.after.server_side_encryption_configuration[_].rule[_].invalid_encrypt == true', 'line-error', 'diag-item-2']
       ].map(function (l) {
-        return '<div class="code-line ' + l[2] + '"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        if (l[2] === 'line-error') {
+          const srText = 'Error on line ' + l[0] + ': undefined schema attribute. ';
+          const markerHtml =
+            '<a class="line-error-badge" href="#' + escapeHtml(l[3] || 'diag-item-1') + '">' +
+              '<span aria-hidden="true">[ERR]</span>' +
+              '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
+            '</a>';
+          return '<div class="code-line line-error"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + markerHtml + escapeHtml(l[1]) + '</span></div>';
+        }
+        return '<div class="code-line"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     } else {
       code.innerHTML = [
@@ -387,14 +584,25 @@
     }
   }
 
-  function applyProviderFilter(prov) {
+  function applyProviderFilter(prov, options) {
     activeFilterProvider = prov || 'all';
     filterBtns.forEach(function (b) {
       b.setAttribute('aria-pressed', b.getAttribute('data-filter-provider') === activeFilterProvider ? 'true' : 'false');
     });
+    let visibleCount = 0;
     document.querySelectorAll('#backtest-tbody tr[data-provider]').forEach(function (row) {
-      row.style.display = (activeFilterProvider === 'all' || row.getAttribute('data-provider') === activeFilterProvider) ? '' : 'none';
+      const show = activeFilterProvider === 'all' || row.getAttribute('data-provider') === activeFilterProvider;
+      row.style.display = show ? '' : 'none';
+      if (show) visibleCount++;
     });
+    if (options && options.announce) {
+      const labelMap = { all: 'all providers', aws: 'AWS', azurerm: 'Azure', google: 'GCP' };
+      const provLabel = labelMap[activeFilterProvider] || activeFilterProvider;
+      announceStatus(
+        'Showing ' + visibleCount + ' ' + (visibleCount === 1 ? 'repository' : 'repositories') + ' for ' + provLabel + '.',
+        'polite'
+      );
+    }
   }
 
   function setLoaderDrawerOpen(open, triggerEl) {
@@ -917,12 +1125,13 @@
       if (res.ok) {
         const ws = await res.json();
         renderFullWorkspaceFromAPI(ws);
-        return;
+        return ws;
       }
     } catch (_err) {
       // Offline or standalone HTML mode: fall back to deterministic in-memory state.
     }
     applyDomState(stateName);
+    return null;
   }
 
   async function loadInitialWorkspace() {
@@ -1000,7 +1209,7 @@
   // Provider filter buttons in Stage A
   filterBtns.forEach(function (btn) {
     btn.addEventListener('click', function () {
-      applyProviderFilter(btn.getAttribute('data-filter-provider'));
+      applyProviderFilter(btn.getAttribute('data-filter-provider'), { announce: true });
     });
   });
 
@@ -1049,14 +1258,31 @@
   }
 
   const submitUploadBtn = document.getElementById('btn-submit-upload');
+  const uploadStatusEl = document.getElementById('upload-status-msg');
+  const uploadPlanInput = document.getElementById('upload-plan-files');
+  const uploadPolicyInput = document.getElementById('upload-policy-file');
+  const uploadErrorInputs = [uploadPlanInput, uploadPolicyInput];
+
+  uploadErrorInputs.forEach(function (input) {
+    if (!input) return;
+    input.addEventListener('change', function () {
+      if (input.getAttribute('aria-invalid') === 'true' || (uploadStatusEl && uploadStatusEl.classList.contains('status-msg-error'))) {
+        clearFieldError(uploadErrorInputs, uploadStatusEl, 'Ready for local browser file selection');
+      }
+    });
+  });
+
   if (submitUploadBtn) {
     submitUploadBtn.addEventListener('click', async function () {
-      const statusEl = document.getElementById('upload-status-msg');
-      const planInput = document.getElementById('upload-plan-files');
-      const policyInput = document.getElementById('upload-policy-file');
+      const statusEl = uploadStatusEl;
+      const planInput = uploadPlanInput;
+      const policyInput = uploadPolicyInput;
       const schemaInput = document.getElementById('upload-schema-file');
       const builtinSchemaChk = document.getElementById('upload-use-builtin-schema');
       const tfInput = document.getElementById('upload-tf-files');
+
+      clearFieldError(uploadErrorInputs, statusEl);
+      submitUploadBtn.setAttribute('aria-busy', 'true');
 
       try {
         if (statusEl) statusEl.textContent = 'Reading selected files...';
@@ -1082,11 +1308,13 @@
         }
 
         if (planFiles.length === 0 && !policyFile) {
-          if (statusEl) statusEl.textContent = 'Select at least one plan.json file or .rego policy file first.';
+          setFieldError(uploadErrorInputs, statusEl, 'Select at least one plan.json file or .rego policy file first.');
           return;
         }
 
-        if (statusEl) statusEl.textContent = 'Uploading & evaluating in local sandbox...';
+        const uploadingMsg = 'Uploading & evaluating in local sandbox...';
+        if (statusEl) statusEl.textContent = uploadingMsg;
+        announceStatus(uploadingMsg, 'polite');
         const res = await fetch('/api/workspace/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1098,29 +1326,58 @@
             tf_files: tfFiles
           })
         });
-        const data = await res.json();
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_parseErr) {
+          data = {};
+        }
         if (!res.ok) {
-          if (statusEl) statusEl.textContent = 'Error: ' + (data.error || 'Upload failed');
+          setFieldError(uploadErrorInputs, statusEl, 'Error: ' + (data.error || ('Upload failed (HTTP ' + res.status + ')')));
           return;
         }
+        const successMsg = 'Loaded ' + planFiles.length + ' plan(s) into local sandbox.';
         if (statusEl) {
-          statusEl.textContent = 'Loaded ' + planFiles.length + ' plan(s) into local sandbox.';
+          statusEl.textContent = successMsg;
         }
+        announceStatus(successMsg, 'polite');
         renderFullWorkspaceFromAPI(data);
         setLoaderDrawerOpen(false);
       } catch (err) {
-        if (statusEl) statusEl.textContent = 'Upload failed: ' + (err && err.message ? err.message : 'network error');
+        setFieldError(uploadErrorInputs, statusEl, 'Upload failed: ' + (err && err.message ? err.message : 'network error'));
+      } finally {
+        submitUploadBtn.removeAttribute('aria-busy');
       }
     });
   }
 
   const applyPathsBtn = document.getElementById('btn-apply-paths');
+  const pathStatusEl = document.getElementById('cfg-paths-status-msg');
+  const cfgCorpusInput = document.getElementById('cfg-corpus-dir');
+  const cfgPolicyInput = document.getElementById('cfg-policy-path');
+  const cfgSchemaInput = document.getElementById('cfg-schema-path');
+  const cfgReposInput = document.getElementById('cfg-repos-dir');
+  const pathInputs = [cfgCorpusInput, cfgPolicyInput, cfgSchemaInput, cfgReposInput];
+
+  pathInputs.forEach(function (input) {
+    if (!input) return;
+    input.addEventListener('input', function () {
+      if (input.getAttribute('aria-invalid') === 'true' || (pathStatusEl && pathStatusEl.classList.contains('status-msg-error'))) {
+        clearFieldError(pathInputs, pathStatusEl, 'Ready to load workspace paths');
+      }
+    });
+  });
+
   if (applyPathsBtn) {
     applyPathsBtn.addEventListener('click', async function () {
-      const corpusVal = (document.getElementById('cfg-corpus-dir') || {}).value || '';
-      const policyVal = (document.getElementById('cfg-policy-path') || {}).value || '';
-      const schemaVal = (document.getElementById('cfg-schema-path') || {}).value || '';
-      const reposVal = (document.getElementById('cfg-repos-dir') || {}).value || '';
+      const corpusVal = (cfgCorpusInput || {}).value || '';
+      const policyVal = (cfgPolicyInput || {}).value || '';
+      const schemaVal = (cfgSchemaInput || {}).value || '';
+      const reposVal = (cfgReposInput || {}).value || '';
+
+      clearFieldError(pathInputs, pathStatusEl, 'Loading workspace paths...');
+      applyPathsBtn.setAttribute('aria-busy', 'true');
+
       try {
         const res = await fetch('/api/workspace/configure', {
           method: 'POST',
@@ -1133,13 +1390,33 @@
             repos_dir: reposVal
           })
         });
-        if (res.ok) {
-          const ws = await res.json();
-          renderFullWorkspaceFromAPI(ws);
-          setLoaderDrawerOpen(false);
+        let payload = {};
+        try {
+          payload = await res.json();
+        } catch (_parseErr) {
+          payload = {};
         }
-      } catch (_err) {
-        // Ignore offline error
+        if (!res.ok) {
+          const errMsg = payload.error
+            ? ('Workspace path error: ' + payload.error)
+            : ('Failed to load workspace paths (HTTP ' + res.status + ').');
+          setFieldError(pathInputs, pathStatusEl, errMsg);
+          return;
+        }
+        if (pathStatusEl) {
+          pathStatusEl.textContent = 'Workspace paths loaded.';
+        }
+        announceStatus('Workspace paths loaded. ' + getVerdictAnnouncement(payload), 'polite');
+        renderFullWorkspaceFromAPI(payload);
+        setLoaderDrawerOpen(false);
+      } catch (err) {
+        setFieldError(
+          pathInputs,
+          pathStatusEl,
+          'Workspace path request failed: ' + (err && err.message ? err.message : 'network error')
+        );
+      } finally {
+        applyPathsBtn.removeAttribute('aria-busy');
       }
     });
   }
@@ -1186,6 +1463,7 @@
   if (verifyLiveBtn && liveTextarea) {
     verifyLiveBtn.addEventListener('click', async function () {
       const content = liveTextarea.value;
+      verifyLiveBtn.setAttribute('aria-busy', 'true');
       try {
         const res = await fetch('/api/backtest', {
           method: 'POST',
@@ -1198,21 +1476,51 @@
         if (res.ok) {
           const data = await res.json();
           const diags = data.diagnostics || [];
-          renderPolicySourceLines(activePolicyFile, content, diags);
           if (diags.length > 0) {
+            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
             applyDomState('fail-open-caught', { diagCount: diags.length, diagnostics: diags });
           } else if (data.blocked_plans_count === 0) {
+            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
             applyDomState('enforce-ready');
+            announceStatus('Live verification complete: 0 repositories blocked, safe to enforce.', 'polite');
           } else {
+            const totalRepos = data.total_repos_analyzed || 3;
+            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
             applyDomState('violations-detected', {
-              totalRepos: data.total_repos_analyzed || 3,
+              totalRepos: totalRepos,
               blockedRepos: data.blocked_plans_count,
               totalViolations: data.total_violations
             });
+            announceStatus(
+              'Live verification complete: ' +
+                data.blocked_plans_count +
+                ' of ' +
+                totalRepos +
+                ' repositories blocked with ' +
+                data.total_violations +
+                ' violation' +
+                (data.total_violations === 1 ? '' : 's') +
+                '.',
+              'polite'
+            );
           }
+        } else {
+          let errData = {};
+          try {
+            errData = await res.json();
+          } catch (_parseErr) {
+            errData = {};
+          }
+          announceStatus(
+            'Live verification failed: ' + (errData.error || ('HTTP ' + res.status)),
+            'assertive'
+          );
         }
       } catch (_err) {
-        renderPolicySourceLines(activePolicyFile, content, []);
+        renderPolicySourceLines(activePolicyFile, content, [], { announce: false });
+        announceStatus('Live verification failed due to a network error.', 'assertive');
+      } finally {
+        verifyLiveBtn.removeAttribute('aria-busy');
       }
     });
   }
@@ -1229,6 +1537,7 @@
   const applyPatchBtn = document.getElementById('btn-apply-patch');
   if (applyPatchBtn) {
     applyPatchBtn.addEventListener('click', async function () {
+      applyPatchBtn.setAttribute('aria-busy', 'true');
       try {
         const res = await fetch('/api/apply', {
           method: 'POST',
@@ -1239,13 +1548,17 @@
           const ws = await res.json();
           renderFullWorkspaceFromAPI(ws);
           setView('backtest', { focusTarget: 'panel-heading' });
+          announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
           return;
         }
       } catch (_err) {
         // Fallback
+      } finally {
+        applyPatchBtn.removeAttribute('aria-busy');
       }
-      await syncFromServerState('enforce-ready');
+      const ws = await syncFromServerState('enforce-ready');
       setView('backtest', { focusTarget: 'panel-heading' });
+      announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
     });
   }
 
@@ -1270,9 +1583,17 @@
   // Verdict CTA Run Full Corpus Simulation button
   const runSimBtn = document.getElementById('btn-run-sim');
   if (runSimBtn) {
-    runSimBtn.addEventListener('click', function () {
+    runSimBtn.addEventListener('click', async function () {
       const cur = root.getAttribute('data-state') || 'violations-detected';
-      syncFromServerState(cur === 'empty' ? 'violations-detected' : cur);
+      runSimBtn.setAttribute('aria-busy', 'true');
+      try {
+        const ws = await syncFromServerState(cur === 'empty' ? 'violations-detected' : cur);
+        if (!ws || ws.state !== 'fail-open-caught') {
+          announceStatus('Simulation complete. ' + getVerdictAnnouncement(ws), 'polite');
+        }
+      } finally {
+        runSimBtn.removeAttribute('aria-busy');
+      }
     });
   }
 
