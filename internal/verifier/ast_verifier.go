@@ -307,18 +307,7 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 	diagnostics = deduplicateDiagnostics(diagnostics)
 
 	// Deterministic sort: PolicyFile ASC, Line ASC, ResourceType ASC, InvalidPath ASC
-	sort.Slice(diagnostics, func(i, j int) bool {
-		if diagnostics[i].PolicyFile != diagnostics[j].PolicyFile {
-			return diagnostics[i].PolicyFile < diagnostics[j].PolicyFile
-		}
-		if diagnostics[i].Line != diagnostics[j].Line {
-			return diagnostics[i].Line < diagnostics[j].Line
-		}
-		if diagnostics[i].ResourceType != diagnostics[j].ResourceType {
-			return diagnostics[i].ResourceType < diagnostics[j].ResourceType
-		}
-		return diagnostics[i].InvalidPath < diagnostics[j].InvalidPath
-	})
+	sortDiagnostics(diagnostics)
 
 	return &model.VerificationResult{
 		PolicyPath:  joinedPolicyPath,
@@ -561,33 +550,8 @@ func resolveCalledRules(
 		if fnName == "" {
 			return nil
 		}
-		if callerMod != nil {
-			for _, imp := range callerMod.Imports {
-				if imp == nil || imp.Path == nil {
-					continue
-				}
-				impRef, ok := imp.Path.Value.(ast.Ref)
-				if !ok || len(impRef) < 3 || getRootVar(impRef) != "data" {
-					continue
-				}
-				impSegs := extractRefStringSegments(impRef[1:])
-				if len(impSegs) < 2 {
-					continue
-				}
-				alias := string(imp.Alias)
-				if alias == "" {
-					alias = impSegs[len(impSegs)-1]
-				}
-				if alias == fnName {
-					targetPkg := strings.Join(impSegs[:len(impSegs)-1], ".")
-					targetRule := impSegs[len(impSegs)-1]
-					if pkgRules, ok := rulesByPkg[targetPkg]; ok {
-						if matches := pkgRules[targetRule]; len(matches) > 0 {
-							return matches
-						}
-					}
-				}
-			}
+		if matches := resolveImportedRules(callerMod, fnName, nil, rulesByPkg, true); len(matches) > 0 {
+			return matches
 		}
 		if pkgRules, ok := rulesByPkg[callerPkg]; ok {
 			return pkgRules[fnName]
@@ -624,33 +588,53 @@ func resolveCalledRules(
 			}
 			return nil
 		}
-		if callerMod != nil && root != "" {
-			for _, imp := range callerMod.Imports {
-				if imp == nil || imp.Path == nil {
-					continue
-				}
-				impRef, ok := imp.Path.Value.(ast.Ref)
-				if !ok || len(impRef) < 2 || getRootVar(impRef) != "data" {
-					continue
-				}
-				impSegs := extractRefStringSegments(impRef[1:])
-				if len(impSegs) == 0 {
-					continue
-				}
-				alias := string(imp.Alias)
-				if alias == "" {
-					alias = impSegs[len(impSegs)-1]
-				}
-				if alias == root {
-					combined := append(append([]string{}, impSegs...), segs...)
-					if len(combined) >= 2 {
-						targetPkg := strings.Join(combined[:len(combined)-1], ".")
-						targetRule := combined[len(combined)-1]
-						if pkgRules, ok := rulesByPkg[targetPkg]; ok {
-							return pkgRules[targetRule]
-						}
-					}
-				}
+		return resolveImportedRules(callerMod, root, segs, rulesByPkg, false)
+	}
+	return nil
+}
+
+func resolveImportedRules(
+	callerMod *ast.Module,
+	aliasName string,
+	trailingSegs []string,
+	rulesByPkg map[string]map[string][]*ast.Rule,
+	requireNonEmpty bool,
+) []*ast.Rule {
+	if callerMod == nil || aliasName == "" {
+		return nil
+	}
+	for _, imp := range callerMod.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		impRef, ok := imp.Path.Value.(ast.Ref)
+		if !ok || len(impRef) < 2 || getRootVar(impRef) != "data" {
+			continue
+		}
+		impSegs := extractRefStringSegments(impRef[1:])
+		if len(impSegs) == 0 {
+			continue
+		}
+		alias := string(imp.Alias)
+		if alias == "" {
+			alias = impSegs[len(impSegs)-1]
+		}
+		if alias != aliasName {
+			continue
+		}
+		combined := impSegs
+		if len(trailingSegs) > 0 {
+			combined = append(append([]string{}, impSegs...), trailingSegs...)
+		}
+		if len(combined) < 2 {
+			continue
+		}
+		targetPkg := strings.Join(combined[:len(combined)-1], ".")
+		targetRule := combined[len(combined)-1]
+		if pkgRules, ok := rulesByPkg[targetPkg]; ok {
+			matches := pkgRules[targetRule]
+			if !requireNonEmpty || len(matches) > 0 {
+				return matches
 			}
 		}
 	}
@@ -824,31 +808,14 @@ func validateRuleRemediationPaths(r *ast.Rule, localVarTypes map[string]string, 
 			continue
 		}
 
-		attrKeyTerm, attrValTerm := objectKeyTerm(remObj, "attribute_path")
-		if attrValTerm == nil {
-			continue
-		}
-
-		fallbackRow := termLine(attrValTerm, termLine(attrKeyTerm, termLine(remValTerm, termLine(remKeyTerm, 1))))
-		resolvedAttrPath := resolveTerm(attrValTerm, localTerms)
-		if resolvedAttrPath == nil {
-			continue
-		}
-		arr, ok := resolvedAttrPath.Value.(*ast.Array)
-		if !ok {
-			continue
-		}
-
-		segments := extractArraySegments(arr, localTerms, termLine(resolvedAttrPath, fallbackRow))
-		if len(segments) == 0 {
-			continue
-		}
-
-		for _, rt := range targetTypes {
-			if d := validateRemediationPathAgainstSchema(policyPath, rt, segments, schemas); d != nil {
-				diags = append(diags, *d)
-			}
-		}
+		diags = append(diags, validateRemediationObjectAttributePath(
+			remObj,
+			localTerms,
+			targetTypes,
+			schemas,
+			policyPath,
+			termLine(remValTerm, termLine(remKeyTerm, 1)),
+		)...)
 	}
 
 	// Pass 2: Validate any standalone remediation objects (containing "attribute_path") not already validated in Pass 1.
@@ -857,34 +824,54 @@ func validateRuleRemediationPaths(r *ast.Rule, localVarTypes map[string]string, 
 			if validatedRemObjects[obj] {
 				continue
 			}
-			attrKeyTerm, attrValTerm := objectKeyTerm(obj, "attribute_path")
-			if attrValTerm == nil {
-				continue
-			}
-
-			fallbackRow := termLine(attrValTerm, termLine(attrKeyTerm, 1))
-			resolvedAttrPath := resolveTerm(attrValTerm, localTerms)
-			if resolvedAttrPath == nil {
-				continue
-			}
-			arr, ok := resolvedAttrPath.Value.(*ast.Array)
-			if !ok {
-				continue
-			}
-
-			segments := extractArraySegments(arr, localTerms, termLine(resolvedAttrPath, fallbackRow))
-			if len(segments) == 0 {
-				continue
-			}
-
-			for _, rt := range ruleResourceTypes {
-				if d := validateRemediationPathAgainstSchema(policyPath, rt, segments, schemas); d != nil {
-					diags = append(diags, *d)
-				}
-			}
+			diags = append(diags, validateRemediationObjectAttributePath(
+				obj,
+				localTerms,
+				ruleResourceTypes,
+				schemas,
+				policyPath,
+				1,
+			)...)
 		}
 	}
 
+	return diags
+}
+
+func validateRemediationObjectAttributePath(
+	remObj ast.Object,
+	localTerms map[string]*ast.Term,
+	targetTypes []string,
+	schemas model.ProviderSchemaMap,
+	policyPath string,
+	baseFallbackRow int,
+) []model.SchemaDiagnostic {
+	attrKeyTerm, attrValTerm := objectKeyTerm(remObj, "attribute_path")
+	if attrValTerm == nil {
+		return nil
+	}
+
+	fallbackRow := termLine(attrValTerm, termLine(attrKeyTerm, baseFallbackRow))
+	resolvedAttrPath := resolveTerm(attrValTerm, localTerms)
+	if resolvedAttrPath == nil {
+		return nil
+	}
+	arr, ok := resolvedAttrPath.Value.(*ast.Array)
+	if !ok {
+		return nil
+	}
+
+	segments := extractArraySegments(arr, localTerms, termLine(resolvedAttrPath, fallbackRow))
+	if len(segments) == 0 {
+		return nil
+	}
+
+	var diags []model.SchemaDiagnostic
+	for _, rt := range targetTypes {
+		if d := validateRemediationPathAgainstSchema(policyPath, rt, segments, schemas); d != nil {
+			diags = append(diags, *d)
+		}
+	}
 	return diags
 }
 
@@ -1079,41 +1066,13 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 
 // resolveRefPrefix extracts the schema prefix path for an intermediate binding source (after, before, or after_unknown).
 func resolveRefPrefix(ref ast.Ref, varTypes map[string]string, varBindings map[string]intermediateBinding) (string, []string) {
-	if len(ref) == 0 {
-		return "", nil
-	}
-	root := getRootVar(ref)
-
-	// If root is an existing intermediate binding
-	if binding, ok := varBindings[root]; ok {
-		prefix := append([]string{}, binding.path...)
-		for _, term := range ref[1:] {
-			if str, ok := term.Value.(ast.String); ok {
-				prefix = append(prefix, string(str))
-			}
-		}
-		return binding.resourceType, prefix
-	}
-
-	// If root is a resource variable (e.g. rc) or input
-	resType, ok := varTypes[root]
-	if !ok && root == "input" {
-		resType = varTypes["input"]
-	}
+	resType, segments := resolveRefPath(ref, varTypes, varBindings)
 	if resType == "" {
 		return "", nil
 	}
-
-	afterIdx := findStateIndex(ref)
-	if afterIdx == -1 {
-		return "", nil
-	}
-
-	prefix := make([]string, 0)
-	for _, term := range ref[afterIdx+1:] {
-		if str, ok := term.Value.(ast.String); ok {
-			prefix = append(prefix, string(str))
-		}
+	prefix := make([]string, len(segments))
+	for i, seg := range segments {
+		prefix[i] = seg.name
 	}
 	return resType, prefix
 }
@@ -1189,6 +1148,19 @@ func findStateIndex(ref ast.Ref) int {
 
 // validatePathAgainstSchema traverses the schema definition for a resource and validates path segments.
 func validatePathAgainstSchema(policyPath string, resourceType string, segments []segmentInfo, schemas model.ProviderSchemaMap) *model.SchemaDiagnostic {
+	return validateSchemaPath(policyPath, resourceType, segments, schemas, false)
+}
+
+// validateRemediationPathAgainstSchema validates a remediation.attribute_path slice against the resource schema,
+// ensuring all segments exist and the final segment resolves to an attribute (or map/object/dynamic key) rather than a nested block.
+func validateRemediationPathAgainstSchema(policyPath string, resourceType string, segments []segmentInfo, schemas model.ProviderSchemaMap) *model.SchemaDiagnostic {
+	return validateSchemaPath(policyPath, resourceType, segments, schemas, true)
+}
+
+func validateSchemaPath(policyPath string, resourceType string, segments []segmentInfo, schemas model.ProviderSchemaMap, requireAttributeLeaf bool) *model.SchemaDiagnostic {
+	if len(segments) == 0 {
+		return nil
+	}
 	curr, ok := schemas[resourceType]
 	if !ok {
 		return nil
@@ -1196,6 +1168,33 @@ func validatePathAgainstSchema(policyPath string, resourceType string, segments 
 
 	for i, seg := range segments {
 		isFinal := (i == len(segments)-1)
+
+		// When validating a remediation target, ensure the final segment is an Attribute
+		// (or beneath a map/object/dynamic attribute), not solely a NestedBlock, because
+		// hcl_patcher sets the final segment via SetAttributeValue.
+		if isFinal && requireAttributeLeaf {
+			if _, isAttr := curr.Attributes[seg.name]; isAttr {
+				return nil
+			}
+			if _, isBlock := curr.NestedBlocks[seg.name]; isBlock {
+				return &model.SchemaDiagnostic{
+					PolicyFile:   policyPath,
+					Line:         seg.row,
+					ResourceType: resourceType,
+					InvalidPath:  seg.name,
+					Message:      fmt.Sprintf("Remediation target %q is a nested block, not an attribute on resource %q", seg.name, resourceType),
+					Severity:     "ERROR",
+				}
+			}
+			return &model.SchemaDiagnostic{
+				PolicyFile:   policyPath,
+				Line:         seg.row,
+				ResourceType: resourceType,
+				InvalidPath:  seg.name,
+				Message:      fmt.Sprintf("Attribute or block %q does not exist on resource %q — potential silent fail-open bug", seg.name, resourceType),
+				Severity:     "ERROR",
+			}
+		}
 
 		// 1. Does seg exist in NestedBlocks?
 		if nb, ok := curr.NestedBlocks[seg.name]; ok {
@@ -1207,11 +1206,6 @@ func validatePathAgainstSchema(policyPath string, resourceType string, segments 
 		if attr, ok := curr.Attributes[seg.name]; ok {
 			if isFinal {
 				return nil
-			}
-			// If not final, can we descend into a block with the same name?
-			if nb, ok := curr.NestedBlocks[seg.name]; ok {
-				curr = nb
-				continue
 			}
 			// Allow arbitrary key access beneath free-form map, object, or dynamic attributes.
 			if attr.Type == "map" || attr.Type == "object" || attr.Type == "dynamic" {
@@ -1241,52 +1235,19 @@ func validatePathAgainstSchema(policyPath string, resourceType string, segments 
 	return nil
 }
 
-// validateRemediationPathAgainstSchema validates a remediation.attribute_path slice against the resource schema,
-// ensuring all segments exist and the final segment resolves to an attribute (or map/object/dynamic key) rather than a nested block.
-func validateRemediationPathAgainstSchema(policyPath string, resourceType string, segments []segmentInfo, schemas model.ProviderSchemaMap) *model.SchemaDiagnostic {
-	if len(segments) == 0 {
-		return nil
-	}
-	if d := validatePathAgainstSchema(policyPath, resourceType, segments, schemas); d != nil {
-		return d
-	}
-
-	// Ensure the final segment is an Attribute (or beneath a map/object/dynamic attribute),
-	// not solely a NestedBlock, because hcl_patcher sets the final segment via SetAttributeValue.
-	curr, ok := schemas[resourceType]
-	if !ok {
-		return nil
-	}
-	for i, seg := range segments {
-		isFinal := (i == len(segments)-1)
-		if isFinal {
-			if _, isAttr := curr.Attributes[seg.name]; isAttr {
-				return nil
-			}
-			if _, isBlock := curr.NestedBlocks[seg.name]; isBlock {
-				return &model.SchemaDiagnostic{
-					PolicyFile:   policyPath,
-					Line:         seg.row,
-					ResourceType: resourceType,
-					InvalidPath:  seg.name,
-					Message:      fmt.Sprintf("Remediation target %q is a nested block, not an attribute on resource %q", seg.name, resourceType),
-					Severity:     "ERROR",
-				}
-			}
-			return nil
+func sortDiagnostics(diags []model.SchemaDiagnostic) {
+	sort.Slice(diags, func(i, j int) bool {
+		if diags[i].PolicyFile != diags[j].PolicyFile {
+			return diags[i].PolicyFile < diags[j].PolicyFile
 		}
-
-		if nb, ok := curr.NestedBlocks[seg.name]; ok {
-			curr = nb
-			continue
+		if diags[i].Line != diags[j].Line {
+			return diags[i].Line < diags[j].Line
 		}
-		if attr, ok := curr.Attributes[seg.name]; ok {
-			if attr.Type == "map" || attr.Type == "object" || attr.Type == "dynamic" {
-				return nil
-			}
+		if diags[i].ResourceType != diags[j].ResourceType {
+			return diags[i].ResourceType < diags[j].ResourceType
 		}
-	}
-	return nil
+		return diags[i].InvalidPath < diags[j].InvalidPath
+	})
 }
 
 func deduplicateDiagnostics(diags []model.SchemaDiagnostic) []model.SchemaDiagnostic {
@@ -1431,18 +1392,7 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 	if len(fixtureDiags) > 0 {
 		res.Diagnostics = append(res.Diagnostics, fixtureDiags...)
 		res.Diagnostics = deduplicateDiagnostics(res.Diagnostics)
-		sort.Slice(res.Diagnostics, func(i, j int) bool {
-			if res.Diagnostics[i].PolicyFile != res.Diagnostics[j].PolicyFile {
-				return res.Diagnostics[i].PolicyFile < res.Diagnostics[j].PolicyFile
-			}
-			if res.Diagnostics[i].Line != res.Diagnostics[j].Line {
-				return res.Diagnostics[i].Line < res.Diagnostics[j].Line
-			}
-			if res.Diagnostics[i].ResourceType != res.Diagnostics[j].ResourceType {
-				return res.Diagnostics[i].ResourceType < res.Diagnostics[j].ResourceType
-			}
-			return res.Diagnostics[i].InvalidPath < res.Diagnostics[j].InvalidPath
-		})
+		sortDiagnostics(res.Diagnostics)
 		res.Valid = false
 	}
 

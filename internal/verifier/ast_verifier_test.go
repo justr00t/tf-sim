@@ -1846,3 +1846,184 @@ deny contains violation if {
 		}
 	}
 }
+
+func TestVerifyPolicy_RemediationAttributePath_DualAttributeAndNestedBlockLeaf(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := model.ProviderSchemaMap{
+		"custom_resource": model.ResourceSchema{
+			ResourceType: "custom_resource",
+			Attributes: map[string]model.AttributeDef{
+				"dual_field": {Name: "dual_field", Type: "string"},
+			},
+			NestedBlocks: map[string]model.ResourceSchema{
+				"dual_field": {
+					ResourceType: "dual_field",
+					Attributes: map[string]model.AttributeDef{
+						"inner": {Name: "inner", Type: "string"},
+					},
+				},
+				"block_only": {
+					ResourceType: "block_only",
+					Attributes: map[string]model.AttributeDef{
+						"inner": {Name: "inner", Type: "string"},
+					},
+				},
+			},
+		},
+	}
+
+	validPolicy := model.PolicyContent{
+		Path: "dual_valid.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "custom_resource"
+	violation := {
+		"rule_id": "DUAL-001",
+		"severity": "HIGH",
+		"message": "dual leaf is allowed because Attributes is checked before NestedBlocks",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["dual_field"],
+			"value": "fixed",
+		},
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, validPolicy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true with 0 diagnostics for dual attribute/block leaf, got Valid=%v diagnostics=%+v", res.Valid, res.Diagnostics)
+	}
+
+	invalidPolicy := model.PolicyContent{
+		Path: "block_only_invalid.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "custom_resource"
+	violation := {
+		"rule_id": "BLOCK-001",
+		"severity": "HIGH",
+		"message": "block-only leaf must be rejected",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["block_only"],
+			"value": "fixed",
+		},
+	}
+}
+`),
+	}
+
+	res, err = v.VerifyPolicyContents(ctx, invalidPolicy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for nested-block-only remediation target, got true")
+	}
+	if len(res.Diagnostics) != 1 {
+		t.Fatalf("expected 1 diagnostic, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+	}
+	wantMsg := `Remediation target "block_only" is a nested block, not an attribute on resource "custom_resource"`
+	if res.Diagnostics[0].Message != wantMsg {
+		t.Errorf("expected diagnostic message %q, got %q", wantMsg, res.Diagnostics[0].Message)
+	}
+}
+
+func TestVerifyPoliciesContents_ImportHelperResolution_QualifiedAndUnqualified(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := model.ProviderSchemaMap{
+		"custom_resource": model.ResourceSchema{
+			ResourceType: "custom_resource",
+			Attributes: map[string]model.AttributeDef{
+				"valid_attr": {Name: "valid_attr", Type: "bool"},
+			},
+		},
+	}
+
+	policies := []model.PolicyContent{
+		{
+			Path: "helpers.rego",
+			Content: []byte(`package lib.helpers
+
+import rego.v1
+
+check_qualified(rc) if {
+	rc.change.after.bad_qualified == true
+}
+
+check_unqualified(rc) if {
+	rc.change.after.bad_unqualified == true
+}
+`),
+		},
+		{
+			Path: "main.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+import data.lib.helpers as h
+import data.lib.helpers.check_unqualified
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "custom_resource"
+	h.check_qualified(rc)
+	check_unqualified(rc)
+	violation := {
+		"rule_id": "IMP-001",
+		"severity": "HIGH",
+		"message": "import resolution test",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		},
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPoliciesContents(ctx, policies, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPoliciesContents returned unexpected error: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false when imported helpers reference invalid attributes")
+	}
+
+	foundQualified := false
+	foundUnqualified := false
+	for _, d := range res.Diagnostics {
+		if d.PolicyFile == "helpers.rego" && d.ResourceType == "custom_resource" && d.InvalidPath == "bad_qualified" {
+			foundQualified = true
+		}
+		if d.PolicyFile == "helpers.rego" && d.ResourceType == "custom_resource" && d.InvalidPath == "bad_unqualified" {
+			foundUnqualified = true
+		}
+	}
+	if !foundQualified || !foundUnqualified {
+		t.Fatalf("expected diagnostics for both bad_qualified and bad_unqualified, got: %+v", res.Diagnostics)
+	}
+}
