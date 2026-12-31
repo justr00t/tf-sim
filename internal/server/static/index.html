@@ -24,33 +24,18 @@
       <div class="context-strip" role="group" aria-label="Active Workspace Corpus">
         <div class="kv-item">
           <span class="kv-label">Corpus</span>
-          <span class="kv-val" id="corpus-pill">testdata/plans/ (3 repos · 6 resources)</span>
+          <span class="kv-val" id="corpus-pill" title="testdata/plans/ (3 repos · 6 resources)">testdata/plans/ (3 repos · 6 resources)</span>
         </div>
         <div class="kv-item">
           <span class="kv-label">Schema</span>
-          <span class="kv-val" id="schema-pill">testdata/schemas/multicloud_schema.json</span>
+          <span class="kv-val" id="schema-pill" title="testdata/schemas/multicloud_schema.json">testdata/schemas/multicloud_schema.json</span>
         </div>
         <div class="kv-item">
           <span class="kv-label">Active Policy</span>
-          <span class="kv-val" id="active-policy-pill">storage_encryption.rego</span>
+          <span class="kv-val" id="active-policy-pill" title="storage_encryption.rego">storage_encryption.rego</span>
         </div>
         <button type="button" class="state-pill" id="btn-open-loader" data-open-loader="toggle" aria-expanded="false" aria-controls="workspace-loader-drawer">
           + Load / Upload Files
-        </button>
-      </div>
-      <div class="state-switcher-cell" role="group" aria-label="Interactive State Matrix">
-        <span class="kv-label">Simulate State:</span>
-        <button type="button" class="state-pill" data-set-state="empty" aria-pressed="false" id="pill-state-empty">
-          Empty (0 Loaded)
-        </button>
-        <button type="button" class="state-pill" data-set-state="violations-detected" aria-pressed="true" id="pill-state-violations">
-          Violations (3/3 Blocked)
-        </button>
-        <button type="button" class="state-pill" data-set-state="fail-open-caught" aria-pressed="false" id="pill-state-failopen">
-          Fail-Open Caught (Line 14)
-        </button>
-        <button type="button" class="state-pill" data-set-state="enforce-ready" aria-pressed="false" id="pill-state-ready">
-          Enforce-Ready (0 Blocked)
         </button>
       </div>
     </header>
@@ -126,6 +111,23 @@
               </button>
             </div>
             <span class="code-inline status-msg" id="cfg-paths-status-msg">Ready to load workspace paths</span>
+            <div class="drawer-state-presets" role="group" aria-label="Interactive State Matrix">
+              <span class="kv-label">Demo State Presets:</span>
+              <div class="drawer-preset-pills">
+                <button type="button" class="state-pill" data-set-state="empty" aria-pressed="false" id="pill-state-empty">
+                  Empty (0 Loaded)
+                </button>
+                <button type="button" class="state-pill" data-set-state="violations-detected" aria-pressed="true" id="pill-state-violations">
+                  Violations (3/3 Blocked)
+                </button>
+                <button type="button" class="state-pill" data-set-state="fail-open-caught" aria-pressed="false" id="pill-state-failopen">
+                  Fail-Open Caught (Line 14)
+                </button>
+                <button type="button" class="state-pill" data-set-state="enforce-ready" aria-pressed="false" id="pill-state-ready">
+                  Enforce-Ready (0 Blocked)
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -156,7 +158,7 @@
             <button type="button" class="tactile-btn" data-goto-view="verify">
               Inspect Rego AST &amp; Schema
             </button>
-            <button type="button" class="tactile-btn" data-goto-view="remediate">
+            <button type="button" class="tactile-btn" id="btn-verdict-remediate" data-goto-view="remediate">
               Review 3 Surgical HCL Patches
             </button>
           </div>
@@ -199,9 +201,9 @@
             <span class="stage-tab-num">STAGE C</span> Surgical HCL Remediation Reviewer
           </button>
         </div>
-        <div class="kv-item">
+        <div class="kv-item cli-preview-item">
           <span class="kv-label">CLI Equivalent:</span>
-          <span class="kv-val" id="cli-cmd-preview">tf-sim backtest -&#45;policy testdata/policies/storage_encryption.rego -&#45;corpus testdata/plans/</span>
+          <span class="kv-val" id="cli-cmd-preview" title="tf-sim backtest --policy testdata/policies/storage_encryption.rego --corpus testdata/plans/">tf-sim backtest -&#45;policy testdata/policies/storage_encryption.rego -&#45;corpus testdata/plans/</span>
         </div>
       </nav>
 

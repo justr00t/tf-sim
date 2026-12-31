@@ -206,6 +206,7 @@
     } else {
       cliEl.textContent = 'tf-sim backtest ' + f + 'policy ' + polPath + ' ' + f + 'corpus ' + corpusDir;
     }
+    cliEl.title = cliEl.textContent;
   }
 
   function setView(viewName, options) {
@@ -812,6 +813,23 @@
     applyCardBadge(provGcpBadge, 'google', '');
   }
 
+  function updateVerdictRemediateButton(patchCount, skippedCount) {
+    const remediateBtn = document.getElementById('btn-verdict-remediate');
+    if (!remediateBtn) return;
+    const patches = Number(patchCount) || 0;
+    const skipped = Number(skippedCount) || 0;
+    if (patches > 0) {
+      remediateBtn.textContent = 'Review ' + patches + ' Surgical HCL ' + (patches === 1 ? 'Patch' : 'Patches');
+      remediateBtn.disabled = false;
+    } else if (skipped > 0) {
+      remediateBtn.textContent = 'Review ' + skipped + ' Manual ' + (skipped === 1 ? 'Diagnostic' : 'Diagnostics');
+      remediateBtn.disabled = false;
+    } else {
+      remediateBtn.textContent = 'No Patches Staged';
+      remediateBtn.disabled = true;
+    }
+  }
+
   function renderVerdictAndTelemetry(opts) {
     const stateName = opts.stateName || 'violations-detected';
     const isEmpty = stateName === 'empty';
@@ -823,6 +841,9 @@
     const diags = Array.isArray(opts.diagnostics) ? opts.diagnostics : [];
     const patchCount = opts.patchCount !== undefined ? opts.patchCount : 0;
     const skippedCount = opts.skippedCount !== undefined ? opts.skippedCount : 0;
+
+    const noPendingPatches = isEmpty || stateName === 'enforce-ready';
+    updateVerdictRemediateButton(noPendingPatches ? 0 : patchCount, noPendingPatches ? 0 : skippedCount);
 
     const stamp = document.getElementById('verdict-stamp');
     const astPill = document.getElementById('verdict-ast-pill');
@@ -966,12 +987,15 @@
         const prefix = ws.custom_uploaded ? 'uploaded/' + (ws.corpus_dir || 'plans') : (ws.corpus_dir || 'testdata/plans');
         corpusPill.textContent = prefix + ' (' + totalRepos + ' repo' + (totalRepos === 1 ? '' : 's') + ' · ' + totalRes + ' resource' + (totalRes === 1 ? '' : 's') + ')';
       }
+      corpusPill.title = corpusPill.textContent;
     }
     if (schemaPill) {
       schemaPill.textContent = isEmpty ? 'None loaded' : (ws.schema_path || 'multicloud_schema.json');
+      schemaPill.title = schemaPill.textContent;
     }
     if (polPill) {
       polPill.textContent = isEmpty ? 'No policy loaded' : (ws.active_policy_name || 'storage_encryption.rego');
+      polPill.title = polPill.textContent;
     }
     if (evalEl && ws.eval_duration_ms !== undefined) {
       evalEl.textContent = 'Eval: ' + ws.eval_duration_ms + 'ms · ' + (ws.workers || 8) + ' Workers';
@@ -1072,7 +1096,10 @@
     const isEnforceReady = stateName === 'enforce-ready';
 
     activePolicyFile = isFailOpen ? 'broken_fail_open.rego' : 'storage_encryption.rego';
-    if (polPill) polPill.textContent = activePolicyFile;
+    if (polPill) {
+      polPill.textContent = activePolicyFile;
+      polPill.title = activePolicyFile;
+    }
 
     const totalRepos = override.totalRepos !== undefined ? override.totalRepos : 3;
     const blockedRepos = override.blockedRepos !== undefined ? override.blockedRepos : (isEnforceReady || isFailOpen ? 0 : 3);
