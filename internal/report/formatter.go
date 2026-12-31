@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -507,7 +507,7 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 		for k := range rep.BreakdownByProvider {
 			providerKeys = append(providerKeys, k)
 		}
-		sort.Strings(providerKeys)
+		slices.Sort(providerKeys)
 
 		b.WriteString("--- Breakdown by Cloud Provider ---\n")
 		if len(providerKeys) == 0 {
@@ -612,7 +612,7 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 		for k := range rep.BreakdownByProvider {
 			providerKeys = append(providerKeys, k)
 		}
-		sort.Strings(providerKeys)
+		slices.Sort(providerKeys)
 
 		b.WriteString("## Breakdown by Cloud Provider\n\n")
 		if len(providerKeys) == 0 {

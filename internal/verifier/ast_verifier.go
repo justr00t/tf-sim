@@ -1,11 +1,12 @@
 package verifier
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/justr00t/tf-sim/internal/engine"
@@ -307,17 +308,13 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 	diagnostics = deduplicateDiagnostics(diagnostics)
 
 	// Deterministic sort: PolicyFile ASC, Line ASC, ResourceType ASC, InvalidPath ASC
-	sort.Slice(diagnostics, func(i, j int) bool {
-		if diagnostics[i].PolicyFile != diagnostics[j].PolicyFile {
-			return diagnostics[i].PolicyFile < diagnostics[j].PolicyFile
-		}
-		if diagnostics[i].Line != diagnostics[j].Line {
-			return diagnostics[i].Line < diagnostics[j].Line
-		}
-		if diagnostics[i].ResourceType != diagnostics[j].ResourceType {
-			return diagnostics[i].ResourceType < diagnostics[j].ResourceType
-		}
-		return diagnostics[i].InvalidPath < diagnostics[j].InvalidPath
+	slices.SortFunc(diagnostics, func(a, b model.SchemaDiagnostic) int {
+		return cmp.Or(
+			cmp.Compare(a.PolicyFile, b.PolicyFile),
+			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(a.ResourceType, b.ResourceType),
+			cmp.Compare(a.InvalidPath, b.InvalidPath),
+		)
 	})
 
 	return &model.VerificationResult{
@@ -428,7 +425,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 	for k := range varTypeList {
 		varNames = append(varNames, k)
 	}
-	sort.Strings(varNames)
+	slices.Sort(varNames)
 
 	bindingSets := []map[string]string{{}}
 	for _, varName := range varNames {
@@ -768,7 +765,7 @@ func validateRuleRemediationPaths(r *ast.Rule, localVarTypes map[string]string, 
 			ruleResourceTypes = append(ruleResourceTypes, rt)
 		}
 	}
-	sort.Strings(ruleResourceTypes)
+	slices.Sort(ruleResourceTypes)
 
 	localTerms := extractLocalTermAssignments(r.Body)
 
@@ -1396,7 +1393,7 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 					ruleIDs = append(ruleIDs, id)
 				}
 			}
-			sort.Strings(ruleIDs)
+			slices.Sort(ruleIDs)
 			fixtureDiags = append(fixtureDiags, model.SchemaDiagnostic{
 				PolicyFile:   policyFileLabel,
 				Line:         1,
@@ -1431,17 +1428,13 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 	if len(fixtureDiags) > 0 {
 		res.Diagnostics = append(res.Diagnostics, fixtureDiags...)
 		res.Diagnostics = deduplicateDiagnostics(res.Diagnostics)
-		sort.Slice(res.Diagnostics, func(i, j int) bool {
-			if res.Diagnostics[i].PolicyFile != res.Diagnostics[j].PolicyFile {
-				return res.Diagnostics[i].PolicyFile < res.Diagnostics[j].PolicyFile
-			}
-			if res.Diagnostics[i].Line != res.Diagnostics[j].Line {
-				return res.Diagnostics[i].Line < res.Diagnostics[j].Line
-			}
-			if res.Diagnostics[i].ResourceType != res.Diagnostics[j].ResourceType {
-				return res.Diagnostics[i].ResourceType < res.Diagnostics[j].ResourceType
-			}
-			return res.Diagnostics[i].InvalidPath < res.Diagnostics[j].InvalidPath
+		slices.SortFunc(res.Diagnostics, func(a, b model.SchemaDiagnostic) int {
+			return cmp.Or(
+				cmp.Compare(a.PolicyFile, b.PolicyFile),
+				cmp.Compare(a.Line, b.Line),
+				cmp.Compare(a.ResourceType, b.ResourceType),
+				cmp.Compare(a.InvalidPath, b.InvalidPath),
+			)
 		})
 		res.Valid = false
 	}
@@ -1523,7 +1516,7 @@ func loadFixtureSnapshots(ctx context.Context, paths []string) ([]fixtureSnapsho
 		if len(jsonFiles) == 0 {
 			return nil, fmt.Errorf("fixture directory %q contains no .json plan files", rawPath)
 		}
-		sort.Strings(jsonFiles)
+		slices.Sort(jsonFiles)
 
 		for _, jf := range jsonFiles {
 			if err := ctx.Err(); err != nil {
