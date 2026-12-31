@@ -70,6 +70,11 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	info := currentBuildInfo()
 
+	var (
+		configPath string
+		noConfig   bool
+	)
+
 	rootCmd := &cobra.Command{
 		Use:           "tf-sim",
 		Short:         "Cloud-agnostic Terraform/OpenTofu policy verification, blast-radius simulation, and HCL remediation engine",
@@ -79,7 +84,13 @@ func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		CompletionOptions: cobra.CompletionOptions{
 			DisableDefaultCmd: true,
 		},
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			return applyConfigAndEnv(cmd, configPath, noConfig)
+		},
 	}
+
+	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to a .tf-sim.yaml configuration file")
+	rootCmd.PersistentFlags().BoolVar(&noConfig, "no-config", false, "Disable loading .tf-sim.yaml / .tf-sim.yml configuration files")
 
 	rootCmd.SetVersionTemplate("tf-sim version {{.Version}}\n")
 	rootCmd.SetOut(stdout)
