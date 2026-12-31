@@ -2183,13 +2183,13 @@ func TestActionRun_ExternalDataInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read action.yml: %v", err)
 	}
-	ay := string(actionYML)
+	ay := strings.ReplaceAll(string(actionYML), "\r\n", "\n")
 	if !strings.Contains(ay, "\n  data:\n") || !strings.Contains(ay, "INPUT_DATA: ${{ inputs.data }}") {
 		t.Fatalf("action.yml missing 'data' input or INPUT_DATA wiring")
 	}
 
 	buildDir := t.TempDir()
-	binPath := buildTestBinary(t, buildDir)
+	buildTestBinary(t, buildDir)
 
 	workDir := t.TempDir()
 	policyPath := filepath.Join(workDir, "regions.rego")
@@ -2219,13 +2219,17 @@ func TestActionRun_ExternalDataInput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ghOutput := filepath.Join(t.TempDir(), "github_output.txt")
+	tmpOut := t.TempDir()
+	ghOutput := filepath.Join(tmpOut, "github_output.txt")
+	if err := os.WriteFile(ghOutput, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	runScript := filepath.ToSlash(filepath.Join(root, ".github", "action", "run.sh"))
 
 	cmd := exec.Command(bash, runScript)
 	cmd.Dir = workDir
 	cmd.Env = append(os.Environ(),
-		"TFSIM_BIN="+filepath.ToSlash(binPath),
+		"PATH="+buildDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"INPUT_MODE=enforce",
 		"INPUT_POLICY="+filepath.ToSlash(policyPath),
 		"INPUT_DATA="+filepath.ToSlash(data1)+",\n"+filepath.ToSlash(data2),
@@ -2235,7 +2239,9 @@ func TestActionRun_ExternalDataInput(t *testing.T) {
 		"INPUT_FAIL_FIXTURES="+filepath.ToSlash(failPlan),
 		"INPUT_REMEDIATE=true",
 		"INPUT_TF_DIR="+filepath.ToSlash(tfDir),
-		"GITHUB_OUTPUT="+ghOutput,
+		"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(workDir),
+		"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+		"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
 		"TFSIM_DEFER_VIOLATION_EXIT=true",
 	)
 	out, err := cmd.CombinedOutput()
