@@ -45,6 +45,7 @@ const (
 	DefaultReposDir     = "testdata/repos"
 	MaxRequestBodyBytes = 2 << 20  // 2 MiB maximum JSON request payload
 	MaxUploadBodyBytes  = 10 << 20 // 10 MiB maximum file upload JSON payload
+	MaxPolicyFileBytes  = 2 << 20  // 2 MiB maximum policy file size
 
 	StateEmpty              = "empty"
 	StateViolationsDetected = "violations-detected"
@@ -254,6 +255,15 @@ type ApplyRequest struct {
 // ApplyResponse defines the JSON response payload for POST /api/apply.
 type ApplyResponse struct {
 	State              string                        `json:"state"`
+	EmptyWorkspace     bool                          `json:"empty_workspace"`
+	CustomUploaded     bool                          `json:"custom_uploaded"`
+	ActivePolicy       string                        `json:"active_policy"`
+	ActivePolicyName   string                        `json:"active_policy_name"`
+	CorpusDir          string                        `json:"corpus_dir"`
+	SchemaPath         string                        `json:"schema_path"`
+	ReposDir           string                        `json:"repos_dir"`
+	EvalDurationMs     float64                       `json:"eval_duration_ms"`
+	RawPolicySource    string                        `json:"raw_policy_source"`
 	Applied            bool                          `json:"applied"`
 	WrittenToDisk      bool                          `json:"written_to_disk"`
 	AppliedCount       int                           `json:"applied_count"`
@@ -378,7 +388,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	// Validate configured default paths are strictly contained within WorkspaceDir.
-	_, policyRel, err := s.ResolveWorkspaceRel(cfg.PolicyPath)
+	_, policyRel, err := s.resolvePolicyFileRel(cfg.PolicyPath)
 	if err != nil {
 		return nil, fmt.Errorf("invalid policy path %q: %w", cfg.PolicyPath, err)
 	}
@@ -649,6 +659,115 @@ func resolvePathUnderRoot(rootAbs, userPath string) (string, string, error) {
 	return targetAbs, filepath.ToSlash(rel), nil
 }
 
+// resolvePolicyFileRel resolves userPath against the active workspace root and enforces that it
+// targets a .rego policy file (not a directory, non-regular file, or non-.rego symlink target).
+func (s *Server) resolvePolicyFileRel(userPath string) (string, string, error) {
+	return resolvePolicyFileUnderRoot(s.activeWorkspaceAbs(), userPath)
+}
+
+func resolvePolicyFileUnderRoot(rootAbs, userPath string) (string, string, error) {
+	targetAbs, rel, err := resolvePathUnderRoot(rootAbs, userPath)
+	if err != nil {
+		return "", "", err
+	}
+	if !strings.EqualFold(filepath.Ext(rel), ".rego") {
+		return "", "", fmt.Errorf("invalid policy path %q: policy files must have a .rego extension", rel)
+	}
+
+	lfi, lstatErr := os.Lstat(targetAbs)
+	if lstatErr != nil {
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return targetAbs, rel, nil
+		}
+		return "", "", lstatErr
+	}
+
+	if lfi.IsDir() {
+		return "", "", fmt.Errorf("invalid policy path %q: path is a directory, expected a .rego file", rel)
+	}
+
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		wsReal, wsErr := filepath.EvalSymlinks(rootAbs)
+		if wsErr != nil {
+			return "", "", fmt.Errorf("resolving workspace root: %w", wsErr)
+		}
+		targetReal, evalErr := filepath.EvalSymlinks(targetAbs)
+		if evalErr != nil {
+			return "", "", fmt.Errorf("invalid policy path %q: cannot resolve symlink", rel)
+		}
+		relReal, relErr := filepath.Rel(wsReal, targetReal)
+		if relErr != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || filepath.IsAbs(relReal) {
+			return "", "", ErrPathTraversal
+		}
+		if !strings.EqualFold(filepath.Ext(targetReal), ".rego") {
+			return "", "", fmt.Errorf("invalid policy path %q: policy files must have a .rego extension", rel)
+		}
+		fi, statErr := os.Stat(targetReal)
+		if statErr != nil {
+			return "", "", statErr
+		}
+		if !fi.Mode().IsRegular() {
+			return "", "", fmt.Errorf("invalid policy path %q: must be a regular file", rel)
+		}
+		return targetAbs, rel, nil
+	}
+
+	if !lfi.Mode().IsRegular() {
+		return "", "", fmt.Errorf("invalid policy path %q: must be a regular file", rel)
+	}
+
+	return targetAbs, rel, nil
+}
+
+// readPolicyFileCapped reads a validated workspace .rego policy file with a strict 2 MiB cap.
+func (s *Server) readPolicyFileCapped(policyAbs string) ([]byte, error) {
+	return readPolicyFileUnderRoot(s.activeWorkspaceAbs(), policyAbs)
+}
+
+func readPolicyFileUnderRoot(rootAbs, policyAbs string) ([]byte, error) {
+	wsReal, wsErr := filepath.EvalSymlinks(rootAbs)
+	if wsErr != nil {
+		return nil, fmt.Errorf("resolving workspace root: %w", wsErr)
+	}
+	targetReal, evalErr := filepath.EvalSymlinks(policyAbs)
+	if evalErr != nil {
+		return nil, evalErr
+	}
+	relReal, relErr := filepath.Rel(wsReal, targetReal)
+	if relErr != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || filepath.IsAbs(relReal) {
+		return nil, ErrPathTraversal
+	}
+	if !strings.EqualFold(filepath.Ext(targetReal), ".rego") {
+		return nil, fmt.Errorf("invalid policy path %q: policy files must have a .rego extension", filepath.ToSlash(relReal))
+	}
+
+	f, err := os.Open(targetReal)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("invalid policy path %q: path is a directory, expected a .rego file", filepath.ToSlash(relReal))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("invalid policy path %q: must be a regular file", filepath.ToSlash(relReal))
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxPolicyFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading policy file: %w", err)
+	}
+	if len(data) > MaxPolicyFileBytes {
+		return nil, fmt.Errorf("policy file %q exceeds maximum allowed size of %d bytes", filepath.ToSlash(relReal), MaxPolicyFileBytes)
+	}
+	return data, nil
+}
+
 // handleGetWorkspace handles GET /api/workspace (strictly read-only).
 func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
@@ -787,7 +906,7 @@ func (s *Server) handlePostWorkspaceUpload(w http.ResponseWriter, r *http.Reques
 		policyContent = []byte(req.PolicyFile.Content)
 	} else {
 		origPolicyAbs := filepath.Join(s.workspaceAbs, filepath.FromSlash(s.cfg.PolicyPath))
-		if b, readErr := os.ReadFile(origPolicyAbs); readErr == nil {
+		if b, readErr := readPolicyFileUnderRoot(s.workspaceAbs, origPolicyAbs); readErr == nil {
 			policyFilename = filepath.Base(origPolicyAbs)
 			policyContent = b
 		} else {
@@ -914,7 +1033,7 @@ func (s *Server) handlePostWorkspaceConfigure(w http.ResponseWriter, r *http.Req
 	if stateParam != "" {
 		var policyOverride string
 		if strings.TrimSpace(req.PolicyPath) != "" {
-			_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.PolicyPath)
+			_, rel, err := resolvePolicyFileUnderRoot(s.workspaceAbs, req.PolicyPath)
 			if err != nil {
 				s.writeError(w, err)
 				return
@@ -1001,7 +1120,7 @@ func (s *Server) handlePostWorkspaceConfigure(w http.ResponseWriter, r *http.Req
 			// Validate all workspace-relative paths under s.workspaceAbs before mutating state.
 			policyRel := s.cfg.PolicyPath
 			if strings.TrimSpace(req.PolicyPath) != "" {
-				_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.PolicyPath)
+				_, rel, err := resolvePolicyFileUnderRoot(s.workspaceAbs, req.PolicyPath)
 				if err != nil {
 					s.writeError(w, err)
 					return
@@ -1070,7 +1189,7 @@ func (s *Server) handlePostVerify(w http.ResponseWriter, r *http.Request) {
 
 	policyRel := s.getActivePolicyRel()
 	if strings.TrimSpace(req.PolicyPath) != "" {
-		_, rel, err := s.ResolveWorkspaceRel(req.PolicyPath)
+		_, rel, err := s.resolvePolicyFileRel(req.PolicyPath)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -1163,7 +1282,7 @@ func (s *Server) handlePostBacktest(w http.ResponseWriter, r *http.Request) {
 
 	policyRel := s.getActivePolicyRel()
 	if strings.TrimSpace(req.PolicyPath) != "" {
-		_, rel, err := s.ResolveWorkspaceRel(req.PolicyPath)
+		_, rel, err := s.resolvePolicyFileRel(req.PolicyPath)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -1247,7 +1366,7 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 
 	policyRel := s.getActivePolicyRel()
 	if strings.TrimSpace(req.PolicyPath) != "" {
-		_, rel, err := s.ResolveWorkspaceRel(req.PolicyPath)
+		_, rel, err := s.resolvePolicyFileRel(req.PolicyPath)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -1279,7 +1398,7 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		reposRel = rel
 	}
 
-	policyAbs, _, err := s.ResolveWorkspaceRel(policyRel)
+	policyAbs, _, err := s.resolvePolicyFileRel(policyRel)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1434,9 +1553,20 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, ApplyResponse{
 			State:              wsResp.State,
+			EmptyWorkspace:     wsResp.EmptyWorkspace,
+			CustomUploaded:     wsResp.CustomUploaded,
+			ActivePolicy:       wsResp.ActivePolicy,
+			ActivePolicyName:   wsResp.ActivePolicyName,
+			CorpusDir:          wsResp.CorpusDir,
+			SchemaPath:         wsResp.SchemaPath,
+			ReposDir:           wsResp.ReposDir,
+			EvalDurationMs:     wsResp.EvalDurationMs,
+			RawPolicySource:    wsResp.RawPolicySource,
 			Applied:            false,
 			WrittenToDisk:      false,
 			AppliedCount:       0,
+			EvalMs:             wsResp.EvalDurationMs,
+			Workers:            wsResp.Workers,
 			Patches:            wsResp.Patches,
 			Skipped:            nonNilDiagnostics(wsResp.Skipped),
 			Backtest:           wsResp.Backtest,
@@ -1452,7 +1582,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 
 	policyRel := s.getActivePolicyRel()
 	if strings.TrimSpace(req.PolicyPath) != "" {
-		_, rel, err := s.ResolveWorkspaceRel(req.PolicyPath)
+		_, rel, err := s.resolvePolicyFileRel(req.PolicyPath)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -1477,7 +1607,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		reposRel = rel
 	}
 
-	policyAbs, _, err := s.ResolveWorkspaceRel(policyRel)
+	policyAbs, _, err := s.resolvePolicyFileRel(policyRel)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1585,6 +1715,15 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, ApplyResponse{
 		State:              wsResp.State,
+		EmptyWorkspace:     wsResp.EmptyWorkspace,
+		CustomUploaded:     wsResp.CustomUploaded,
+		ActivePolicy:       wsResp.ActivePolicy,
+		ActivePolicyName:   wsResp.ActivePolicyName,
+		CorpusDir:          wsResp.CorpusDir,
+		SchemaPath:         wsResp.SchemaPath,
+		ReposDir:           wsResp.ReposDir,
+		EvalDurationMs:     wsResp.EvalDurationMs,
+		RawPolicySource:    wsResp.RawPolicySource,
 		Applied:            true,
 		WrittenToDisk:      writtenToDisk,
 		AppliedCount:       len(targetViews),
@@ -1758,7 +1897,7 @@ func (s *Server) assembleWorkspaceState(
 	if err != nil {
 		return nil, err
 	}
-	policyAbs, policyRelSlash, err := s.ResolveWorkspaceRel(policyRel)
+	policyAbs, policyRelSlash, err := s.resolvePolicyFileRel(policyRel)
 	if err != nil {
 		return nil, err
 	}
@@ -2061,11 +2200,11 @@ func (s *Server) verifyPolicyOrContent(
 		}
 		_ = tmpFile.Close()
 	} else {
-		policyAbs, _, err := s.ResolveWorkspaceRel(policyRel)
+		policyAbs, _, err := s.resolvePolicyFileRel(policyRel)
 		if err != nil {
 			return nil, "", nil, err
 		}
-		rawBytes, err := os.ReadFile(policyAbs)
+		rawBytes, err := s.readPolicyFileCapped(policyAbs)
 		if err != nil {
 			return nil, "", nil, err
 		}
