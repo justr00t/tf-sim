@@ -72,6 +72,7 @@ type Config struct {
 	Workers      int
 	AllowWrite   bool
 	AllowedHosts []string
+	Version      string
 }
 
 // PolicyLine represents a single numbered line of Rego source code annotated with AST diagnostics.
@@ -134,6 +135,7 @@ type WorkspaceResponse struct {
 	Patches           []PatchView                   `json:"patches"`
 	Skipped           []model.RemediationDiagnostic `json:"skipped"`
 	AllowWrite        bool                          `json:"allow_write"`
+	Version           string                        `json:"version,omitempty"`
 }
 
 // UploadedFile represents a single file uploaded from the browser UI.
@@ -347,6 +349,7 @@ func NewServer(cfg Config) (*Server, error) {
 	if strings.TrimSpace(cfg.ReposDir) == "" {
 		cfg.ReposDir = DefaultReposDir
 	}
+	cfg.Version = strings.TrimSpace(cfg.Version)
 	if cfg.Workers <= 0 {
 		cfg.Workers = max(runtime.NumCPU(), 1)
 	}
@@ -1995,6 +1998,7 @@ func (s *Server) buildWorkspaceResponse(params workspaceResponseParams) *Workspa
 		Patches:           params.patches,
 		Skipped:           nonNilDiagnostics(params.skipped),
 		AllowWrite:        s.cfg.AllowWrite,
+		Version:           s.cfg.Version,
 	}
 }
 
@@ -2025,6 +2029,7 @@ func (s *Server) buildEmptyWorkspaceResponse(elapsedMs float64) *WorkspaceRespon
 		Patches:         []PatchView{},
 		Skipped:         []model.RemediationDiagnostic{},
 		AllowWrite:      s.cfg.AllowWrite,
+		Version:         s.cfg.Version,
 	}
 }
 
