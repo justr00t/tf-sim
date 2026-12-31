@@ -4210,3 +4210,63 @@ func TestServer_LocalHelpers_RoutesResponsesAndPathChecks(t *testing.T) {
 		}
 	})
 }
+
+func TestServer_CompactHeaderDrawerPresetsAndDynamicVerdictCTA(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("reading embedded static/index.html: %v", err)
+	}
+	jsBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+
+	html := string(htmlBytes)
+	js := string(jsBytes)
+
+	t.Run("DemoPresetsMovedFromHeaderToDrawer", func(t *testing.T) {
+		headerStart := strings.Index(html, `<header class="top-ledger-bar">`)
+		headerEnd := strings.Index(html, `</header>`)
+		if headerStart == -1 || headerEnd == -1 || headerEnd <= headerStart {
+			t.Fatal("could not locate <header class=\"top-ledger-bar\"> block in index.html")
+		}
+		headerHTML := html[headerStart:headerEnd]
+		if strings.Contains(headerHTML, `state-switcher-cell`) || strings.Contains(headerHTML, `data-set-state=`) {
+			t.Error("expected header.top-ledger-bar not to contain demo state preset buttons")
+		}
+
+		drawerStart := strings.Index(html, `id="workspace-loader-drawer"`)
+		mainStart := strings.Index(html, `<main class="stage-viewport"`)
+		if drawerStart == -1 || mainStart == -1 || mainStart <= drawerStart {
+			t.Fatal("could not locate #workspace-loader-drawer block in index.html")
+		}
+		drawerHTML := html[drawerStart:mainStart]
+		for _, preset := range []string{
+			`data-set-state="empty"`,
+			`data-set-state="violations-detected"`,
+			`data-set-state="fail-open-caught"`,
+			`data-set-state="enforce-ready"`,
+		} {
+			if !strings.Contains(drawerHTML, preset) {
+				t.Errorf("expected #workspace-loader-drawer to host preset %s", preset)
+			}
+		}
+	})
+
+	t.Run("DynamicVerdictRemediateCTA", func(t *testing.T) {
+		if !strings.Contains(html, `id="btn-verdict-remediate" data-goto-view="remediate"`) {
+			t.Error("expected stable ID #btn-verdict-remediate on verdict remediation button")
+		}
+		for _, want := range []string{
+			"function updateVerdictRemediateButton(",
+			"document.getElementById('btn-verdict-remediate')",
+			"Manual ",
+			"No Patches Staged",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+	})
+}
+
