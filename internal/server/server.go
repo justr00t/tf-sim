@@ -148,7 +148,8 @@ type WorkspaceUploadRequest struct {
 
 // WorkspaceConfigureRequest defines the JSON request payload for POST /api/workspace/configure.
 type WorkspaceConfigureRequest struct {
-	Mode       string `json:"mode,omitempty"` // "empty", "demo", or "paths"
+	Mode       string `json:"mode,omitempty"`  // "empty", "demo", "reset", or "paths"
+	State      string `json:"state,omitempty"` // "empty", "violations-detected", "fail-open-caught", or "enforce-ready"
 	PolicyPath string `json:"policy_path,omitempty"`
 	SchemaPath string `json:"schema_path,omitempty"`
 	CorpusDir  string `json:"corpus_dir,omitempty"`
@@ -629,90 +630,17 @@ func resolvePathUnderRoot(rootAbs, userPath string) (string, string, error) {
 	return targetAbs, filepath.ToSlash(rel), nil
 }
 
-// handleGetWorkspace handles GET /api/workspace.
+// handleGetWorkspace handles GET /api/workspace (strictly read-only).
 func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	query := r.URL.Query()
-	stateParam := strings.TrimSpace(query.Get("state"))
-	policyParam := strings.TrimSpace(query.Get("policy"))
-
-	var policyOverride string
-	if policyParam != "" {
-		_, rel, err := s.ResolveWorkspaceRel(policyParam)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		policyOverride = rel
+	if query.Has("state") || query.Has("policy") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "GET /api/workspace is read-only; use POST /api/workspace/configure to change workspace state or policy",
+		})
+		return
 	}
 
-	if stateParam != "" {
-		switch stateParam {
-		case StateEmpty:
-			s.clearUploadSandbox()
-			s.mu.Lock()
-			s.remediatedResources = make(map[string]*model.RemediationSpec)
-			s.patchedHCLByFile = make(map[string]string)
-			s.forcedState = StateEmpty
-			s.mu.Unlock()
-		case StateViolationsDetected:
-			s.clearUploadSandbox()
-			_, defRel, defErr := resolvePathUnderRoot(s.workspaceAbs, s.cfg.PolicyPath)
-			s.mu.Lock()
-			s.remediatedResources = make(map[string]*model.RemediationSpec)
-			s.patchedHCLByFile = make(map[string]string)
-			s.forcedState = StateViolationsDetected
-			if policyOverride == "" {
-				if defErr == nil {
-					s.activePolicyRel = defRel
-				}
-			} else {
-				s.activePolicyRel = policyOverride
-			}
-			s.mu.Unlock()
-		case StateFailOpenCaught:
-			s.clearUploadSandbox()
-			brokenCandidate := filepath.ToSlash(filepath.Join(filepath.Dir(s.cfg.PolicyPath), "broken_fail_open.rego"))
-			absBroken, relBroken, brokenErr := resolvePathUnderRoot(s.workspaceAbs, brokenCandidate)
-			s.mu.Lock()
-			s.forcedState = StateFailOpenCaught
-			if policyOverride != "" {
-				s.activePolicyRel = policyOverride
-			} else if brokenErr == nil {
-				if _, statErr := os.Stat(absBroken); statErr == nil {
-					s.activePolicyRel = relBroken
-				}
-			}
-			s.mu.Unlock()
-		case StateEnforceReady:
-			s.clearUploadSandbox()
-			_, defRel, defErr := resolvePathUnderRoot(s.workspaceAbs, s.cfg.PolicyPath)
-			s.mu.Lock()
-			s.forcedState = StateEnforceReady
-			if policyOverride != "" {
-				s.activePolicyRel = policyOverride
-			} else if defErr == nil {
-				s.activePolicyRel = defRel
-			}
-			s.mu.Unlock()
-		default:
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": fmt.Sprintf("unsupported workspace state %q", stateParam),
-			})
-			return
-		}
-	} else if policyOverride != "" {
-		s.mu.Lock()
-		s.activePolicyRel = policyOverride
-		if s.forcedState == StateEmpty {
-			s.forcedState = ""
-		} else {
-			s.forcedState = ""
-		}
-		s.mu.Unlock()
-	}
-
-	resp, err := s.buildWorkspaceState(ctx, "", "")
+	resp, err := s.buildWorkspaceState(r.Context(), "", "")
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -953,7 +881,8 @@ func (s *Server) handlePostWorkspaceUpload(w http.ResponseWriter, r *http.Reques
 }
 
 // handlePostWorkspaceConfigure handles POST /api/workspace/configure, allowing users to switch
-// between "empty" (0 loaded), "demo" (default configured workspace paths), or custom workspace-relative paths.
+// workspace states ("empty", "violations-detected", "fail-open-caught", "enforce-ready"), modes
+// ("empty", "demo", "reset", "paths"), or custom workspace-relative paths.
 func (s *Server) handlePostWorkspaceConfigure(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req WorkspaceConfigureRequest
@@ -962,76 +891,144 @@ func (s *Server) handlePostWorkspaceConfigure(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	switch mode {
-	case "empty":
-		s.clearUploadSandbox()
-		s.mu.Lock()
-		s.remediatedResources = make(map[string]*model.RemediationSpec)
-		s.patchedHCLByFile = make(map[string]string)
-		s.forcedState = StateEmpty
-		s.mu.Unlock()
-	case "demo", "reset":
-		s.clearUploadSandbox()
-		_, defRel, _ := resolvePathUnderRoot(s.workspaceAbs, s.cfg.PolicyPath)
-		s.mu.Lock()
-		s.remediatedResources = make(map[string]*model.RemediationSpec)
-		s.patchedHCLByFile = make(map[string]string)
-		s.forcedState = ""
-		if defRel != "" {
-			s.activePolicyRel = defRel
-		}
-		s.mu.Unlock()
-	default:
-		// Configure workspace-relative paths under s.workspaceAbs
-		s.clearUploadSandbox()
-		policyRel := s.cfg.PolicyPath
+	stateParam := strings.TrimSpace(req.State)
+	if stateParam != "" {
+		var policyOverride string
 		if strings.TrimSpace(req.PolicyPath) != "" {
 			_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.PolicyPath)
 			if err != nil {
 				s.writeError(w, err)
 				return
 			}
-			policyRel = rel
-		}
-		schemaRel := s.cfg.SchemaPath
-		if strings.TrimSpace(req.SchemaPath) != "" {
-			_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.SchemaPath)
-			if err != nil {
-				s.writeError(w, err)
-				return
-			}
-			schemaRel = rel
-		}
-		corpusRel := s.cfg.CorpusDir
-		if strings.TrimSpace(req.CorpusDir) != "" {
-			_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.CorpusDir)
-			if err != nil {
-				s.writeError(w, err)
-				return
-			}
-			corpusRel = rel
-		}
-		reposRel := s.cfg.ReposDir
-		if strings.TrimSpace(req.ReposDir) != "" {
-			_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.ReposDir)
-			if err != nil {
-				s.writeError(w, err)
-				return
-			}
-			reposRel = rel
+			policyOverride = rel
 		}
 
-		s.mu.Lock()
-		s.customPolicyRel = policyRel
-		s.customSchemaRel = schemaRel
-		s.customCorpusRel = corpusRel
-		s.customReposRel = reposRel
-		s.activePolicyRel = policyRel
-		s.forcedState = ""
-		s.remediatedResources = make(map[string]*model.RemediationSpec)
-		s.patchedHCLByFile = make(map[string]string)
-		s.mu.Unlock()
+		switch stateParam {
+		case StateEmpty:
+			s.clearUploadSandbox()
+			s.mu.Lock()
+			s.remediatedResources = make(map[string]*model.RemediationSpec)
+			s.patchedHCLByFile = make(map[string]string)
+			s.forcedState = StateEmpty
+			s.mu.Unlock()
+		case StateViolationsDetected:
+			s.clearUploadSandbox()
+			_, defRel, defErr := resolvePathUnderRoot(s.workspaceAbs, s.cfg.PolicyPath)
+			s.mu.Lock()
+			s.remediatedResources = make(map[string]*model.RemediationSpec)
+			s.patchedHCLByFile = make(map[string]string)
+			s.forcedState = StateViolationsDetected
+			if policyOverride == "" {
+				if defErr == nil {
+					s.activePolicyRel = defRel
+				}
+			} else {
+				s.activePolicyRel = policyOverride
+			}
+			s.mu.Unlock()
+		case StateFailOpenCaught:
+			s.clearUploadSandbox()
+			brokenCandidate := filepath.ToSlash(filepath.Join(filepath.Dir(s.cfg.PolicyPath), "broken_fail_open.rego"))
+			absBroken, relBroken, brokenErr := resolvePathUnderRoot(s.workspaceAbs, brokenCandidate)
+			s.mu.Lock()
+			s.forcedState = StateFailOpenCaught
+			if policyOverride != "" {
+				s.activePolicyRel = policyOverride
+			} else if brokenErr == nil {
+				if _, statErr := os.Stat(absBroken); statErr == nil {
+					s.activePolicyRel = relBroken
+				}
+			}
+			s.mu.Unlock()
+		case StateEnforceReady:
+			s.clearUploadSandbox()
+			_, defRel, defErr := resolvePathUnderRoot(s.workspaceAbs, s.cfg.PolicyPath)
+			s.mu.Lock()
+			s.forcedState = StateEnforceReady
+			if policyOverride != "" {
+				s.activePolicyRel = policyOverride
+			} else if defErr == nil {
+				s.activePolicyRel = defRel
+			}
+			s.mu.Unlock()
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("unsupported workspace state %q", stateParam),
+			})
+			return
+		}
+	} else {
+		mode := strings.ToLower(strings.TrimSpace(req.Mode))
+		switch mode {
+		case "empty":
+			s.clearUploadSandbox()
+			s.mu.Lock()
+			s.remediatedResources = make(map[string]*model.RemediationSpec)
+			s.patchedHCLByFile = make(map[string]string)
+			s.forcedState = StateEmpty
+			s.mu.Unlock()
+		case "demo", "reset":
+			s.clearUploadSandbox()
+			_, defRel, _ := resolvePathUnderRoot(s.workspaceAbs, s.cfg.PolicyPath)
+			s.mu.Lock()
+			s.remediatedResources = make(map[string]*model.RemediationSpec)
+			s.patchedHCLByFile = make(map[string]string)
+			s.forcedState = ""
+			if defRel != "" {
+				s.activePolicyRel = defRel
+			}
+			s.mu.Unlock()
+		default:
+			// Validate all workspace-relative paths under s.workspaceAbs before mutating state.
+			policyRel := s.cfg.PolicyPath
+			if strings.TrimSpace(req.PolicyPath) != "" {
+				_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.PolicyPath)
+				if err != nil {
+					s.writeError(w, err)
+					return
+				}
+				policyRel = rel
+			}
+			schemaRel := s.cfg.SchemaPath
+			if strings.TrimSpace(req.SchemaPath) != "" {
+				_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.SchemaPath)
+				if err != nil {
+					s.writeError(w, err)
+					return
+				}
+				schemaRel = rel
+			}
+			corpusRel := s.cfg.CorpusDir
+			if strings.TrimSpace(req.CorpusDir) != "" {
+				_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.CorpusDir)
+				if err != nil {
+					s.writeError(w, err)
+					return
+				}
+				corpusRel = rel
+			}
+			reposRel := s.cfg.ReposDir
+			if strings.TrimSpace(req.ReposDir) != "" {
+				_, rel, err := resolvePathUnderRoot(s.workspaceAbs, req.ReposDir)
+				if err != nil {
+					s.writeError(w, err)
+					return
+				}
+				reposRel = rel
+			}
+
+			s.clearUploadSandbox()
+			s.mu.Lock()
+			s.customPolicyRel = policyRel
+			s.customSchemaRel = schemaRel
+			s.customCorpusRel = corpusRel
+			s.customReposRel = reposRel
+			s.activePolicyRel = policyRel
+			s.forcedState = ""
+			s.remediatedResources = make(map[string]*model.RemediationSpec)
+			s.patchedHCLByFile = make(map[string]string)
+			s.mu.Unlock()
+		}
 	}
 
 	wsResp, err := s.buildWorkspaceState(ctx, "", "")
