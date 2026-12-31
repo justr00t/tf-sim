@@ -15,6 +15,13 @@
   let activePatchKey = 'data-azure';
   let activeFilterProvider = 'all';
   let workspaceAllowWrite = false;
+  let activeAvailablePolicies = [];
+  let activeCustomUploaded = false;
+  let activeWorkspaceEmpty = false;
+  let activeDiagnostics = [];
+  let schemaCacheByPath = {};
+  let schemaFetchInFlight = {};
+  let schemaCacheEpoch = 0;
   let policySources = {};
   let lastLoaderTrigger = null;
 
@@ -269,6 +276,10 @@
 
     updateCliPreview(viewName);
 
+    if (viewName === 'verify') {
+      ensureSchemasLoadedForStageB();
+    }
+
     if (opts.focusTarget === 'tab') {
       if (activeTab && typeof activeTab.focus === 'function') {
         activeTab.focus();
@@ -414,6 +425,357 @@
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
+  function invalidateSchemaCache() {
+    schemaCacheByPath = {};
+    schemaFetchInFlight = {};
+    schemaCacheEpoch += 1;
+  }
+
+  function getSchemaDisplayName(schemaPath) {
+    const cleaned = String(schemaPath || '').replace(/\\/g, '/').trim();
+    if (!cleaned) return 'None loaded';
+    const parts = cleaned.split('/');
+    return parts[parts.length - 1] || cleaned;
+  }
+
+  function resolvePolicyRelPath(policyName) {
+    const name = String(policyName || '').trim();
+    if (!name) return activePolicyRelPath || '';
+    if (name.indexOf('/') !== -1) return name;
+    const rel = String(activePolicyRelPath || '').replace(/\\/g, '/').trim();
+    const slashIdx = rel.lastIndexOf('/');
+    if (slashIdx !== -1) {
+      return rel.slice(0, slashIdx + 1) + name;
+    }
+    return activeCustomUploaded ? ('policies/' + name) : name;
+  }
+
+  function isFixtureDiagnostic(d) {
+    return Boolean(d && typeof d.resource_type === 'string' && d.resource_type.indexOf('fixture:') === 0);
+  }
+
+  function jumpToRegoLine(lineNum) {
+    const ln = parseInt(lineNum, 10);
+    if (!ln || ln < 1) return;
+    const code = document.getElementById('rego-code-container');
+    if (!code) return;
+    code.querySelectorAll('.code-line.line-jump-highlight').forEach(function (el) {
+      el.classList.remove('line-jump-highlight');
+    });
+    const targetLine = document.getElementById('rego-line-' + ln) || code.querySelector('.code-line[data-line="' + ln + '"]');
+    if (targetLine) {
+      targetLine.classList.add('line-jump-highlight');
+      if (typeof targetLine.scrollIntoView === 'function') {
+        targetLine.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }
+
+  function bindDiagnosticJumpHandlers(banner) {
+    if (!banner) return;
+    banner.querySelectorAll('[data-jump-line]').forEach(function (el) {
+      el.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        jumpToRegoLine(el.getAttribute('data-jump-line'));
+      });
+    });
+  }
+
+  function flattenResourceSchemaPaths(resSchema, prefix) {
+    const entries = [];
+    if (!resSchema || typeof resSchema !== 'object') return entries;
+
+    const attrs = resSchema.attributes && typeof resSchema.attributes === 'object' ? resSchema.attributes : {};
+    Object.keys(attrs).sort().forEach(function (attrKey) {
+      const def = attrs[attrKey] || {};
+      const attrName = def.name || attrKey;
+      const fullPath = prefix ? (prefix + '.' + attrName) : attrName;
+      entries.push({
+        path: fullPath,
+        type: def.type || 'any'
+      });
+    });
+
+    const blocks = resSchema.nested_blocks && typeof resSchema.nested_blocks === 'object' ? resSchema.nested_blocks : {};
+    Object.keys(blocks).sort().forEach(function (blockKey) {
+      const nested = blocks[blockKey];
+      const blockPath = prefix ? (prefix + '.' + blockKey) : blockKey;
+      const nestedEntries = flattenResourceSchemaPaths(nested, blockPath);
+      if (nestedEntries.length > 0) {
+        nestedEntries.forEach(function (item) { entries.push(item); });
+      } else {
+        entries.push({ path: blockPath, type: 'block' });
+      }
+    });
+
+    return entries;
+  }
+
+  function renderFixtureAssertions(diagnostics) {
+    const metaEl = document.getElementById('fixture-assertions-meta');
+    if (!metaEl) return;
+
+    const fixtureDiags = Array.isArray(diagnostics) ? diagnostics.filter(isFixtureDiagnostic) : [];
+    if (fixtureDiags.length > 0) {
+      metaEl.innerHTML = fixtureDiags.map(function (d) {
+        const kind = escapeHtml(d.resource_type || 'fixture');
+        const path = escapeHtml(d.invalid_path || d.attribute_path || '');
+        const msg = escapeHtml(d.message || 'Fixture assertion failed.');
+        return '<div class="fixture-diag-item">&#10007; <code>' + kind + '</code>' +
+          (path ? (' <code>' + path + '</code>') : '') +
+          ' &mdash; ' + msg + '</div>';
+      }).join('');
+      return;
+    }
+
+    if (activeWorkspaceEmpty) {
+      metaEl.textContent = 'No workspace loaded. Configure CLI fixture assertions with --pass-fixtures or --fail-fixtures.';
+      return;
+    }
+
+    metaEl.innerHTML = 'No CLI fixture assertions are configured for this workspace. Use <code>tf-sim verify --pass-fixtures / --fail-fixtures</code> to run fixture assertions.';
+  }
+
+  function updateSchemaSubtitleAndHeading(schemaCount) {
+    const subtitleEl = document.getElementById('verify-subtitle-schema');
+    const headingEl = document.getElementById('schema-pane-heading');
+    const badgeEl = document.getElementById('schema-count-badge');
+    const displayName = activeWorkspaceEmpty ? 'None loaded' : getSchemaDisplayName(activeSchemaPath);
+
+    if (subtitleEl) {
+      subtitleEl.textContent = activeWorkspaceEmpty ? 'provider schema' : (activeSchemaPath || displayName);
+    }
+    if (headingEl) {
+      headingEl.textContent = activeWorkspaceEmpty ? 'Provider Schema Tree' : ('Provider Schema Tree · ' + displayName);
+    }
+    if (badgeEl && typeof schemaCount === 'number') {
+      badgeEl.textContent = schemaCount + ' Resource Schema' + (schemaCount === 1 ? '' : 's') + ' Loaded';
+    }
+  }
+
+  function renderSchemaExplorer(schemas, diagnostics, options) {
+    const opts = options || {};
+    const listEl = document.getElementById('schema-tree-list');
+    const badgeEl = document.getElementById('schema-count-badge');
+    if (!listEl) return;
+
+    if (opts.loading) {
+      updateSchemaSubtitleAndHeading();
+      if (badgeEl) badgeEl.textContent = 'Loading Schemas...';
+      listEl.innerHTML = '<li class="schema-item"><div class="provider-meta">Loading provider schemas from workspace...</div></li>';
+      return;
+    }
+
+    if (opts.error) {
+      updateSchemaSubtitleAndHeading(0);
+      listEl.innerHTML = '<li class="schema-item schema-item-error"><div class="provider-meta">' + escapeHtml(opts.error) + '</div></li>';
+      return;
+    }
+
+    if (activeWorkspaceEmpty || !schemas || typeof schemas !== 'object') {
+      updateSchemaSubtitleAndHeading(0);
+      listEl.innerHTML = '<li class="schema-item"><div class="provider-meta">No provider schemas loaded. Upload a Terraform provider schema JSON or load the sample corpus.</div></li>';
+      return;
+    }
+
+    const resourceTypes = Object.keys(schemas).sort();
+    updateSchemaSubtitleAndHeading(resourceTypes.length);
+
+    const diagsByResource = {};
+    (Array.isArray(diagnostics) ? diagnostics : []).forEach(function (d) {
+      if (!d || isFixtureDiagnostic(d)) return;
+      const rt = d.resource_type || '';
+      if (!rt) return;
+      if (!diagsByResource[rt]) diagsByResource[rt] = [];
+      diagsByResource[rt].push(d);
+    });
+
+    if (resourceTypes.length === 0) {
+      listEl.innerHTML = '<li class="schema-item"><div class="provider-meta">Provider schema file contains 0 resource schemas.</div></li>';
+      return;
+    }
+
+    const itemsHtml = resourceTypes.map(function (resType) {
+      const resSchema = schemas[resType];
+      const flatAttrs = flattenResourceSchemaPaths(resSchema, '');
+      const matchingDiags = diagsByResource[resType] || [];
+
+      const validHtml = flatAttrs.map(function (entry) {
+        return '<li class="schema-attr-valid">&#10003; <code>' + escapeHtml(entry.path) + '</code> : <code>' + escapeHtml(entry.type) + '</code></li>';
+      }).join('');
+
+      const invalidHtml = matchingDiags.map(function (d) {
+        const invalidPath = d.invalid_path || d.attribute_path || '';
+        const lineSuffix = d.line ? (' (Line ' + escapeHtml(d.line) + ')') : '';
+        return '<li class="schema-attr-invalid">&#10007; <code>' + escapeHtml(invalidPath || 'unknown') + '</code> : <strong>UNDEFINED' + lineSuffix + '</strong></li>';
+      }).join('');
+
+      const attrCountLabel = flatAttrs.length + ' attr' + (flatAttrs.length === 1 ? '' : 's');
+      return (
+        '<li class="schema-item' + (matchingDiags.length > 0 ? ' schema-item-error' : '') + '">' +
+          '<strong>' + escapeHtml(resType) + '</strong> <span class="code-inline">' + escapeHtml(attrCountLabel) + '</span>' +
+          '<ul class="schema-attr-list">' + validHtml + invalidHtml + '</ul>' +
+        '</li>'
+      );
+    });
+
+    Object.keys(diagsByResource).sort().forEach(function (rt) {
+      if (Object.prototype.hasOwnProperty.call(schemas, rt)) return;
+      const unmatchedHtml = diagsByResource[rt].map(function (d) {
+        const invalidPath = d.invalid_path || d.attribute_path || '';
+        const lineSuffix = d.line ? (' (Line ' + escapeHtml(d.line) + ')') : '';
+        return '<li class="schema-attr-invalid">&#10007; <code>' + escapeHtml(invalidPath || rt) + '</code> : <strong>UNDEFINED' + lineSuffix + '</strong></li>';
+      }).join('');
+      itemsHtml.push(
+        '<li class="schema-item schema-item-error">' +
+          '<strong>' + escapeHtml(rt) + '</strong> <span class="code-inline">not in schema</span>' +
+          '<ul class="schema-attr-list">' + unmatchedHtml + '</ul>' +
+        '</li>'
+      );
+    });
+
+    listEl.innerHTML = itemsHtml.join('');
+  }
+
+  async function ensureSchemasLoadedForStageB() {
+    if (activeWorkspaceEmpty || !activeSchemaPath) {
+      renderSchemaExplorer(null, activeDiagnostics);
+      return;
+    }
+
+    const cacheKey = activeSchemaPath;
+    if (Object.prototype.hasOwnProperty.call(schemaCacheByPath, cacheKey)) {
+      renderSchemaExplorer(schemaCacheByPath[cacheKey], activeDiagnostics);
+      return;
+    }
+
+    if (schemaFetchInFlight[cacheKey]) {
+      return schemaFetchInFlight[cacheKey];
+    }
+
+    const fetchEpoch = schemaCacheEpoch;
+    renderSchemaExplorer(null, activeDiagnostics, { loading: true });
+
+    const reqPromise = (async function () {
+      try {
+        const res = await fetch('/api/workspace?include_schemas=true');
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status);
+        }
+        const wsData = await res.json();
+        const loadedSchemas = (wsData && wsData.schemas && typeof wsData.schemas === 'object') ? wsData.schemas : {};
+        const resolvedPath = (wsData && wsData.schema_path) ? wsData.schema_path : cacheKey;
+        if (fetchEpoch === schemaCacheEpoch) {
+          schemaCacheByPath[cacheKey] = loadedSchemas;
+          schemaCacheByPath[resolvedPath] = loadedSchemas;
+          if (activeSchemaPath === cacheKey || activeSchemaPath === resolvedPath) {
+            renderSchemaExplorer(loadedSchemas, activeDiagnostics);
+          }
+        }
+      } catch (err) {
+        if (fetchEpoch === schemaCacheEpoch && activeSchemaPath === cacheKey) {
+          renderSchemaExplorer(null, activeDiagnostics, {
+            error: 'Failed to load provider schemas (' + (err && err.message ? err.message : 'network error') + ').'
+          });
+        }
+      } finally {
+        delete schemaFetchInFlight[cacheKey];
+      }
+    })();
+
+    schemaFetchInFlight[cacheKey] = reqPromise;
+    return reqPromise;
+  }
+
+  function renderPolicyPicker(availablePolicies, activeName, isEmpty) {
+    const picker = document.getElementById('verify-policy-picker');
+    if (!picker) return;
+
+    const policies = Array.isArray(availablePolicies) ? availablePolicies.filter(Boolean) : [];
+    if (isEmpty || policies.length === 0) {
+      picker.innerHTML = '<span class="code-inline">No policies loaded</span>';
+      return;
+    }
+
+    picker.innerHTML = policies.map(function (polName) {
+      const isSelected = polName === activeName;
+      return (
+        '<button type="button" class="deep-link-btn" data-select-policy="' + escapeHtml(polName) + '" aria-pressed="' + (isSelected ? 'true' : 'false') + '">' +
+          escapeHtml(polName) +
+        '</button>'
+      );
+    }).join('');
+
+    picker.querySelectorAll('[data-select-policy]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        selectAndVerifyPolicy(btn.getAttribute('data-select-policy'));
+      });
+    });
+  }
+
+  async function selectAndVerifyPolicy(policyName) {
+    if (!policyName || activeWorkspaceEmpty) return;
+    const targetRelPath = resolvePolicyRelPath(policyName);
+    const activeBtn = document.querySelector('#verify-policy-picker [data-select-policy="' + CSS.escape(policyName) + '"]');
+    if (activeBtn) activeBtn.setAttribute('aria-busy', 'true');
+
+    try {
+      if (activeCustomUploaded) {
+        const res = await fetch('/api/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            policy_path: targetRelPath,
+            schema_path: activeSchemaPath
+          })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.active_policy) activePolicyRelPath = data.active_policy;
+          if (data.active_policy_name) activePolicyFile = data.active_policy_name;
+          activeDiagnostics = Array.isArray(data.diagnostics) ? data.diagnostics : [];
+          if (data.raw_policy_source !== undefined && activePolicyFile) {
+            policySources[activePolicyFile] = data.raw_policy_source;
+          }
+          const polPill = document.getElementById('active-policy-pill');
+          if (polPill) polPill.textContent = activePolicyFile;
+          renderPolicyPicker(activeAvailablePolicies, activePolicyFile, false);
+          renderPolicySourceLines(activePolicyFile, data.raw_policy_source || policySources[activePolicyFile] || '', activeDiagnostics);
+          renderFixtureAssertions(activeDiagnostics);
+          if (Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
+            renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], activeDiagnostics);
+          } else if (root.getAttribute('data-view') === 'verify') {
+            ensureSchemasLoadedForStageB();
+          }
+          updateCliPreview(root.getAttribute('data-view') || 'verify');
+          return;
+        }
+      } else {
+        const res = await fetch('/api/workspace/configure', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'paths',
+            policy_path: targetRelPath,
+            schema_path: activeSchemaPath,
+            corpus_dir: activeCorpusDir,
+            repos_dir: activeReposDir
+          })
+        });
+        if (res.ok) {
+          const ws = await res.json();
+          renderFullWorkspaceFromAPI(ws);
+          return;
+        }
+      }
+      announceStatus('Failed to load policy ' + policyName + '.', 'assertive');
+    } catch (_err) {
+      announceStatus('Network error while loading policy ' + policyName + '.', 'assertive');
+    } finally {
+      if (activeBtn) activeBtn.removeAttribute('aria-busy');
+    }
+  }
+
   function renderPolicySourceLines(policyFile, sourceText, diagnostics, options) {
     const isBroken = (diagnostics && diagnostics.length > 0) || policyFile === 'broken_fail_open.rego';
     const shouldAnnounce = !options || options.announce !== false;
@@ -437,27 +799,30 @@
 
     if (diagnostics && diagnostics.length > 0) {
       const firstDiag = diagnostics[0];
-      const lineNum = (firstDiag && firstDiag.line) || 14;
-      const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || 'https_only_enabled';
-      const resType = (firstDiag && firstDiag.resource_type) || 'azurerm_storage_account';
+      const lineNum = (firstDiag && firstDiag.line) || 1;
+      const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || '';
+      const resType = (firstDiag && firstDiag.resource_type) || '';
       if (banner) {
         banner.hidden = false;
         const countLabel = diagnostics.length + ' schema error' + (diagnostics.length === 1 ? '' : 's');
         const listItems = diagnostics.map(function (d, idx) {
           const diagId = 'diag-item-' + (idx + 1);
-          const lineLabel = d && d.line ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
-          const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
-          const resType = (d && d.resource_type) || '';
+          const hasLine = Boolean(d && d.line);
+          const lineLabel = hasLine ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
+          const itemAttrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+          const itemResType = (d && d.resource_type) || '';
           const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
-          let detailHtml = '<strong>' + lineLabel + '</strong>';
-          if (attrPath) {
-            detailHtml += ': <code>' + escapeHtml(attrPath) + '</code>';
+          let detailHtml = hasLine
+            ? '<button type="button" class="diagnostic-jump-btn" data-jump-line="' + escapeHtml(d.line) + '">' + lineLabel + '</button>'
+            : '<strong>' + lineLabel + '</strong>';
+          if (itemAttrPath) {
+            detailHtml += ': <code>' + escapeHtml(itemAttrPath) + '</code>';
           }
-          if (resType) {
-            detailHtml += ' on <code>' + escapeHtml(resType) + '</code>';
+          if (itemResType) {
+            detailHtml += ' on <code>' + escapeHtml(itemResType) + '</code>';
           }
           detailHtml += ' &mdash; ' + escapeHtml(msg);
-          return '<li id="' + diagId + '" class="diagnostic-item">' + detailHtml + '</li>';
+          return '<li id="' + diagId + '" class="diagnostic-item"' + (hasLine ? (' data-jump-line="' + escapeHtml(d.line) + '"') : '') + '>' + detailHtml + '</li>';
         }).join('');
         banner.innerHTML =
           '<div class="diagnostic-banner-heading">' +
@@ -468,6 +833,7 @@
             '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
           '</div>' +
           '<ul class="diagnostic-list">' + listItems + '</ul>';
+        bindDiagnosticJumpHandlers(banner);
       }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
@@ -483,11 +849,8 @@
             policyFile +
             ' at line ' +
             lineNum +
-            ' (' +
-            attrPath +
-            ' on ' +
-            resType +
-            ').',
+            (attrPath ? (' (' + attrPath + (resType ? (' on ' + resType) : '') + ')') : '') +
+            '.',
           'assertive'
         );
       }
@@ -501,9 +864,10 @@
             '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
           '</div>' +
           '<ul class="diagnostic-list">' +
-            '<li id="diag-item-1" class="diagnostic-item"><strong>Line 14</strong>: <code>https_only_enabled</code> on <code>azurerm_storage_account</code> &mdash; Attribute does not exist in provider schema.</li>' +
-            '<li id="diag-item-2" class="diagnostic-item"><strong>Line 30</strong>: <code>invalid_encrypt</code> on <code>aws_s3_bucket</code> &mdash; Attribute does not exist in provider schema.</li>' +
+            '<li id="diag-item-1" class="diagnostic-item" data-jump-line="14"><button type="button" class="diagnostic-jump-btn" data-jump-line="14">Line 14</button>: <code>https_only_enabled</code> on <code>azurerm_storage_account</code> &mdash; Attribute does not exist in provider schema.</li>' +
+            '<li id="diag-item-2" class="diagnostic-item" data-jump-line="30"><button type="button" class="diagnostic-jump-btn" data-jump-line="30">Line 30</button>: <code>invalid_encrypt</code> on <code>aws_s3_bucket</code> &mdash; Attribute does not exist in provider schema.</li>' +
           '</ul>';
+        bindDiagnosticJumpHandlers(banner);
       }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
@@ -546,10 +910,10 @@
         if (lineDiags && lineDiags.length > 0) {
           const summaryParts = lineDiags.map(function (entry) {
             const d = entry.diag;
-            const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
-            const resType = (d && d.resource_type) ? (' on ' + d.resource_type) : '';
+            const itemAttrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+            const itemResType = (d && d.resource_type) ? (' on ' + d.resource_type) : '';
             const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
-            return (attrPath ? (attrPath + resType + ': ') : '') + msg;
+            return (itemAttrPath ? (itemAttrPath + itemResType + ': ') : '') + msg;
           });
           const srText = 'Error on line ' + ln + ': ' + summaryParts.join('; ') + ' ';
           const targetId = lineDiags[0].diagId;
@@ -558,9 +922,9 @@
               '<span aria-hidden="true">[ERR]</span>' +
               '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
             '</a>';
-          return '<div class="code-line line-error"><span class="code-ln">' + ln + '</span><span class="code-src">' + markerHtml + escapeHtml(lineText) + '</span></div>';
+          return '<div id="rego-line-' + ln + '" data-line="' + ln + '" class="code-line line-error"><span class="code-ln">' + ln + '</span><span class="code-src">' + markerHtml + escapeHtml(lineText) + '</span></div>';
         }
-        return '<div class="code-line"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
+        return '<div id="rego-line-' + ln + '" data-line="' + ln + '" class="code-line"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
       }).join('');
       return;
     }
@@ -592,9 +956,9 @@
               '<span aria-hidden="true">[ERR]</span>' +
               '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
             '</a>';
-          return '<div class="code-line line-error"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + markerHtml + escapeHtml(l[1]) + '</span></div>';
+          return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line line-error"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + markerHtml + escapeHtml(l[1]) + '</span></div>';
         }
-        return '<div class="code-line"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     } else {
       code.innerHTML = [
@@ -608,7 +972,7 @@
         ['48', '  violation := {"rule_id": "AZURE-STORAGE-HTTPS-001", "severity": "HIGH"}', ''],
         ['61', '}', '']
       ].map(function (l) {
-        return '<div class="code-line ' + l[2] + '"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line ' + l[2] + '"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     }
   }
@@ -914,7 +1278,7 @@
 
     if (stateName === 'fail-open-caught') {
       const firstLine = (diags[0] && diags[0].line) ? diags[0].line : 14;
-      const firstAttr = (diags[0] && diags[0].attribute_path) ? diags[0].attribute_path : 'https_only_enabled';
+      const firstAttr = (diags[0] && (diags[0].invalid_path || diags[0].attribute_path)) ? (diags[0].invalid_path || diags[0].attribute_path) : 'https_only_enabled';
       if (stamp) {
         stamp.className = 'badge-stamp stamp-blocked';
         stamp.textContent = '[FAIL-OPEN CAUGHT] SCHEMA TYPO AT LINE ' + firstLine;
@@ -986,6 +1350,7 @@
 
   function renderFullWorkspaceFromAPI(ws) {
     if (!ws) return;
+    const prevCustomUploaded = activeCustomUploaded;
     const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
     const stateName = isEmpty ? 'empty' : (ws.state || 'violations-detected');
 
@@ -999,12 +1364,23 @@
       b.setAttribute('aria-pressed', b.getAttribute('data-set-state') === stateName ? 'true' : 'false');
     });
 
-    if (ws.active_policy) activePolicyRelPath = ws.active_policy;
-    if (ws.active_policy_name) activePolicyFile = ws.active_policy_name;
+    activeWorkspaceEmpty = isEmpty;
+    activeCustomUploaded = Boolean(ws.custom_uploaded);
+    if (isEmpty || prevCustomUploaded !== activeCustomUploaded) {
+      invalidateSchemaCache();
+    }
+
+    if (ws.active_policy !== undefined) activePolicyRelPath = ws.active_policy;
+    if (ws.active_policy_name !== undefined) activePolicyFile = ws.active_policy_name;
     if (ws.corpus_dir !== undefined) activeCorpusDir = ws.corpus_dir;
     if (ws.schema_path !== undefined) activeSchemaPath = ws.schema_path;
     if (ws.repos_dir !== undefined) activeReposDir = ws.repos_dir;
     if (ws.allow_write !== undefined) workspaceAllowWrite = Boolean(ws.allow_write);
+    if (Array.isArray(ws.available_policies)) {
+      activeAvailablePolicies = ws.available_policies.slice();
+    } else if (isEmpty) {
+      activeAvailablePolicies = [];
+    }
 
     if (ws.raw_policy_source && activePolicyFile) {
       policySources[activePolicyFile] = ws.raw_policy_source;
@@ -1016,6 +1392,7 @@
     const totalRes = bt.total_resources || 0;
     const totalViolations = bt.total_violations || 0;
     const diags = (ws.verification && ws.verification.diagnostics) ? ws.verification.diagnostics : [];
+    activeDiagnostics = diags;
     const patches = Array.isArray(ws.patches) ? ws.patches : [];
     liveSkipped = (!isEmpty && Array.isArray(ws.skipped)) ? ws.skipped : [];
     const rows = Array.isArray(ws.snapshot_rows) ? ws.snapshot_rows : [];
@@ -1064,12 +1441,28 @@
     updateProviderFilterCountsAndStrip(rows, stateName, isEmpty);
     renderSnapshotRowsTable(rows, stateName, isEmpty);
 
-    // Update Stage B Policy Source
+    // Update Stage B Policy Picker, Policy Source, Schema Explorer & Fixture Assertions
+    renderPolicyPicker(activeAvailablePolicies, activePolicyFile, isEmpty);
     renderPolicySourceLines(
       isEmpty ? 'No policy loaded' : activePolicyFile,
       isEmpty ? '' : (ws.raw_policy_source || policySources[activePolicyFile] || null),
       diags
     );
+    renderFixtureAssertions(diags);
+
+    if (!isEmpty && ws.schemas && typeof ws.schemas === 'object' && Object.keys(ws.schemas).length > 0 && activeSchemaPath) {
+      schemaCacheByPath[activeSchemaPath] = ws.schemas;
+    }
+
+    if (root.getAttribute('data-view') === 'verify') {
+      ensureSchemasLoadedForStageB();
+    } else if (isEmpty) {
+      renderSchemaExplorer(null, diags);
+    } else if (activeSchemaPath && Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
+      renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], diags);
+    } else {
+      updateSchemaSubtitleAndHeading();
+    }
 
     // Map each patch_key (and repo_name) to its workspace-relative plan source_path
     patchPlanPaths = {};
@@ -1281,19 +1674,6 @@
   bindDynamicTableActions();
   bindPatchSelectButtons();
 
-  // Select policy buttons in Stage B
-  document.querySelectorAll('[data-select-policy]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      const pol = btn.getAttribute('data-select-policy');
-      activePolicyFile = pol;
-      if (pol === 'broken_fail_open.rego') {
-        syncFromServerState('fail-open-caught');
-      } else {
-        syncFromServerState('violations-detected');
-      }
-    });
-  });
-
   // Provider filter buttons in Stage A
   filterBtns.forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -1410,7 +1790,7 @@
             plan_files: planFiles,
             policy_file: policyFile,
             schema_file: schemaFile,
-            use_builtin_schema: builtinSchemaChk ? builtinSchemaChk.checked : true,
+            use_builtin_schema: schemaFile ? false : (builtinSchemaChk ? builtinSchemaChk.checked : true),
             tf_files: tfFiles
           })
         });
@@ -1429,6 +1809,7 @@
           statusEl.textContent = successMsg;
         }
         announceStatus(successMsg, 'polite');
+        invalidateSchemaCache();
         renderFullWorkspaceFromAPI(data);
         setLoaderDrawerOpen(false);
       } catch (err) {
@@ -1495,6 +1876,7 @@
           pathStatusEl.textContent = 'Workspace paths loaded.';
         }
         announceStatus('Workspace paths loaded. ' + getVerdictAnnouncement(payload), 'polite');
+        invalidateSchemaCache();
         renderFullWorkspaceFromAPI(payload);
         setLoaderDrawerOpen(false);
       } catch (err) {
@@ -1512,6 +1894,7 @@
   const loadDemoBtn = document.getElementById('btn-load-demo-corpus');
   if (loadDemoBtn) {
     loadDemoBtn.addEventListener('click', async function () {
+      invalidateSchemaCache();
       await syncFromServerState('violations-detected');
       setLoaderDrawerOpen(false);
     });
@@ -1520,6 +1903,7 @@
   const clearWorkspaceBtn = document.getElementById('btn-clear-workspace');
   if (clearWorkspaceBtn) {
     clearWorkspaceBtn.addEventListener('click', async function () {
+      invalidateSchemaCache();
       await syncFromServerState('empty');
       setLoaderDrawerOpen(false);
     });
@@ -1564,6 +1948,11 @@
         if (res.ok) {
           const data = await res.json();
           const diags = data.diagnostics || [];
+          activeDiagnostics = diags;
+          renderFixtureAssertions(diags);
+          if (activeSchemaPath && Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
+            renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], diags);
+          }
           if (diags.length > 0) {
             renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
             applyDomState('fail-open-caught', { diagCount: diags.length, diagnostics: diags });
@@ -1617,7 +2006,7 @@
     resetEditorBtn.addEventListener('click', function () {
       const orig = policySources[activePolicyFile] || '';
       liveTextarea.value = orig;
-      syncFromServerState(activePolicyFile === 'broken_fail_open.rego' ? 'fail-open-caught' : 'violations-detected');
+      selectAndVerifyPolicy(activePolicyFile);
     });
   }
 
