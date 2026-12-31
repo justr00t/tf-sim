@@ -143,7 +143,16 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		}
 
 		body := rec.Body.String()
-		for _, want := range []string{"tf-sim", "styles.css", "app.js", "STAGE A", "STAGE B", "STAGE C"} {
+		for _, want := range []string{
+			"tf-sim",
+			"styles.css",
+			"app.js",
+			"STAGE A",
+			"STAGE B",
+			"STAGE C",
+			`class="tactile-btn" id="btn-close-loader"`,
+			`id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap"`,
+		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
 			}
@@ -172,6 +181,10 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			"IBM Plex Mono",
 			"3px 3px 0 var(--text)",
 			"tabular-nums",
+			"min-height: 24px",
+			"min-width: 24px",
+			`button.state-pill[aria-expanded="true"]`,
+			`button.deep-link-btn[aria-expanded="true"]`,
 		} {
 			if !strings.Contains(css, want) {
 				t.Errorf("expected styles.css to contain %q", want)
