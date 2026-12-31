@@ -258,10 +258,7 @@ func formatVerificationSARIF(res *model.VerificationResult) (string, error) {
 			uri = "policy.rego"
 		}
 
-		line := d.Line
-		if line < 1 {
-			line = 1
-		}
+		line := max(d.Line, 1)
 
 		loc := sarifLocation{
 			PhysicalLocation: &sarifPhysicalLocation{

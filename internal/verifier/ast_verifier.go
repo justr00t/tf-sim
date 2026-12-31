@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -332,10 +333,8 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 	var diags []model.SchemaDiagnostic
 
 	addVarType := func(varName, resType string) {
-		for _, existing := range varTypeList[varName] {
-			if existing == resType {
-				return
-			}
+		if slices.Contains(varTypeList[varName], resType) {
+			return
 		}
 		varTypeList[varName] = append(varTypeList[varName], resType)
 	}
@@ -427,9 +426,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 		for _, existing := range bindingSets {
 			for _, rt := range types {
 				clone := make(map[string]string, len(existing)+2)
-				for k, v := range existing {
-					clone[k] = v
-				}
+				maps.Copy(clone, existing)
 				clone[varName] = rt
 				if varName == "input" || strings.HasPrefix(varName, "input.") {
 					clone["input"] = rt
@@ -697,9 +694,7 @@ func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.Pro
 	varBindings := make(map[string]intermediateBinding)
 
 	localVarTypes := make(map[string]string, len(varTypes)+1)
-	for k, v := range varTypes {
-		localVarTypes[k] = v
-	}
+	maps.Copy(localVarTypes, varTypes)
 
 	// In single-resource rules, if only one resource type is known, bind "input" as well.
 	if len(localVarTypes) == 1 {

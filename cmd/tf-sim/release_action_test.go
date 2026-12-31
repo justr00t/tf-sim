@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -126,7 +127,7 @@ func parseGitHubOutput(t *testing.T, path string) map[string]string {
 		t.Fatalf("read GITHUB_OUTPUT %s: %v", path, err)
 	}
 	out := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimRight(line, "\r")
 		if line == "" {
 			continue
@@ -1312,13 +1313,7 @@ process.exit(0);
 					if len(args) == 0 {
 						continue
 					}
-					hasFlag := false
-					for _, a := range args {
-						if a == "--include-no-op" {
-							hasFlag = true
-							break
-						}
-					}
+					hasFlag := slices.Contains(args, "--include-no-op")
 					switch args[0] {
 					case "eval":
 						evalCalls++
@@ -1475,7 +1470,7 @@ process.exit(0);
 					t.Fatalf("read invocation log: %v", err)
 				}
 				remCalls := 0
-				for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
+				for line := range strings.SplitSeq(strings.TrimSpace(string(logBytes)), "\n") {
 					var args []string
 					if err := json.Unmarshal([]byte(line), &args); err != nil {
 						t.Fatalf("unmarshal logged args %q: %v", line, err)
@@ -1881,11 +1876,11 @@ func TestActionCommentPRModes(t *testing.T) {
 	}
 
 	cases := []struct {
-		name               string
-		extraEnv           []string
-		wantHasComment     string
-		wantUpdateOnly     string
-		wantViolations     string
+		name           string
+		extraEnv       []string
+		wantHasComment string
+		wantUpdateOnly string
+		wantViolations string
 	}{
 		{
 			name: "Always_Clean",

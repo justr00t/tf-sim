@@ -342,7 +342,6 @@ func TestE2E_ClosedLoopLifecycle(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run("Cloud_"+tc.cloudProvider, func(t *testing.T) {
 			planPath := resolveTestdataPath(t, "plans", tc.planFileName)
 			srcRepoDir := resolveTestdataPath(t, "repos", tc.repoSubDir)

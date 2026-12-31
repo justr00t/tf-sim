@@ -31,7 +31,7 @@ func TestRunBacktestContents_StarterPackMultiCloudDeterministic(t *testing.T) {
 	}
 
 	var firstJSON []byte
-	for run := 0; run < 5; run++ {
+	for run := range 5 {
 		report, err := runner.RunBacktestContents(ctx, policies, snapshots)
 		if err != nil {
 			t.Fatalf("run %d RunBacktestContents failed: %v", run, err)

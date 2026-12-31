@@ -11,7 +11,7 @@ import (
 
 func buildBenchmarkSnapshot(snapshotID, repoName string, resourceCount int) *model.PlanSnapshot {
 	changes := make([]model.ResourceChange, 0, resourceCount)
-	for i := 0; i < resourceCount; i++ {
+	for i := range resourceCount {
 		switch i % 40 {
 		case 0:
 			// Violates aws-ebs-encrypt (1)

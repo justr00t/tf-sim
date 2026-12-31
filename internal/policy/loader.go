@@ -150,7 +150,7 @@ func LoadPolicies(paths []string, packs []string) ([]model.PolicyContent, error)
 func resolvePackNames(rawPacks []string) ([]string, error) {
 	packSet := make(map[string]bool)
 	for _, entry := range rawPacks {
-		for _, part := range strings.Split(entry, ",") {
+		for part := range strings.SplitSeq(entry, ",") {
 			name := strings.ToLower(strings.TrimSpace(part))
 			if name == "" {
 				continue

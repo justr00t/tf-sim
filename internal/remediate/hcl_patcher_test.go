@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/justr00t/tf-sim/internal/model"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
+	"github.com/justr00t/tf-sim/internal/model"
 )
 
 // TestGeneratePatches_MultiCloudFixtures verifies surgical HCL AST remediation across AWS, Azure, and GCP fixtures.
@@ -2997,7 +2997,7 @@ func TestComputeMyersEdits_EdgeCasesAndLargeFiles(t *testing.T) {
 		const totalLines = 3000 // 3000 * 3000 = 9,000,000 > former maxLCSCells (4,000,000)
 		oldLines := make([]string, totalLines)
 		newLines := make([]string, totalLines)
-		for i := 0; i < totalLines; i++ {
+		for i := range totalLines {
 			line := fmt.Sprintf("line_%04d = \"value_%04d\"", i+1, i+1)
 			oldLines[i] = line
 			newLines[i] = line
@@ -3068,7 +3068,7 @@ func TestGenerateRemediationReport_DeferredFormatAndDiffConsistency(t *testing.T
 	t.Run("MultipleViolationsSameFile_ConsistentPatchesAndGitApply", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		var sb strings.Builder
-		for i := 0; i < 6; i++ {
+		for i := range 6 {
 			fmt.Fprintf(&sb, "resource \"azurerm_storage_account\" \"acct_%d\" {\n", i)
 			fmt.Fprintf(&sb, "  name                       = \"storageacct%d\"\n", i)
 			fmt.Fprintf(&sb, "  https_traffic_only_enabled = false\n")
@@ -3081,7 +3081,7 @@ func TestGenerateRemediationReport_DeferredFormatAndDiffConsistency(t *testing.T
 		}
 
 		var violations []model.PolicyViolation
-		for i := 0; i < 6; i++ {
+		for i := range 6 {
 			violations = append(violations, model.PolicyViolation{
 				RuleID:          "AZURE-STORAGE-HTTPS-001",
 				Severity:        "HIGH",
@@ -3189,7 +3189,7 @@ func BenchmarkGenerateRemediationReport_LargeFile(b *testing.B) {
 	tmpDir := b.TempDir()
 
 	var sb strings.Builder
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		fmt.Fprintf(&sb, "resource \"aws_s3_bucket\" \"bucket_%03d\" {\n", i)
 		fmt.Fprintf(&sb, "  bucket        = \"company-workload-bucket-%03d\"\n", i)
 		fmt.Fprintf(&sb, "  force_destroy = false\n")
