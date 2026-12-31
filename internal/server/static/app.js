@@ -1082,17 +1082,17 @@
       }).join('');
     } else {
       code.innerHTML = [
-        ['1', 'package tfsim', ''],
-        ['3', 'import rego.v1', ''],
-        ['42', '# Azure Storage Account: Require HTTPS traffic only enabled', ''],
-        ['43', 'deny contains violation if {', ''],
-        ['44', '  some rc in input.resource_changes', ''],
-        ['45', '  rc.type == "azurerm_storage_account"', ''],
-        ['47', '  rc.change.after.https_traffic_only_enabled == false', ''],
-        ['48', '  violation := {"rule_id": "AZURE-STORAGE-HTTPS-001", "severity": "HIGH"}', ''],
-        ['61', '}', '']
+        ['1', 'package tfsim'],
+        ['3', 'import rego.v1'],
+        ['42', '# Azure Storage Account: Require HTTPS traffic only enabled'],
+        ['43', 'deny contains violation if {'],
+        ['44', '  some rc in input.resource_changes'],
+        ['45', '  rc.type == "azurerm_storage_account"'],
+        ['47', '  rc.change.after.https_traffic_only_enabled == false'],
+        ['48', '  violation := {"rule_id": "AZURE-STORAGE-HTTPS-001", "severity": "HIGH"}'],
+        ['61', '}']
       ].map(function (l) {
-        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line ' + l[2] + '"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     }
   }
@@ -1820,8 +1820,6 @@
     const mode = trigger.getAttribute('data-open-loader');
     if (mode === 'open') {
       setLoaderDrawerOpen(true, trigger);
-    } else if (mode === 'close') {
-      setLoaderDrawerOpen(false);
     } else {
       setLoaderDrawerOpen(undefined, trigger);
     }

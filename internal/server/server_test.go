@@ -499,7 +499,7 @@ func TestServer_AccessibilityLiveAnnouncersAndFieldErrors(t *testing.T) {
 		for _, want := range []string{
 			".sr-only",
 			`[aria-invalid="true"]`,
-			"#cfg-paths-status-msg.status-msg-error",
+			".status-msg.status-msg-error",
 			"var(--error-3)",
 			"var(--error-9)",
 			"var(--error-11)",
@@ -3758,7 +3758,7 @@ func TestServer_StageATableAccessibilitySemantics(t *testing.T) {
 			"table.swiss-matrix tbody th:first-child {",
 			"table.swiss-matrix tbody tr:focus-within td,",
 			"table.swiss-matrix tbody tr:focus-within th {",
-			"table.swiss-matrix .row-actions button:focus-visible {",
+			"table.swiss-matrix .cell-actions button:focus-visible {",
 			"outline: 2px solid var(--text);",
 		} {
 			if !strings.Contains(css, want) {
