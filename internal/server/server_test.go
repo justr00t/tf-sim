@@ -163,15 +163,23 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			`id="heading-remediate" tabindex="-1"`,
 			`class="tactile-btn" id="btn-close-loader"`,
 			`id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap"`,
+			`--plans-dir`,
+			`id="btn-copy-cli"`,
+			`aria-label="Copy CLI command"`,
 			`<span class="brand-rev" id="brand-rev">OPA v1</span>`,
 			`<code>format_version: 1.2</code>`,
 			`<code>rc.change.after.&lt;attr&gt;</code>`,
-			`<code>testdata/schemas/multicloud_schema.json</code>`,
+			`<code id="verify-subtitle-schema">provider schema</code>`,
 			`<code>hclwrite</code>`,
 			`<div class="kv-item" role="group" aria-label="Select Repository Patch">`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{"--corpus", "-&#45;corpus", "--hcl-dir"} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("expected index.html NOT to contain invalid CLI flag %q", forbidden)
 			}
 		}
 
@@ -186,7 +194,6 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 				t.Errorf("expected index.html NOT to contain %q", forbidden)
 			}
 		}
-
 		for _, forbiddenClass := range []string{
 			"filter-btn",
 			"filter-label",
@@ -273,6 +280,9 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			}
 		}
 		for _, want := range []string{
+			"--plans-dir",
+			"--tf-dir",
+			"btn-copy-cli",
 			`[aria-label="Select Repository Patch"]`,
 			`class="kv-label"`,
 			`class="deep-link-btn"`,
@@ -284,6 +294,11 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		} {
 			if !strings.Contains(js, want) {
 				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{"--corpus", "--hcl-dir"} {
+			if strings.Contains(js, forbidden) {
+				t.Errorf("expected app.js NOT to contain invalid CLI flag %q", forbidden)
 			}
 		}
 		for _, forbiddenClass := range []string{
@@ -364,6 +379,83 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			t.Errorf("expected empty workspace version %q, got %q", "0.2.1", emptyWS.Version)
 		}
 	})
+}
+
+// TestServer_CLIPreviewFlagsMatchCobraDefinitions verifies that Stage A, Stage B, and Stage C
+// CLI preview flags emitted by the embedded frontend match the Cobra flag definitions in cmd/tf-sim/main.go.
+func TestServer_CLIPreviewFlagsMatchCobraDefinitions(t *testing.T) {
+	srv := newTestServer(t)
+	wsRoot := resolveTestWorkspaceRoot(t)
+
+	mainGoBytes, err := os.ReadFile(filepath.Join(wsRoot, "cmd", "tf-sim", "main.go"))
+	if err != nil {
+		t.Fatalf("reading cmd/tf-sim/main.go: %v", err)
+	}
+	mainGo := string(mainGoBytes)
+
+	// Verify Cobra flag definitions exist in cmd/tf-sim/main.go for all three stages.
+	for _, flagDef := range []string{
+		`StringVar(&plansDir, "plans-dir"`,
+		`StringSliceVar(&policyPaths, "policy"`,
+		`StringVar(&schemaPath, "schema"`,
+		`StringVar(&planPath, "plan"`,
+		`StringVar(&tfDir, "tf-dir"`,
+	} {
+		if !strings.Contains(mainGo, flagDef) {
+			t.Errorf("expected cmd/tf-sim/main.go to define Cobra flag %q", flagDef)
+		}
+	}
+
+	// Verify GET / and GET /app.js emit only valid Cobra flags and include the copy button.
+	htmlRec := httptest.NewRecorder()
+	srv.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil))
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", htmlRec.Code)
+	}
+	htmlBody := htmlRec.Body.String()
+	for _, want := range []string{
+		"tf-sim backtest --policy",
+		"--plans-dir",
+		`id="btn-copy-cli"`,
+		`class="tactile-btn cli-copy-btn"`,
+		`aria-label="Copy CLI command"`,
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Errorf("GET / missing expected CLI preview markup %q", want)
+		}
+	}
+	for _, forbidden := range []string{"--corpus", "-&#45;corpus", "--hcl-dir"} {
+		if strings.Contains(htmlBody, forbidden) {
+			t.Errorf("GET / unexpectedly contains invalid CLI flag %q", forbidden)
+		}
+	}
+
+	jsRec := httptest.NewRecorder()
+	srv.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil))
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js returned %d", jsRec.Code)
+	}
+	jsBody := jsRec.Body.String()
+	for _, want := range []string{
+		"tf-sim backtest --policy ",
+		" --plans-dir ",
+		"tf-sim verify --policy ",
+		" --schema ",
+		"tf-sim remediate --policy ",
+		" --plan ",
+		" --tf-dir ",
+		"btn-copy-cli",
+		"navigator.clipboard",
+	} {
+		if !strings.Contains(jsBody, want) {
+			t.Errorf("GET /app.js missing expected CLI preview logic %q", want)
+		}
+	}
+	for _, forbidden := range []string{"--corpus", "--hcl-dir"} {
+		if strings.Contains(jsBody, forbidden) {
+			t.Errorf("GET /app.js unexpectedly contains invalid CLI flag %q", forbidden)
+		}
+	}
 }
 
 // TestServer_AccessibilityLiveAnnouncersAndFieldErrors verifies persistent ARIA live regions,
@@ -3451,36 +3543,132 @@ func TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify(t *testing.T) {
 
 	t.Run("LiveVerify_SingleBacktestRequest_NoRemediateCall", func(t *testing.T) {
 		block := extractBlock("if (verifyLiveBtn && liveTextarea)", "if (resetEditorBtn && liveTextarea)")
-		if !strings.Contains(block, "fetch('/api/backtest'") {
-			t.Error("expected btn-verify-live handler to call fetch('/api/backtest')")
+		if !strings.Contains(block, "requestJSON('/api/backtest'") {
+			t.Error("expected btn-verify-live handler to call requestJSON('/api/backtest')")
 		}
 		if strings.Contains(block, "/api/remediate") {
 			t.Error("btn-verify-live handler must not call /api/remediate")
 		}
-		if got := strings.Count(block, "fetch("); got != 1 {
-			t.Errorf("expected exactly 1 fetch() call in btn-verify-live handler, got %d", got)
+		if got := strings.Count(block, "requestJSON("); got != 1 {
+			t.Errorf("expected exactly 1 requestJSON() call in btn-verify-live handler, got %d", got)
+		}
+		if strings.Contains(block, "fetch(") {
+			t.Error("expected btn-verify-live handler to route through shared requestJSON helper")
 		}
 	})
 
 	t.Run("ApplyPatch_SingleApplyRequest_NoWorkspaceRefetch", func(t *testing.T) {
 		block := extractBlock("const applyPatchBtn = document.getElementById('btn-apply-patch');", "// Stage C Export .patch File button")
-		if !strings.Contains(block, "fetch('/api/apply'") {
-			t.Error("expected btn-apply-patch handler to call fetch('/api/apply')")
+		if !strings.Contains(block, "requestJSON('/api/apply'") {
+			t.Error("expected Stage C apply handler to call requestJSON('/api/apply')")
 		}
 		if strings.Contains(block, "/api/workspace") {
-			t.Error("btn-apply-patch handler must not call /api/workspace")
-		}
-		if !strings.Contains(block, "await res.json()") {
-			t.Error("expected btn-apply-patch handler to parse POST /api/apply JSON response")
+			t.Error("Stage C apply handler must not call /api/workspace")
 		}
 		if !strings.Contains(block, "renderFullWorkspaceFromAPI(") {
-			t.Error("expected btn-apply-patch handler to pass ApplyResponse directly to renderFullWorkspaceFromAPI")
+			t.Error("expected Stage C apply handler to pass ApplyResponse directly to renderFullWorkspaceFromAPI")
 		}
-		if !strings.Contains(block, "syncFromServerState('enforce-ready')") {
-			t.Error("expected btn-apply-patch handler to retain fallback to syncFromServerState('enforce-ready')")
+		if strings.Contains(block, "syncFromServerState('enforce-ready')") {
+			t.Error("Stage C apply handler must not fall back to syncFromServerState('enforce-ready') on failure")
 		}
-		if got := strings.Count(block, "fetch("); got != 1 {
-			t.Errorf("expected exactly 1 fetch() call in btn-apply-patch handler, got %d", got)
+		if got := strings.Count(block, "requestJSON("); got != 1 {
+			t.Errorf("expected exactly 1 requestJSON() call in Stage C apply handler, got %d", got)
+		}
+		if strings.Contains(block, "fetch(") {
+			t.Error("expected Stage C apply handler to route through shared requestJSON helper")
+		}
+	})
+}
+
+// TestServer_InlineErrorBannersAndHonestScopedApply verifies inline alert/status regions,
+// honest Stage C write-mode labels, dual scoped apply actions, and removal of silent fallbacks.
+func TestServer_InlineErrorBannersAndHonestScopedApply(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("reading embedded static/index.html: %v", err)
+	}
+	cssBytes, err := staticEmbedFS.ReadFile("static/styles.css")
+	if err != nil {
+		t.Fatalf("reading embedded static/styles.css: %v", err)
+	}
+	jsBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+
+	html := string(htmlBytes)
+	css := string(cssBytes)
+	js := string(jsBytes)
+
+	t.Run("IndexHTML_InlineBannersAndReadOnlyDefaults", func(t *testing.T) {
+		for _, want := range []string{
+			`id="cfg-paths-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden`,
+			`id="rego-editor-error" class="inline-feedback-banner feedback-error" role="alert" hidden`,
+			`id="rego-editor-status" class="inline-feedback-banner feedback-info" role="status" hidden`,
+			`id="stage-c-write-mode-badge"`,
+			`id="btn-apply-patch"`,
+			`Simulate Selected Patch (In-Memory)`,
+			`id="btn-apply-all-patches"`,
+			`Simulate All Patches (In-Memory)`,
+			`id="stage-c-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden`,
+			`id="stage-c-status-banner" class="inline-feedback-banner feedback-success" role="status" hidden`,
+		} {
+			if !strings.Contains(html, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		if strings.Contains(html, "Apply Patch &amp; Re-Verify Corpus") || strings.Contains(html, "(-&#45;write)") || strings.Contains(html, "(--write)") {
+			t.Error("expected static index.html Stage C buttons not to hardcode (--write) in default read-only mode")
+		}
+	})
+
+	t.Run("StylesCSS_TokenCompliantFeedbackBanners", func(t *testing.T) {
+		for _, want := range []string{
+			".inline-feedback-banner",
+			".inline-feedback-banner.feedback-error",
+			".inline-feedback-banner.feedback-success",
+			".inline-feedback-banner.feedback-info",
+			"span.badge-stamp.stamp-info",
+			"button.tactile-btn:disabled",
+		} {
+			if !strings.Contains(css, want) {
+				t.Errorf("expected styles.css to contain %q", want)
+			}
+		}
+	})
+
+	t.Run("AppJS_SharedRequestHelperAndSafeErrorPaths", func(t *testing.T) {
+		for _, want := range []string{
+			"async function requestJSON(",
+			"function updateStageCApplyControls(",
+			"Apply Selected Patch to Disk (--write)",
+			"Simulate Selected Patch (In-Memory)",
+			"Apply All Patches to Disk (--write)",
+			"Simulate All Patches (In-Memory)",
+			"runStageCApply('selected'",
+			"runStageCApply('all'",
+			"written_to_disk",
+			"applied_count",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+
+		// Ensure verify-live catch block never calls renderPolicySourceLines(..., []).
+		verifyStart := strings.Index(js, "if (verifyLiveBtn && liveTextarea)")
+		verifyEnd := strings.Index(js[verifyStart:], "if (resetEditorBtn && liveTextarea)")
+		if verifyStart == -1 || verifyEnd == -1 {
+			t.Fatal("could not locate verifyLiveBtn block in app.js")
+		}
+		verifyBlock := js[verifyStart : verifyStart+verifyEnd]
+		catchIdx := strings.Index(verifyBlock, "catch (err)")
+		if catchIdx == -1 {
+			t.Fatal("could not locate catch block in verifyLiveBtn handler")
+		}
+		catchBlock := verifyBlock[catchIdx:]
+		if strings.Contains(catchBlock, "renderPolicySourceLines(") {
+			t.Error("verifyLiveBtn catch block must never call renderPolicySourceLines (prevents false [AST VALID] on error)")
 		}
 	})
 }
@@ -4118,3 +4306,121 @@ func TestServer_LocalHelpers_RoutesResponsesAndPathChecks(t *testing.T) {
 		}
 	})
 }
+
+func TestServer_StageBDynamicHydrationAssets(t *testing.T) {
+	srv := newTestServer(t)
+
+	t.Run("IndexHTML_DynamicStageBContainersWithoutHardcodedDemoRemnants", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`id="verify-policy-picker"`,
+			`id="schema-pane-heading"`,
+			`id="schema-count-badge"`,
+			`id="schema-tree-list"`,
+			`id="fixture-assertions-meta"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		for _, forbid := range []string{
+			`id="btn-pol-valid"`,
+			`id="btn-pol-broken"`,
+			`Provider Schema Tree · multicloud_schema.json`,
+			`compliant_plan.json`,
+			`non_compliant_plan.json`,
+		} {
+			if strings.Contains(body, forbid) {
+				t.Errorf("expected index.html NOT to contain hardcoded Stage B remnant %q", forbid)
+			}
+		}
+	})
+
+	t.Run("AppJS_StageBLazySchemaAndPolicyHydration", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		js := rec.Body.String()
+		for _, want := range []string{
+			"/api/workspace?include_schemas=true",
+			"/api/verify",
+			"verify-policy-picker",
+			"renderSchemaExplorer",
+			"renderFixtureAssertions",
+			"invalid_path",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+	})
+}
+
+func TestServer_CompactHeaderDrawerPresetsAndDynamicVerdictCTA(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("reading embedded static/index.html: %v", err)
+	}
+	jsBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+
+	html := string(htmlBytes)
+	js := string(jsBytes)
+
+	t.Run("DemoPresetsMovedFromHeaderToDrawer", func(t *testing.T) {
+		headerStart := strings.Index(html, `<header class="top-ledger-bar">`)
+		headerEnd := strings.Index(html, `</header>`)
+		if headerStart == -1 || headerEnd == -1 || headerEnd <= headerStart {
+			t.Fatal("could not locate <header class=\"top-ledger-bar\"> block in index.html")
+		}
+		headerHTML := html[headerStart:headerEnd]
+		if strings.Contains(headerHTML, `state-switcher-cell`) || strings.Contains(headerHTML, `data-set-state=`) {
+			t.Error("expected header.top-ledger-bar not to contain demo state preset buttons")
+		}
+
+		drawerStart := strings.Index(html, `id="workspace-loader-drawer"`)
+		mainStart := strings.Index(html, `<main class="stage-viewport"`)
+		if drawerStart == -1 || mainStart == -1 || mainStart <= drawerStart {
+			t.Fatal("could not locate #workspace-loader-drawer block in index.html")
+		}
+		drawerHTML := html[drawerStart:mainStart]
+		for _, preset := range []string{
+			`data-set-state="empty"`,
+			`data-set-state="violations-detected"`,
+			`data-set-state="fail-open-caught"`,
+			`data-set-state="enforce-ready"`,
+		} {
+			if !strings.Contains(drawerHTML, preset) {
+				t.Errorf("expected #workspace-loader-drawer to host preset %s", preset)
+			}
+		}
+	})
+
+	t.Run("DynamicVerdictRemediateCTA", func(t *testing.T) {
+		if !strings.Contains(html, `id="btn-verdict-remediate" data-goto-view="remediate"`) {
+			t.Error("expected stable ID #btn-verdict-remediate on verdict remediation button")
+		}
+		for _, want := range []string{
+			"function updateVerdictRemediateButton(",
+			"document.getElementById('btn-verdict-remediate')",
+			"Manual ",
+			"No Patches Staged",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+	})
+}
+

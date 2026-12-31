@@ -24,33 +24,18 @@
       <div class="context-strip" role="group" aria-label="Active Workspace Corpus">
         <div class="kv-item">
           <span class="kv-label">Corpus</span>
-          <span class="kv-val" id="corpus-pill">testdata/plans/ (3 repos · 6 resources)</span>
+          <span class="kv-val" id="corpus-pill" title="testdata/plans/ (3 repos · 6 resources)">testdata/plans/ (3 repos · 6 resources)</span>
         </div>
         <div class="kv-item">
           <span class="kv-label">Schema</span>
-          <span class="kv-val" id="schema-pill">testdata/schemas/multicloud_schema.json</span>
+          <span class="kv-val" id="schema-pill" title="testdata/schemas/multicloud_schema.json">testdata/schemas/multicloud_schema.json</span>
         </div>
         <div class="kv-item">
           <span class="kv-label">Active Policy</span>
-          <span class="kv-val" id="active-policy-pill">storage_encryption.rego</span>
+          <span class="kv-val" id="active-policy-pill" title="storage_encryption.rego">storage_encryption.rego</span>
         </div>
         <button type="button" class="state-pill" id="btn-open-loader" data-open-loader="toggle" aria-expanded="false" aria-controls="workspace-loader-drawer">
           + Load / Upload Files
-        </button>
-      </div>
-      <div class="state-switcher-cell" role="group" aria-label="Interactive State Matrix">
-        <span class="kv-label">Simulate State:</span>
-        <button type="button" class="state-pill" data-set-state="empty" aria-pressed="false" id="pill-state-empty">
-          Empty (0 Loaded)
-        </button>
-        <button type="button" class="state-pill" data-set-state="violations-detected" aria-pressed="true" id="pill-state-violations">
-          Violations (3/3 Blocked)
-        </button>
-        <button type="button" class="state-pill" data-set-state="fail-open-caught" aria-pressed="false" id="pill-state-failopen">
-          Fail-Open Caught (Line 14)
-        </button>
-        <button type="button" class="state-pill" data-set-state="enforce-ready" aria-pressed="false" id="pill-state-ready">
-          Enforce-Ready (0 Blocked)
         </button>
       </div>
     </header>
@@ -125,7 +110,25 @@
                 Clear to Empty State (0 Loaded)
               </button>
             </div>
-            <span class="code-inline status-msg" id="cfg-paths-status-msg">Ready to load workspace paths</span>
+            <div id="cfg-paths-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden></div>
+            <span class="code-inline status-msg" id="cfg-paths-status-msg" role="status">Ready to load workspace paths</span>
+            <div class="drawer-state-presets" role="group" aria-label="Interactive State Matrix">
+              <span class="kv-label">Demo State Presets:</span>
+              <div class="drawer-preset-pills">
+                <button type="button" class="state-pill" data-set-state="empty" aria-pressed="false" id="pill-state-empty">
+                  Empty (0 Loaded)
+                </button>
+                <button type="button" class="state-pill" data-set-state="violations-detected" aria-pressed="true" id="pill-state-violations">
+                  Violations (3/3 Blocked)
+                </button>
+                <button type="button" class="state-pill" data-set-state="fail-open-caught" aria-pressed="false" id="pill-state-failopen">
+                  Fail-Open Caught (Line 14)
+                </button>
+                <button type="button" class="state-pill" data-set-state="enforce-ready" aria-pressed="false" id="pill-state-ready">
+                  Enforce-Ready (0 Blocked)
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -156,7 +159,7 @@
             <button type="button" class="tactile-btn" data-goto-view="verify">
               Inspect Rego AST &amp; Schema
             </button>
-            <button type="button" class="tactile-btn" data-goto-view="remediate">
+            <button type="button" class="tactile-btn" id="btn-verdict-remediate" data-goto-view="remediate">
               Review 3 Surgical HCL Patches
             </button>
           </div>
@@ -199,9 +202,10 @@
             <span class="stage-tab-num">STAGE C</span> Surgical HCL Remediation Reviewer
           </button>
         </div>
-        <div class="kv-item">
+        <div class="kv-item cli-preview-item cli-preview-group">
           <span class="kv-label">CLI Equivalent:</span>
-          <span class="kv-val" id="cli-cmd-preview">tf-sim backtest -&#45;policy testdata/policies/storage_encryption.rego -&#45;corpus testdata/plans/</span>
+          <span class="kv-val" id="cli-cmd-preview" title="tf-sim backtest --policy testdata/policies/storage_encryption.rego --plans-dir testdata/plans/">tf-sim backtest --policy testdata/policies/storage_encryption.rego --plans-dir testdata/plans/</span>
+          <button type="button" class="tactile-btn cli-copy-btn" id="btn-copy-cli" aria-label="Copy CLI command">Copy</button>
         </div>
       </nav>
 
@@ -365,25 +369,18 @@
         <div class="section-header-bar">
           <div>
             <h2 class="section-title" id="heading-verify" tabindex="-1">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
-            <p class="provider-meta">Static walk of <code>rc.change.after.&lt;attr&gt;</code> references against <code>testdata/schemas/multicloud_schema.json</code> to prevent silent fail-open rules.</p>
+            <p class="provider-meta" id="verify-schema-subtitle">Static walk of <code>rc.change.after.&lt;attr&gt;</code> references against <code id="verify-subtitle-schema">provider schema</code> to prevent silent fail-open rules.</p>
           </div>
           <div class="kv-item" role="group" aria-label="Inspect Policy File">
             <span class="kv-label">Inspect Policy File:</span>
-            <button type="button" class="deep-link-btn" id="btn-pol-valid" data-select-policy="storage_encryption.rego" aria-pressed="true">
-              storage_encryption.rego (VALID)
-            </button>
-            <button type="button" class="deep-link-btn" id="btn-pol-broken" data-select-policy="broken_fail_open.rego" aria-pressed="false">
-              broken_fail_open.rego (2 FAIL-OPEN BUGS)
-            </button>
+            <div class="kv-item" id="verify-policy-picker"></div>
             <button type="button" class="deep-link-btn" id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap">
               Edit Rego Source
             </button>
           </div>
         </div>
 
-        <div id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off" hidden>
-          <strong>[FAIL-OPEN SCHEMA ERROR]</strong> Line 12-14 in <code>broken_fail_open.rego</code> references <code>rc.change.after.https_only_enabled</code> on <code>azurerm_storage_account</code>. Attribute does not exist in provider schema (Did you mean <code>https_traffic_only_enabled</code>?). Standard OPA silently evaluates undefined paths as <code>PASS</code>.
-        </div>
+        <div id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off" hidden></div>
 
         <div class="split-workbench">
           <div class="pane-left">
@@ -420,6 +417,8 @@
                   </button>
                 </div>
               </div>
+              <div id="rego-editor-error" class="inline-feedback-banner feedback-error" role="alert" hidden></div>
+              <div id="rego-editor-status" class="inline-feedback-banner feedback-info" role="status" hidden></div>
               <textarea
                 id="rego-live-textarea"
                 class="rego-live-textarea"
@@ -431,40 +430,20 @@
 
           <aside class="pane-right" aria-label="Provider Schema Explorer">
             <div class="pane-toolbar">
-              <h3 class="pane-heading">Provider Schema Tree · multicloud_schema.json</h3>
-              <span class="code-inline" id="schema-count-badge">3 Resource Schemas Loaded</span>
+              <h3 class="pane-heading" id="schema-pane-heading">Provider Schema Tree</h3>
+              <span class="code-inline" id="schema-count-badge">0 Resource Schemas Loaded</span>
             </div>
             <ul class="schema-list" id="schema-tree-list">
               <li class="schema-item">
-                <strong>azurerm_storage_account</strong> <span class="code-inline">hashicorp/azurerm</span>
-                <div class="provider-meta">
-                  &#10003; <code>https_traffic_only_enabled</code> : <code>bool</code> (Valid schema attribute)<br>
-                  &#10003; <code>min_tls_version</code> : <code>string</code><br>
-                  &#10007; <code>https_only_enabled</code> : <strong>UNDEFINED (Triggers SchemaDiagnostic)</strong>
-                </div>
-              </li>
-              <li class="schema-item">
-                <strong>aws_s3_bucket</strong> <span class="code-inline">hashicorp/aws</span>
-                <div class="provider-meta">
-                  &#10003; <code>server_side_encryption_configuration.rule.apply_server_side_encryption_by_default.sse_algorithm</code> : <code>string</code><br>
-                  &#10007; <code>invalid_encrypt</code> : <strong>UNDEFINED (Triggers SchemaDiagnostic)</strong>
-                </div>
-              </li>
-              <li class="schema-item">
-                <strong>google_storage_bucket</strong> <span class="code-inline">hashicorp/google</span>
-                <div class="provider-meta">
-                  &#10003; <code>uniform_bucket_level_access</code> : <code>bool</code> (Valid schema attribute)<br>
-                  &#10003; <code>encryption.default_kms_key_name</code> : <code>string</code>
-                </div>
-              </li>
-              <li class="schema-item">
-                <strong>Unit Test Fixture Assertions</strong>
-                <div class="provider-meta" id="fixture-assertions-meta">
-                  <code>-&#45;pass-fixtures testdata/plans/compliant_plan.json</code> &rarr; <strong>0 violations (PASS)</strong><br>
-                  <code>-&#45;fail-fixtures testdata/plans/non_compliant_plan.json</code> &rarr; <strong>3 violations caught (PASS)</strong>
-                </div>
+                <div class="provider-meta">Open Stage B to load active provider schemas.</div>
               </li>
             </ul>
+            <div class="schema-item" id="fixture-assertions-section">
+              <strong>Unit Test Fixture Assertions</strong>
+              <div class="provider-meta" id="fixture-assertions-meta">
+                No CLI fixture assertions are configured for this workspace.
+              </div>
+            </div>
           </aside>
         </div>
       </section>
@@ -507,6 +486,7 @@
           <aside class="pane-right" aria-label="Remediation Spec Details">
             <div class="pane-toolbar">
               <h3 class="pane-heading">Remediation Contract &amp; GitOps Export</h3>
+              <span class="badge-stamp stamp-info" id="stage-c-write-mode-badge">READ-ONLY SANDBOX (IN-MEMORY)</span>
             </div>
             <ul class="schema-list">
               <li class="schema-item">
@@ -519,14 +499,20 @@
               </li>
               <li class="schema-item">
                 <strong>Apply or Export Patch</strong>
+                <div class="provider-meta" id="stage-c-mode-hint">In-memory sandbox mode: patches update backtest verification without modifying files on disk.</div>
                 <div class="verdict-actions">
                   <button type="button" class="tactile-btn cta-primary" id="btn-apply-patch">
-                    Apply Patch &amp; Re-Verify Corpus (-&#45;write)
+                    Simulate Selected Patch (In-Memory)
+                  </button>
+                  <button type="button" class="tactile-btn" id="btn-apply-all-patches">
+                    Simulate All Patches (In-Memory)
                   </button>
                   <button type="button" class="tactile-btn" id="btn-export-patch">
                     Export .patch File
                   </button>
                 </div>
+                <div id="stage-c-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden></div>
+                <div id="stage-c-status-banner" class="inline-feedback-banner feedback-success" role="status" hidden></div>
               </li>
               <li class="schema-item" id="rem-skipped-panel" hidden>
                 <strong>Manual-Review Diagnostics (<span id="rem-skipped-count">0</span>)</strong>

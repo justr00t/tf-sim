@@ -15,12 +15,22 @@
   let activePatchKey = 'data-azure';
   let activeFilterProvider = 'all';
   let workspaceAllowWrite = false;
+  let stageCApplyInFlight = false;
+  let activeAvailablePolicies = [];
+  let activeCustomUploaded = false;
+  let activeWorkspaceEmpty = false;
+  let activeDiagnostics = [];
+  let schemaCacheByPath = {};
+  let schemaFetchInFlight = {};
+  let schemaCacheEpoch = 0;
   let policySources = {};
   let lastLoaderTrigger = null;
 
   const fallbackPatches = {
     'payments-aws': {
       title: 'Unified Git Diff · testdata/repos/payments-aws/main.tf',
+      filePath: 'testdata/repos/payments-aws/main.tf',
+      planPath: 'testdata/plans/repo_payments_aws.json',
       addr: 'aws_s3_bucket.unencrypted_reports',
       attr: '["server_side_encryption_configuration", "rule", "apply_server_side_encryption_by_default", "sse_algorithm"] = "aws:kms"',
       rawPatch: '',
@@ -41,6 +51,8 @@
     },
     'data-azure': {
       title: 'Unified Git Diff · testdata/repos/data-azure/main.tf',
+      filePath: 'testdata/repos/data-azure/main.tf',
+      planPath: 'testdata/plans/repo_data_azure.json',
       addr: 'azurerm_storage_account.insecure_transfer',
       attr: '["https_traffic_only_enabled"] = true',
       rawPatch: '',
@@ -57,6 +69,8 @@
     },
     'ml-gcp': {
       title: 'Unified Git Diff · testdata/repos/ml-gcp/main.tf',
+      filePath: 'testdata/repos/ml-gcp/main.tf',
+      planPath: 'testdata/plans/repo_ml_gcp.json',
       addr: 'google_storage_bucket.open_training_data',
       attr: '["uniform_bucket_level_access"] = true',
       rawPatch: '',
@@ -70,6 +84,12 @@
         ['21', '}', '']
       ]
     }
+  };
+
+  let patchPlanPaths = {
+    'payments-aws': fallbackPatches['payments-aws'].planPath,
+    'data-azure': fallbackPatches['data-azure'].planPath,
+    'ml-gcp': fallbackPatches['ml-gcp'].planPath
   };
 
   let livePatches = {
@@ -165,6 +185,123 @@
     }
   }
 
+  async function requestJSON(url, options) {
+    let res;
+    try {
+      res = await fetch(url, options);
+    } catch (err) {
+      const rawMsg = err && err.message ? String(err.message).trim() : '';
+      const networkError = new Error(rawMsg || 'Network request failed. Check that the server is running and try again.');
+      networkError.isNetworkError = true;
+      networkError.status = 0;
+      networkError.code = 'network_error';
+      throw networkError;
+    }
+
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_parseErr) {
+      data = {};
+    }
+
+    if (!res.ok) {
+      const serverMsg = (data && typeof data.error === 'string' && data.error.trim())
+        ? data.error.trim()
+        : ('Request failed (HTTP ' + res.status + ').');
+      const code = (data && typeof data.code === 'string' && data.code.trim())
+        ? data.code.trim()
+        : '';
+      const httpError = new Error(serverMsg);
+      httpError.status = res.status;
+      httpError.code = code;
+      httpError.payload = data;
+      throw httpError;
+    }
+
+    return data;
+  }
+
+  function formatRequestError(err) {
+    const baseMsg = (err && err.message) ? String(err.message).trim() : 'Unexpected error occurred.';
+    if (err && err.code && err.code !== 'network_error') {
+      return baseMsg + ' [' + err.code + ']';
+    }
+    return baseMsg;
+  }
+
+  function ensureSentence(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return '';
+    return /[.!?]$/.test(trimmed) ? trimmed : (trimmed + '.');
+  }
+
+  function showFeedbackBanner(bannerEl, variant, heading, detail, actionConfig) {
+    if (!bannerEl) return;
+    const toneClass = variant === 'success'
+      ? 'feedback-success'
+      : (variant === 'info' ? 'feedback-info' : 'feedback-error');
+    bannerEl.className = 'inline-feedback-banner ' + toneClass;
+    bannerEl.hidden = false;
+
+    let html = '<div><strong>' + escapeHtml(heading) + '</strong> ' + escapeHtml(detail) + '</div>';
+    if (actionConfig && actionConfig.label) {
+      const btnIdAttr = actionConfig.id ? (' id="' + escapeHtml(actionConfig.id) + '"') : '';
+      html += '<div class="inline-feedback-actions"><button type="button" class="tactile-btn"' + btnIdAttr + '>' + escapeHtml(actionConfig.label) + '</button></div>';
+    }
+    bannerEl.innerHTML = html;
+
+    if (actionConfig && typeof actionConfig.onClick === 'function') {
+      const actionBtn = bannerEl.querySelector('.inline-feedback-actions button');
+      if (actionBtn) {
+        actionBtn.addEventListener('click', actionConfig.onClick);
+      }
+    }
+  }
+
+  function hideFeedbackBanner(bannerEl) {
+    if (!bannerEl) return;
+    bannerEl.hidden = true;
+    bannerEl.innerHTML = '';
+  }
+
+  function updateStageCApplyControls() {
+    const modeBadge = document.getElementById('stage-c-write-mode-badge');
+    const modeHint = document.getElementById('stage-c-mode-hint');
+    const selectedBtn = document.getElementById('btn-apply-patch');
+    const allBtn = document.getElementById('btn-apply-all-patches');
+    const hasPatches = Object.keys(livePatches).length > 0;
+    const hasSelectedPatch = Boolean(activePatchKey && (activePatchKey in livePatches));
+    const allowWrite = Boolean(workspaceAllowWrite);
+
+    if (modeBadge) {
+      if (allowWrite) {
+        modeBadge.className = 'badge-stamp stamp-warn';
+        modeBadge.textContent = 'DISK WRITE ENABLED (--allow-write)';
+      } else {
+        modeBadge.className = 'badge-stamp stamp-info';
+        modeBadge.textContent = 'READ-ONLY SANDBOX (IN-MEMORY)';
+      }
+    }
+    if (modeHint) {
+      modeHint.textContent = allowWrite
+        ? 'Disk write mode enabled (--allow-write): applying patches mutates .tf files on disk and re-verifies the corpus.'
+        : 'In-memory sandbox mode: patches update backtest verification without modifying files on disk.';
+    }
+    if (selectedBtn) {
+      selectedBtn.textContent = allowWrite
+        ? 'Apply Selected Patch to Disk (--write)'
+        : 'Simulate Selected Patch (In-Memory)';
+      selectedBtn.disabled = stageCApplyInFlight || !hasSelectedPatch;
+    }
+    if (allBtn) {
+      allBtn.textContent = allowWrite
+        ? 'Apply All Patches to Disk (--write)'
+        : 'Simulate All Patches (In-Memory)';
+      allBtn.disabled = stageCApplyInFlight || !hasPatches;
+    }
+  }
+
   function getVerdictAnnouncement(ws) {
     if (ws) {
       const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
@@ -197,15 +334,32 @@
     const polPath = activePolicyRelPath || ('testdata/policies/' + activePolicyFile);
     const schemaPath = activeSchemaPath || 'testdata/schemas/multicloud_schema.json';
     const corpusDir = activeCorpusDir || 'testdata/plans/';
-    const reposDir = activeReposDir || 'testdata/repos';
-    const f = '-' + '-';
+    const reposDir = (activeReposDir || 'testdata/repos').replace(/\\/g, '/').replace(/\/+$/, '');
     if (viewName === 'verify') {
-      cliEl.textContent = 'tf-sim verify ' + f + 'policy ' + polPath + ' ' + f + 'schema ' + schemaPath;
+      cliEl.textContent = 'tf-sim verify --policy ' + polPath + ' --schema ' + schemaPath;
     } else if (viewName === 'remediate') {
-      cliEl.textContent = 'tf-sim remediate ' + f + 'policy ' + polPath + ' ' + f + 'plan ' + corpusDir + ' ' + f + 'hcl-dir ' + reposDir + '/' + (activePatchKey || '');
+      const activePatch = activePatchKey ? livePatches[activePatchKey] : null;
+      const planPath =
+        (activePatch && activePatch.planPath) ||
+        (activePatchKey && patchPlanPaths[activePatchKey]) ||
+        'plan.json';
+      let tfDir = reposDir;
+      if (activePatch && activePatch.filePath) {
+        const normalizedFilePath = String(activePatch.filePath).replace(/\\/g, '/').replace(/\/+$/, '');
+        const lastSlash = normalizedFilePath.lastIndexOf('/');
+        if (lastSlash > 0) {
+          tfDir = normalizedFilePath.slice(0, lastSlash);
+        } else if (activePatchKey) {
+          tfDir = reposDir + '/' + activePatchKey;
+        }
+      } else if (activePatchKey) {
+        tfDir = reposDir + '/' + activePatchKey;
+      }
+      cliEl.textContent = 'tf-sim remediate --policy ' + polPath + ' --plan ' + planPath + ' --tf-dir ' + tfDir;
     } else {
-      cliEl.textContent = 'tf-sim backtest ' + f + 'policy ' + polPath + ' ' + f + 'corpus ' + corpusDir;
+      cliEl.textContent = 'tf-sim backtest --policy ' + polPath + ' --plans-dir ' + corpusDir;
     }
+    cliEl.title = cliEl.textContent;
   }
 
   function setView(viewName, options) {
@@ -239,6 +393,10 @@
     });
 
     updateCliPreview(viewName);
+
+    if (viewName === 'verify') {
+      ensureSchemasLoadedForStageB();
+    }
 
     if (opts.focusTarget === 'tab') {
       if (activeTab && typeof activeTab.focus === 'function') {
@@ -356,6 +514,7 @@
           container.innerHTML = '<div class="code-line"><span class="code-ln">1</span><span class="code-src"># No surgical HCL patches are currently staged. Upload .tf files alongside violating plan.json files to generate hclwrite diffs.</span></div>';
         }
       }
+      updateStageCApplyControls();
       updateCliPreview(root.getAttribute('data-view') || 'backtest');
       return;
     }
@@ -382,7 +541,359 @@
         return '<div class="code-line' + clsAttr + '"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + srCue + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     }
+    updateStageCApplyControls();
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
+  }
+
+  function invalidateSchemaCache() {
+    schemaCacheByPath = {};
+    schemaFetchInFlight = {};
+    schemaCacheEpoch += 1;
+  }
+
+  function getSchemaDisplayName(schemaPath) {
+    const cleaned = String(schemaPath || '').replace(/\\/g, '/').trim();
+    if (!cleaned) return 'None loaded';
+    const parts = cleaned.split('/');
+    return parts[parts.length - 1] || cleaned;
+  }
+
+  function resolvePolicyRelPath(policyName) {
+    const name = String(policyName || '').trim();
+    if (!name) return activePolicyRelPath || '';
+    if (name.indexOf('/') !== -1) return name;
+    const rel = String(activePolicyRelPath || '').replace(/\\/g, '/').trim();
+    const slashIdx = rel.lastIndexOf('/');
+    if (slashIdx !== -1) {
+      return rel.slice(0, slashIdx + 1) + name;
+    }
+    return activeCustomUploaded ? ('policies/' + name) : name;
+  }
+
+  function isFixtureDiagnostic(d) {
+    return Boolean(d && typeof d.resource_type === 'string' && d.resource_type.indexOf('fixture:') === 0);
+  }
+
+  function jumpToRegoLine(lineNum) {
+    const ln = parseInt(lineNum, 10);
+    if (!ln || ln < 1) return;
+    const code = document.getElementById('rego-code-container');
+    if (!code) return;
+    code.querySelectorAll('.code-line.line-jump-highlight').forEach(function (el) {
+      el.classList.remove('line-jump-highlight');
+    });
+    const targetLine = document.getElementById('rego-line-' + ln) || code.querySelector('.code-line[data-line="' + ln + '"]');
+    if (targetLine) {
+      targetLine.classList.add('line-jump-highlight');
+      if (typeof targetLine.scrollIntoView === 'function') {
+        targetLine.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }
+
+  function bindDiagnosticJumpHandlers(banner) {
+    if (!banner) return;
+    banner.querySelectorAll('[data-jump-line]').forEach(function (el) {
+      el.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        jumpToRegoLine(el.getAttribute('data-jump-line'));
+      });
+    });
+  }
+
+  function flattenResourceSchemaPaths(resSchema, prefix) {
+    const entries = [];
+    if (!resSchema || typeof resSchema !== 'object') return entries;
+
+    const attrs = resSchema.attributes && typeof resSchema.attributes === 'object' ? resSchema.attributes : {};
+    Object.keys(attrs).sort().forEach(function (attrKey) {
+      const def = attrs[attrKey] || {};
+      const attrName = def.name || attrKey;
+      const fullPath = prefix ? (prefix + '.' + attrName) : attrName;
+      entries.push({
+        path: fullPath,
+        type: def.type || 'any'
+      });
+    });
+
+    const blocks = resSchema.nested_blocks && typeof resSchema.nested_blocks === 'object' ? resSchema.nested_blocks : {};
+    Object.keys(blocks).sort().forEach(function (blockKey) {
+      const nested = blocks[blockKey];
+      const blockPath = prefix ? (prefix + '.' + blockKey) : blockKey;
+      const nestedEntries = flattenResourceSchemaPaths(nested, blockPath);
+      if (nestedEntries.length > 0) {
+        nestedEntries.forEach(function (item) { entries.push(item); });
+      } else {
+        entries.push({ path: blockPath, type: 'block' });
+      }
+    });
+
+    return entries;
+  }
+
+  function renderFixtureAssertions(diagnostics) {
+    const metaEl = document.getElementById('fixture-assertions-meta');
+    if (!metaEl) return;
+
+    const fixtureDiags = Array.isArray(diagnostics) ? diagnostics.filter(isFixtureDiagnostic) : [];
+    if (fixtureDiags.length > 0) {
+      metaEl.innerHTML = fixtureDiags.map(function (d) {
+        const kind = escapeHtml(d.resource_type || 'fixture');
+        const path = escapeHtml(d.invalid_path || d.attribute_path || '');
+        const msg = escapeHtml(d.message || 'Fixture assertion failed.');
+        return '<div class="fixture-diag-item">&#10007; <code>' + kind + '</code>' +
+          (path ? (' <code>' + path + '</code>') : '') +
+          ' &mdash; ' + msg + '</div>';
+      }).join('');
+      return;
+    }
+
+    if (activeWorkspaceEmpty) {
+      metaEl.textContent = 'No workspace loaded. Configure CLI fixture assertions with --pass-fixtures or --fail-fixtures.';
+      return;
+    }
+
+    metaEl.innerHTML = 'No CLI fixture assertions are configured for this workspace. Use <code>tf-sim verify --pass-fixtures / --fail-fixtures</code> to run fixture assertions.';
+  }
+
+  function updateSchemaSubtitleAndHeading(schemaCount) {
+    const subtitleEl = document.getElementById('verify-subtitle-schema');
+    const headingEl = document.getElementById('schema-pane-heading');
+    const badgeEl = document.getElementById('schema-count-badge');
+    const displayName = activeWorkspaceEmpty ? 'None loaded' : getSchemaDisplayName(activeSchemaPath);
+
+    if (subtitleEl) {
+      subtitleEl.textContent = activeWorkspaceEmpty ? 'provider schema' : (activeSchemaPath || displayName);
+    }
+    if (headingEl) {
+      headingEl.textContent = activeWorkspaceEmpty ? 'Provider Schema Tree' : ('Provider Schema Tree · ' + displayName);
+    }
+    if (badgeEl && typeof schemaCount === 'number') {
+      badgeEl.textContent = schemaCount + ' Resource Schema' + (schemaCount === 1 ? '' : 's') + ' Loaded';
+    }
+  }
+
+  function renderSchemaExplorer(schemas, diagnostics, options) {
+    const opts = options || {};
+    const listEl = document.getElementById('schema-tree-list');
+    const badgeEl = document.getElementById('schema-count-badge');
+    if (!listEl) return;
+
+    if (opts.loading) {
+      updateSchemaSubtitleAndHeading();
+      if (badgeEl) badgeEl.textContent = 'Loading Schemas...';
+      listEl.innerHTML = '<li class="schema-item"><div class="provider-meta">Loading provider schemas from workspace...</div></li>';
+      return;
+    }
+
+    if (opts.error) {
+      updateSchemaSubtitleAndHeading(0);
+      listEl.innerHTML = '<li class="schema-item schema-item-error"><div class="provider-meta">' + escapeHtml(opts.error) + '</div></li>';
+      return;
+    }
+
+    if (activeWorkspaceEmpty || !schemas || typeof schemas !== 'object') {
+      updateSchemaSubtitleAndHeading(0);
+      listEl.innerHTML = '<li class="schema-item"><div class="provider-meta">No provider schemas loaded. Upload a Terraform provider schema JSON or load the sample corpus.</div></li>';
+      return;
+    }
+
+    const resourceTypes = Object.keys(schemas).sort();
+    updateSchemaSubtitleAndHeading(resourceTypes.length);
+
+    const diagsByResource = {};
+    (Array.isArray(diagnostics) ? diagnostics : []).forEach(function (d) {
+      if (!d || isFixtureDiagnostic(d)) return;
+      const rt = d.resource_type || '';
+      if (!rt) return;
+      if (!diagsByResource[rt]) diagsByResource[rt] = [];
+      diagsByResource[rt].push(d);
+    });
+
+    if (resourceTypes.length === 0) {
+      listEl.innerHTML = '<li class="schema-item"><div class="provider-meta">Provider schema file contains 0 resource schemas.</div></li>';
+      return;
+    }
+
+    const itemsHtml = resourceTypes.map(function (resType) {
+      const resSchema = schemas[resType];
+      const flatAttrs = flattenResourceSchemaPaths(resSchema, '');
+      const matchingDiags = diagsByResource[resType] || [];
+
+      const validHtml = flatAttrs.map(function (entry) {
+        return '<li class="schema-attr-valid">&#10003; <code>' + escapeHtml(entry.path) + '</code> : <code>' + escapeHtml(entry.type) + '</code></li>';
+      }).join('');
+
+      const invalidHtml = matchingDiags.map(function (d) {
+        const invalidPath = d.invalid_path || d.attribute_path || '';
+        const lineSuffix = d.line ? (' (Line ' + escapeHtml(d.line) + ')') : '';
+        return '<li class="schema-attr-invalid">&#10007; <code>' + escapeHtml(invalidPath || 'unknown') + '</code> : <strong>UNDEFINED' + lineSuffix + '</strong></li>';
+      }).join('');
+
+      const attrCountLabel = flatAttrs.length + ' attr' + (flatAttrs.length === 1 ? '' : 's');
+      return (
+        '<li class="schema-item' + (matchingDiags.length > 0 ? ' schema-item-error' : '') + '">' +
+          '<strong>' + escapeHtml(resType) + '</strong> <span class="code-inline">' + escapeHtml(attrCountLabel) + '</span>' +
+          '<ul class="schema-attr-list">' + validHtml + invalidHtml + '</ul>' +
+        '</li>'
+      );
+    });
+
+    Object.keys(diagsByResource).sort().forEach(function (rt) {
+      if (Object.prototype.hasOwnProperty.call(schemas, rt)) return;
+      const unmatchedHtml = diagsByResource[rt].map(function (d) {
+        const invalidPath = d.invalid_path || d.attribute_path || '';
+        const lineSuffix = d.line ? (' (Line ' + escapeHtml(d.line) + ')') : '';
+        return '<li class="schema-attr-invalid">&#10007; <code>' + escapeHtml(invalidPath || rt) + '</code> : <strong>UNDEFINED' + lineSuffix + '</strong></li>';
+      }).join('');
+      itemsHtml.push(
+        '<li class="schema-item schema-item-error">' +
+          '<strong>' + escapeHtml(rt) + '</strong> <span class="code-inline">not in schema</span>' +
+          '<ul class="schema-attr-list">' + unmatchedHtml + '</ul>' +
+        '</li>'
+      );
+    });
+
+    listEl.innerHTML = itemsHtml.join('');
+  }
+
+  async function ensureSchemasLoadedForStageB() {
+    if (activeWorkspaceEmpty || !activeSchemaPath) {
+      renderSchemaExplorer(null, activeDiagnostics);
+      return;
+    }
+
+    const cacheKey = activeSchemaPath;
+    if (Object.prototype.hasOwnProperty.call(schemaCacheByPath, cacheKey)) {
+      renderSchemaExplorer(schemaCacheByPath[cacheKey], activeDiagnostics);
+      return;
+    }
+
+    if (schemaFetchInFlight[cacheKey]) {
+      return schemaFetchInFlight[cacheKey];
+    }
+
+    const fetchEpoch = schemaCacheEpoch;
+    renderSchemaExplorer(null, activeDiagnostics, { loading: true });
+
+    const reqPromise = (async function () {
+      try {
+        const res = await fetch('/api/workspace?include_schemas=true');
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status);
+        }
+        const wsData = await res.json();
+        const loadedSchemas = (wsData && wsData.schemas && typeof wsData.schemas === 'object') ? wsData.schemas : {};
+        const resolvedPath = (wsData && wsData.schema_path) ? wsData.schema_path : cacheKey;
+        if (fetchEpoch === schemaCacheEpoch) {
+          schemaCacheByPath[cacheKey] = loadedSchemas;
+          schemaCacheByPath[resolvedPath] = loadedSchemas;
+          if (activeSchemaPath === cacheKey || activeSchemaPath === resolvedPath) {
+            renderSchemaExplorer(loadedSchemas, activeDiagnostics);
+          }
+        }
+      } catch (err) {
+        if (fetchEpoch === schemaCacheEpoch && activeSchemaPath === cacheKey) {
+          renderSchemaExplorer(null, activeDiagnostics, {
+            error: 'Failed to load provider schemas (' + (err && err.message ? err.message : 'network error') + ').'
+          });
+        }
+      } finally {
+        delete schemaFetchInFlight[cacheKey];
+      }
+    })();
+
+    schemaFetchInFlight[cacheKey] = reqPromise;
+    return reqPromise;
+  }
+
+  function renderPolicyPicker(availablePolicies, activeName, isEmpty) {
+    const picker = document.getElementById('verify-policy-picker');
+    if (!picker) return;
+
+    const policies = Array.isArray(availablePolicies) ? availablePolicies.filter(Boolean) : [];
+    if (isEmpty || policies.length === 0) {
+      picker.innerHTML = '<span class="code-inline">No policies loaded</span>';
+      return;
+    }
+
+    picker.innerHTML = policies.map(function (polName) {
+      const isSelected = polName === activeName;
+      return (
+        '<button type="button" class="deep-link-btn" data-select-policy="' + escapeHtml(polName) + '" aria-pressed="' + (isSelected ? 'true' : 'false') + '">' +
+          escapeHtml(polName) +
+        '</button>'
+      );
+    }).join('');
+
+    picker.querySelectorAll('[data-select-policy]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        selectAndVerifyPolicy(btn.getAttribute('data-select-policy'));
+      });
+    });
+  }
+
+  async function selectAndVerifyPolicy(policyName) {
+    if (!policyName || activeWorkspaceEmpty) return;
+    const targetRelPath = resolvePolicyRelPath(policyName);
+    const activeBtn = document.querySelector('#verify-policy-picker [data-select-policy="' + CSS.escape(policyName) + '"]');
+    if (activeBtn) activeBtn.setAttribute('aria-busy', 'true');
+
+    try {
+      if (activeCustomUploaded) {
+        const res = await fetch('/api/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            policy_path: targetRelPath,
+            schema_path: activeSchemaPath
+          })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.active_policy) activePolicyRelPath = data.active_policy;
+          if (data.active_policy_name) activePolicyFile = data.active_policy_name;
+          activeDiagnostics = Array.isArray(data.diagnostics) ? data.diagnostics : [];
+          if (data.raw_policy_source !== undefined && activePolicyFile) {
+            policySources[activePolicyFile] = data.raw_policy_source;
+          }
+          const polPill = document.getElementById('active-policy-pill');
+          if (polPill) polPill.textContent = activePolicyFile;
+          renderPolicyPicker(activeAvailablePolicies, activePolicyFile, false);
+          renderPolicySourceLines(activePolicyFile, data.raw_policy_source || policySources[activePolicyFile] || '', activeDiagnostics);
+          renderFixtureAssertions(activeDiagnostics);
+          if (Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
+            renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], activeDiagnostics);
+          } else if (root.getAttribute('data-view') === 'verify') {
+            ensureSchemasLoadedForStageB();
+          }
+          updateCliPreview(root.getAttribute('data-view') || 'verify');
+          return;
+        }
+      } else {
+        const res = await fetch('/api/workspace/configure', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'paths',
+            policy_path: targetRelPath,
+            schema_path: activeSchemaPath,
+            corpus_dir: activeCorpusDir,
+            repos_dir: activeReposDir
+          })
+        });
+        if (res.ok) {
+          const ws = await res.json();
+          renderFullWorkspaceFromAPI(ws);
+          return;
+        }
+      }
+      announceStatus('Failed to load policy ' + policyName + '.', 'assertive');
+    } catch (_err) {
+      announceStatus('Network error while loading policy ' + policyName + '.', 'assertive');
+    } finally {
+      if (activeBtn) activeBtn.removeAttribute('aria-busy');
+    }
   }
 
   function renderPolicySourceLines(policyFile, sourceText, diagnostics, options) {
@@ -408,27 +919,30 @@
 
     if (diagnostics && diagnostics.length > 0) {
       const firstDiag = diagnostics[0];
-      const lineNum = (firstDiag && firstDiag.line) || 14;
-      const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || 'https_only_enabled';
-      const resType = (firstDiag && firstDiag.resource_type) || 'azurerm_storage_account';
+      const lineNum = (firstDiag && firstDiag.line) || 1;
+      const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || '';
+      const resType = (firstDiag && firstDiag.resource_type) || '';
       if (banner) {
         banner.hidden = false;
         const countLabel = diagnostics.length + ' schema error' + (diagnostics.length === 1 ? '' : 's');
         const listItems = diagnostics.map(function (d, idx) {
           const diagId = 'diag-item-' + (idx + 1);
-          const lineLabel = d && d.line ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
-          const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
-          const resType = (d && d.resource_type) || '';
+          const hasLine = Boolean(d && d.line);
+          const lineLabel = hasLine ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
+          const itemAttrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+          const itemResType = (d && d.resource_type) || '';
           const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
-          let detailHtml = '<strong>' + lineLabel + '</strong>';
-          if (attrPath) {
-            detailHtml += ': <code>' + escapeHtml(attrPath) + '</code>';
+          let detailHtml = hasLine
+            ? '<button type="button" class="diagnostic-jump-btn" data-jump-line="' + escapeHtml(d.line) + '">' + lineLabel + '</button>'
+            : '<strong>' + lineLabel + '</strong>';
+          if (itemAttrPath) {
+            detailHtml += ': <code>' + escapeHtml(itemAttrPath) + '</code>';
           }
-          if (resType) {
-            detailHtml += ' on <code>' + escapeHtml(resType) + '</code>';
+          if (itemResType) {
+            detailHtml += ' on <code>' + escapeHtml(itemResType) + '</code>';
           }
           detailHtml += ' &mdash; ' + escapeHtml(msg);
-          return '<li id="' + diagId + '" class="diagnostic-item">' + detailHtml + '</li>';
+          return '<li id="' + diagId + '" class="diagnostic-item"' + (hasLine ? (' data-jump-line="' + escapeHtml(d.line) + '"') : '') + '>' + detailHtml + '</li>';
         }).join('');
         banner.innerHTML =
           '<div class="diagnostic-banner-heading">' +
@@ -439,6 +953,7 @@
             '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
           '</div>' +
           '<ul class="diagnostic-list">' + listItems + '</ul>';
+        bindDiagnosticJumpHandlers(banner);
       }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
@@ -454,11 +969,8 @@
             policyFile +
             ' at line ' +
             lineNum +
-            ' (' +
-            attrPath +
-            ' on ' +
-            resType +
-            ').',
+            (attrPath ? (' (' + attrPath + (resType ? (' on ' + resType) : '') + ')') : '') +
+            '.',
           'assertive'
         );
       }
@@ -472,9 +984,10 @@
             '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
           '</div>' +
           '<ul class="diagnostic-list">' +
-            '<li id="diag-item-1" class="diagnostic-item"><strong>Line 14</strong>: <code>https_only_enabled</code> on <code>azurerm_storage_account</code> &mdash; Attribute does not exist in provider schema.</li>' +
-            '<li id="diag-item-2" class="diagnostic-item"><strong>Line 30</strong>: <code>invalid_encrypt</code> on <code>aws_s3_bucket</code> &mdash; Attribute does not exist in provider schema.</li>' +
+            '<li id="diag-item-1" class="diagnostic-item" data-jump-line="14"><button type="button" class="diagnostic-jump-btn" data-jump-line="14">Line 14</button>: <code>https_only_enabled</code> on <code>azurerm_storage_account</code> &mdash; Attribute does not exist in provider schema.</li>' +
+            '<li id="diag-item-2" class="diagnostic-item" data-jump-line="30"><button type="button" class="diagnostic-jump-btn" data-jump-line="30">Line 30</button>: <code>invalid_encrypt</code> on <code>aws_s3_bucket</code> &mdash; Attribute does not exist in provider schema.</li>' +
           '</ul>';
+        bindDiagnosticJumpHandlers(banner);
       }
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
@@ -517,10 +1030,10 @@
         if (lineDiags && lineDiags.length > 0) {
           const summaryParts = lineDiags.map(function (entry) {
             const d = entry.diag;
-            const attrPath = (d && (d.invalid_path || d.attribute_path)) || '';
-            const resType = (d && d.resource_type) ? (' on ' + d.resource_type) : '';
+            const itemAttrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+            const itemResType = (d && d.resource_type) ? (' on ' + d.resource_type) : '';
             const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
-            return (attrPath ? (attrPath + resType + ': ') : '') + msg;
+            return (itemAttrPath ? (itemAttrPath + itemResType + ': ') : '') + msg;
           });
           const srText = 'Error on line ' + ln + ': ' + summaryParts.join('; ') + ' ';
           const targetId = lineDiags[0].diagId;
@@ -529,9 +1042,9 @@
               '<span aria-hidden="true">[ERR]</span>' +
               '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
             '</a>';
-          return '<div class="code-line line-error"><span class="code-ln">' + ln + '</span><span class="code-src">' + markerHtml + escapeHtml(lineText) + '</span></div>';
+          return '<div id="rego-line-' + ln + '" data-line="' + ln + '" class="code-line line-error"><span class="code-ln">' + ln + '</span><span class="code-src">' + markerHtml + escapeHtml(lineText) + '</span></div>';
         }
-        return '<div class="code-line"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
+        return '<div id="rego-line-' + ln + '" data-line="' + ln + '" class="code-line"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
       }).join('');
       return;
     }
@@ -563,9 +1076,9 @@
               '<span aria-hidden="true">[ERR]</span>' +
               '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
             '</a>';
-          return '<div class="code-line line-error"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + markerHtml + escapeHtml(l[1]) + '</span></div>';
+          return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line line-error"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + markerHtml + escapeHtml(l[1]) + '</span></div>';
         }
-        return '<div class="code-line"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     } else {
       code.innerHTML = [
@@ -579,7 +1092,7 @@
         ['48', '  violation := {"rule_id": "AZURE-STORAGE-HTTPS-001", "severity": "HIGH"}', ''],
         ['61', '}', '']
       ].map(function (l) {
-        return '<div class="code-line ' + l[2] + '"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line ' + l[2] + '"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
       }).join('');
     }
   }
@@ -818,6 +1331,23 @@
     applyCardBadge(provGcpBadge, 'google', '');
   }
 
+  function updateVerdictRemediateButton(patchCount, skippedCount) {
+    const remediateBtn = document.getElementById('btn-verdict-remediate');
+    if (!remediateBtn) return;
+    const patches = Number(patchCount) || 0;
+    const skipped = Number(skippedCount) || 0;
+    if (patches > 0) {
+      remediateBtn.textContent = 'Review ' + patches + ' Surgical HCL ' + (patches === 1 ? 'Patch' : 'Patches');
+      remediateBtn.disabled = false;
+    } else if (skipped > 0) {
+      remediateBtn.textContent = 'Review ' + skipped + ' Manual ' + (skipped === 1 ? 'Diagnostic' : 'Diagnostics');
+      remediateBtn.disabled = false;
+    } else {
+      remediateBtn.textContent = 'No Patches Staged';
+      remediateBtn.disabled = true;
+    }
+  }
+
   function renderVerdictAndTelemetry(opts) {
     const stateName = opts.stateName || 'violations-detected';
     const isEmpty = stateName === 'empty';
@@ -829,6 +1359,9 @@
     const diags = Array.isArray(opts.diagnostics) ? opts.diagnostics : [];
     const patchCount = opts.patchCount !== undefined ? opts.patchCount : 0;
     const skippedCount = opts.skippedCount !== undefined ? opts.skippedCount : 0;
+
+    const noPendingPatches = isEmpty || stateName === 'enforce-ready';
+    updateVerdictRemediateButton(noPendingPatches ? 0 : patchCount, noPendingPatches ? 0 : skippedCount);
 
     const stamp = document.getElementById('verdict-stamp');
     const astPill = document.getElementById('verdict-ast-pill');
@@ -865,7 +1398,7 @@
 
     if (stateName === 'fail-open-caught') {
       const firstLine = (diags[0] && diags[0].line) ? diags[0].line : 14;
-      const firstAttr = (diags[0] && diags[0].attribute_path) ? diags[0].attribute_path : 'https_only_enabled';
+      const firstAttr = (diags[0] && (diags[0].invalid_path || diags[0].attribute_path)) ? (diags[0].invalid_path || diags[0].attribute_path) : 'https_only_enabled';
       if (stamp) {
         stamp.className = 'badge-stamp stamp-blocked';
         stamp.textContent = '[FAIL-OPEN CAUGHT] SCHEMA TYPO AT LINE ' + firstLine;
@@ -937,6 +1470,7 @@
 
   function renderFullWorkspaceFromAPI(ws) {
     if (!ws) return;
+    const prevCustomUploaded = activeCustomUploaded;
     const isEmpty = Boolean(ws.empty_workspace) || ws.state === 'empty';
     const stateName = isEmpty ? 'empty' : (ws.state || 'violations-detected');
 
@@ -950,12 +1484,23 @@
       b.setAttribute('aria-pressed', b.getAttribute('data-set-state') === stateName ? 'true' : 'false');
     });
 
-    if (ws.active_policy) activePolicyRelPath = ws.active_policy;
-    if (ws.active_policy_name) activePolicyFile = ws.active_policy_name;
+    activeWorkspaceEmpty = isEmpty;
+    activeCustomUploaded = Boolean(ws.custom_uploaded);
+    if (isEmpty || prevCustomUploaded !== activeCustomUploaded) {
+      invalidateSchemaCache();
+    }
+
+    if (ws.active_policy !== undefined) activePolicyRelPath = ws.active_policy;
+    if (ws.active_policy_name !== undefined) activePolicyFile = ws.active_policy_name;
     if (ws.corpus_dir !== undefined) activeCorpusDir = ws.corpus_dir;
     if (ws.schema_path !== undefined) activeSchemaPath = ws.schema_path;
     if (ws.repos_dir !== undefined) activeReposDir = ws.repos_dir;
     if (ws.allow_write !== undefined) workspaceAllowWrite = Boolean(ws.allow_write);
+    if (Array.isArray(ws.available_policies)) {
+      activeAvailablePolicies = ws.available_policies.slice();
+    } else if (isEmpty) {
+      activeAvailablePolicies = [];
+    }
 
     if (ws.raw_policy_source && activePolicyFile) {
       policySources[activePolicyFile] = ws.raw_policy_source;
@@ -967,6 +1512,7 @@
     const totalRes = bt.total_resources || 0;
     const totalViolations = bt.total_violations || 0;
     const diags = (ws.verification && ws.verification.diagnostics) ? ws.verification.diagnostics : [];
+    activeDiagnostics = diags;
     const patches = Array.isArray(ws.patches) ? ws.patches : [];
     liveSkipped = (!isEmpty && Array.isArray(ws.skipped)) ? ws.skipped : [];
     const rows = Array.isArray(ws.snapshot_rows) ? ws.snapshot_rows : [];
@@ -984,12 +1530,15 @@
         const prefix = ws.custom_uploaded ? 'uploaded/' + (ws.corpus_dir || 'plans') : (ws.corpus_dir || 'testdata/plans');
         corpusPill.textContent = prefix + ' (' + totalRepos + ' repo' + (totalRepos === 1 ? '' : 's') + ' · ' + totalRes + ' resource' + (totalRes === 1 ? '' : 's') + ')';
       }
+      corpusPill.title = corpusPill.textContent;
     }
     if (schemaPill) {
       schemaPill.textContent = isEmpty ? 'None loaded' : (ws.schema_path || 'multicloud_schema.json');
+      schemaPill.title = schemaPill.textContent;
     }
     if (polPill) {
       polPill.textContent = isEmpty ? 'No policy loaded' : (ws.active_policy_name || 'storage_encryption.rego');
+      polPill.title = polPill.textContent;
     }
     if (evalEl && ws.eval_duration_ms !== undefined) {
       evalEl.textContent = 'Eval: ' + ws.eval_duration_ms + 'ms · ' + (ws.workers || 8) + ' Workers';
@@ -1012,12 +1561,41 @@
     updateProviderFilterCountsAndStrip(rows, stateName, isEmpty);
     renderSnapshotRowsTable(rows, stateName, isEmpty);
 
-    // Update Stage B Policy Source
+    // Update Stage B Policy Picker, Policy Source, Schema Explorer & Fixture Assertions
+    renderPolicyPicker(activeAvailablePolicies, activePolicyFile, isEmpty);
     renderPolicySourceLines(
       isEmpty ? 'No policy loaded' : activePolicyFile,
       isEmpty ? '' : (ws.raw_policy_source || policySources[activePolicyFile] || null),
       diags
     );
+    renderFixtureAssertions(diags);
+
+    if (!isEmpty && ws.schemas && typeof ws.schemas === 'object' && Object.keys(ws.schemas).length > 0 && activeSchemaPath) {
+      schemaCacheByPath[activeSchemaPath] = ws.schemas;
+    }
+
+    if (root.getAttribute('data-view') === 'verify') {
+      ensureSchemasLoadedForStageB();
+    } else if (isEmpty) {
+      renderSchemaExplorer(null, diags);
+    } else if (activeSchemaPath && Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
+      renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], diags);
+    } else {
+      updateSchemaSubtitleAndHeading();
+    }
+
+    // Map each patch_key (and repo_name) to its workspace-relative plan source_path
+    patchPlanPaths = {};
+    rows.forEach(function (r) {
+      const src = r && r.source_path ? String(r.source_path).replace(/\\/g, '/') : '';
+      if (!src) return;
+      if (r.patch_key) {
+        patchPlanPaths[r.patch_key] = src;
+      }
+      if (r.repo_name && !patchPlanPaths[r.repo_name]) {
+        patchPlanPaths[r.repo_name] = src;
+      }
+    });
 
     // Update Stage C Patches
     livePatches = {};
@@ -1033,6 +1611,8 @@
       ];
       livePatches[key] = {
         title: 'Unified Git Diff · ' + fp,
+        filePath: fp,
+        planPath: patchPlanPaths[key] || (p.repo_name && patchPlanPaths[p.repo_name]) || (fallbackPatches[key] ? fallbackPatches[key].planPath : ''),
         addr: p.resource_address || '',
         attr: attrStr,
         rawPatch: p.unified_diff || '',
@@ -1057,8 +1637,11 @@
       }
     }
 
+    hideFeedbackBanner(document.getElementById('stage-c-error-banner'));
+    hideFeedbackBanner(document.getElementById('stage-c-status-banner'));
     renderSkippedDiagnosticsPanel();
     renderPatch(activePatchKey);
+    updateStageCApplyControls();
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
@@ -1090,7 +1673,10 @@
     const isEnforceReady = stateName === 'enforce-ready';
 
     activePolicyFile = isFailOpen ? 'broken_fail_open.rego' : 'storage_encryption.rego';
-    if (polPill) polPill.textContent = activePolicyFile;
+    if (polPill) {
+      polPill.textContent = activePolicyFile;
+      polPill.title = activePolicyFile;
+    }
 
     const totalRepos = override.totalRepos !== undefined ? override.totalRepos : 3;
     const blockedRepos = override.blockedRepos !== undefined ? override.blockedRepos : (isEnforceReady || isFailOpen ? 0 : 3);
@@ -1130,6 +1716,7 @@
     } else {
       renderPolicySourceLines('storage_encryption.rego', policySources['storage_encryption.rego'] || null, []);
     }
+    updateStageCApplyControls();
     updateCliPreview(root.getAttribute('data-view') || 'backtest');
   }
 
@@ -1211,19 +1798,6 @@
   bindDynamicTableActions();
   bindPatchSelectButtons();
 
-  // Select policy buttons in Stage B
-  document.querySelectorAll('[data-select-policy]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      const pol = btn.getAttribute('data-select-policy');
-      activePolicyFile = pol;
-      if (pol === 'broken_fail_open.rego') {
-        syncFromServerState('fail-open-caught');
-      } else {
-        syncFromServerState('violations-detected');
-      }
-    });
-  });
-
   // Provider filter buttons in Stage A
   filterBtns.forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -1300,6 +1874,7 @@
       const tfInput = document.getElementById('upload-tf-files');
 
       clearFieldError(uploadErrorInputs, statusEl);
+      submitUploadBtn.disabled = true;
       submitUploadBtn.setAttribute('aria-busy', 'true');
 
       try {
@@ -1333,37 +1908,29 @@
         const uploadingMsg = 'Uploading & evaluating in local sandbox...';
         if (statusEl) statusEl.textContent = uploadingMsg;
         announceStatus(uploadingMsg, 'polite');
-        const res = await fetch('/api/workspace/upload', {
+        const data = await requestJSON('/api/workspace/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             plan_files: planFiles,
             policy_file: policyFile,
             schema_file: schemaFile,
-            use_builtin_schema: builtinSchemaChk ? builtinSchemaChk.checked : true,
+            use_builtin_schema: schemaFile ? false : (builtinSchemaChk ? builtinSchemaChk.checked : true),
             tf_files: tfFiles
           })
         });
-        let data = {};
-        try {
-          data = await res.json();
-        } catch (_parseErr) {
-          data = {};
-        }
-        if (!res.ok) {
-          setFieldError(uploadErrorInputs, statusEl, 'Error: ' + (data.error || ('Upload failed (HTTP ' + res.status + ')')));
-          return;
-        }
         const successMsg = 'Loaded ' + planFiles.length + ' plan(s) into local sandbox.';
         if (statusEl) {
           statusEl.textContent = successMsg;
         }
         announceStatus(successMsg, 'polite');
+        invalidateSchemaCache();
         renderFullWorkspaceFromAPI(data);
         setLoaderDrawerOpen(false);
       } catch (err) {
-        setFieldError(uploadErrorInputs, statusEl, 'Upload failed: ' + (err && err.message ? err.message : 'network error'));
+        setFieldError(uploadErrorInputs, statusEl, 'Upload failed: ' + formatRequestError(err));
       } finally {
+        submitUploadBtn.disabled = false;
         submitUploadBtn.removeAttribute('aria-busy');
       }
     });
@@ -1371,6 +1938,7 @@
 
   const applyPathsBtn = document.getElementById('btn-apply-paths');
   const pathStatusEl = document.getElementById('cfg-paths-status-msg');
+  const pathErrorBanner = document.getElementById('cfg-paths-error-banner');
   const cfgCorpusInput = document.getElementById('cfg-corpus-dir');
   const cfgPolicyInput = document.getElementById('cfg-policy-path');
   const cfgSchemaInput = document.getElementById('cfg-schema-path');
@@ -1380,7 +1948,16 @@
   pathInputs.forEach(function (input) {
     if (!input) return;
     input.addEventListener('input', function () {
-      if (input.getAttribute('aria-invalid') === 'true' || (pathStatusEl && pathStatusEl.classList.contains('status-msg-error'))) {
+      if (
+        input.getAttribute('aria-invalid') === 'true' ||
+        (pathStatusEl && pathStatusEl.classList.contains('status-msg-error')) ||
+        (pathErrorBanner && !pathErrorBanner.hidden)
+      ) {
+        hideFeedbackBanner(pathErrorBanner);
+        pathInputs.forEach(function (field) {
+          if (field) removeDescribedBy(field, 'cfg-paths-error-banner');
+        });
+        if (pathStatusEl) pathStatusEl.hidden = false;
         clearFieldError(pathInputs, pathStatusEl, 'Ready to load workspace paths');
       }
     });
@@ -1393,11 +1970,17 @@
       const schemaVal = (cfgSchemaInput || {}).value || '';
       const reposVal = (cfgReposInput || {}).value || '';
 
+      hideFeedbackBanner(pathErrorBanner);
+      pathInputs.forEach(function (field) {
+        if (field) removeDescribedBy(field, 'cfg-paths-error-banner');
+      });
+      if (pathStatusEl) pathStatusEl.hidden = false;
       clearFieldError(pathInputs, pathStatusEl, 'Loading workspace paths...');
+      applyPathsBtn.disabled = true;
       applyPathsBtn.setAttribute('aria-busy', 'true');
 
       try {
-        const res = await fetch('/api/workspace/configure', {
+        const payload = await requestJSON('/api/workspace/configure', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1408,32 +1991,36 @@
             repos_dir: reposVal
           })
         });
-        let payload = {};
-        try {
-          payload = await res.json();
-        } catch (_parseErr) {
-          payload = {};
-        }
-        if (!res.ok) {
-          const errMsg = payload.error
-            ? ('Workspace path error: ' + payload.error)
-            : ('Failed to load workspace paths (HTTP ' + res.status + ').');
-          setFieldError(pathInputs, pathStatusEl, errMsg);
-          return;
-        }
         if (pathStatusEl) {
+          pathStatusEl.hidden = false;
           pathStatusEl.textContent = 'Workspace paths loaded.';
         }
         announceStatus('Workspace paths loaded. ' + getVerdictAnnouncement(payload), 'polite');
+        invalidateSchemaCache();
         renderFullWorkspaceFromAPI(payload);
         setLoaderDrawerOpen(false);
       } catch (err) {
-        setFieldError(
-          pathInputs,
-          pathStatusEl,
-          'Workspace path request failed: ' + (err && err.message ? err.message : 'network error')
+        const errMsg = formatRequestError(err);
+        setFieldError(pathInputs, pathStatusEl, 'Workspace path error: ' + errMsg);
+        if (pathStatusEl) pathStatusEl.hidden = true;
+        pathInputs.forEach(function (field) {
+          if (field) addDescribedBy(field, 'cfg-paths-error-banner');
+        });
+        showFeedbackBanner(
+          pathErrorBanner,
+          'error',
+          'Workspace Path Error:',
+          ensureSentence(errMsg) + ' Edit the path above and retry.',
+          {
+            id: 'btn-retry-apply-paths',
+            label: 'Retry Loading Paths',
+            onClick: function () {
+              applyPathsBtn.click();
+            }
+          }
         );
       } finally {
+        applyPathsBtn.disabled = false;
         applyPathsBtn.removeAttribute('aria-busy');
       }
     });
@@ -1442,6 +2029,7 @@
   const loadDemoBtn = document.getElementById('btn-load-demo-corpus');
   if (loadDemoBtn) {
     loadDemoBtn.addEventListener('click', async function () {
+      invalidateSchemaCache();
       await syncFromServerState('violations-detected');
       setLoaderDrawerOpen(false);
     });
@@ -1450,6 +2038,7 @@
   const clearWorkspaceBtn = document.getElementById('btn-clear-workspace');
   if (clearWorkspaceBtn) {
     clearWorkspaceBtn.addEventListener('click', async function () {
+      invalidateSchemaCache();
       await syncFromServerState('empty');
       setLoaderDrawerOpen(false);
     });
@@ -1461,6 +2050,18 @@
   const verifyLiveBtn = document.getElementById('btn-verify-live');
   const resetEditorBtn = document.getElementById('btn-reset-editor');
   const liveTextarea = document.getElementById('rego-live-textarea');
+  const regoEditorErrorEl = document.getElementById('rego-editor-error');
+  const regoEditorStatusEl = document.getElementById('rego-editor-status');
+
+  if (liveTextarea) {
+    liveTextarea.addEventListener('input', function () {
+      if (liveTextarea.getAttribute('aria-invalid') === 'true' || (regoEditorErrorEl && !regoEditorErrorEl.hidden)) {
+        liveTextarea.removeAttribute('aria-invalid');
+        removeDescribedBy(liveTextarea, 'rego-editor-error');
+        hideFeedbackBanner(regoEditorErrorEl);
+      }
+    });
+  }
 
   if (toggleEditorBtn && editorWrap) {
     toggleEditorBtn.addEventListener('click', function () {
@@ -1481,9 +2082,14 @@
   if (verifyLiveBtn && liveTextarea) {
     verifyLiveBtn.addEventListener('click', async function () {
       const content = liveTextarea.value;
+      hideFeedbackBanner(regoEditorErrorEl);
+      hideFeedbackBanner(regoEditorStatusEl);
+      liveTextarea.removeAttribute('aria-invalid');
+      removeDescribedBy(liveTextarea, 'rego-editor-error');
+      verifyLiveBtn.disabled = true;
       verifyLiveBtn.setAttribute('aria-busy', 'true');
       try {
-        const res = await fetch('/api/backtest', {
+        const data = await requestJSON('/api/backtest', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1491,53 +2097,71 @@
             policy_content: content
           })
         });
-        if (res.ok) {
-          const data = await res.json();
-          const diags = data.diagnostics || [];
-          if (diags.length > 0) {
-            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
-            applyDomState('fail-open-caught', { diagCount: diags.length, diagnostics: diags });
-          } else if (data.blocked_plans_count === 0) {
-            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
-            applyDomState('enforce-ready');
-            announceStatus('Live verification complete: 0 repositories blocked, safe to enforce.', 'polite');
-          } else {
-            const totalRepos = data.total_repos_analyzed || 3;
-            renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
-            applyDomState('violations-detected', {
-              totalRepos: totalRepos,
-              blockedRepos: data.blocked_plans_count,
-              totalViolations: data.total_violations
-            });
-            announceStatus(
-              'Live verification complete: ' +
-                data.blocked_plans_count +
-                ' of ' +
-                totalRepos +
-                ' repositories blocked with ' +
-                data.total_violations +
-                ' violation' +
-                (data.total_violations === 1 ? '' : 's') +
-                '.',
-              'polite'
-            );
-          }
-        } else {
-          let errData = {};
-          try {
-            errData = await res.json();
-          } catch (_parseErr) {
-            errData = {};
-          }
-          announceStatus(
-            'Live verification failed: ' + (errData.error || ('HTTP ' + res.status)),
-            'assertive'
-          );
+        const diags = data.diagnostics || [];
+        activeDiagnostics = diags;
+        renderFixtureAssertions(diags);
+        if (activeSchemaPath && Object.prototype.hasOwnProperty.call(schemaCacheByPath, activeSchemaPath)) {
+          renderSchemaExplorer(schemaCacheByPath[activeSchemaPath], diags);
         }
-      } catch (_err) {
-        renderPolicySourceLines(activePolicyFile, content, [], { announce: false });
-        announceStatus('Live verification failed due to a network error.', 'assertive');
+        if (diags.length > 0) {
+          renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
+          applyDomState('fail-open-caught', { diagCount: diags.length, diagnostics: diags });
+          showFeedbackBanner(
+            regoEditorStatusEl,
+            'info',
+            'Schema check complete:',
+            diags.length + ' undefined schema attribute' + (diags.length === 1 ? '' : 's') + ' detected. Review diagnostics above.'
+          );
+        } else if (data.blocked_plans_count === 0) {
+          renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
+          applyDomState('enforce-ready');
+          showFeedbackBanner(
+            regoEditorStatusEl,
+            'success',
+            'Live verification complete:',
+            '0 repositories blocked across corpus (safe to enforce).'
+          );
+          announceStatus('Live verification complete: 0 repositories blocked, safe to enforce.', 'polite');
+        } else {
+          const totalRepos = data.total_repos_analyzed || 3;
+          renderPolicySourceLines(activePolicyFile, content, diags, { announce: false });
+          applyDomState('violations-detected', {
+            totalRepos: totalRepos,
+            blockedRepos: data.blocked_plans_count,
+            totalViolations: data.total_violations
+          });
+          const summaryMsg =
+            data.blocked_plans_count +
+            ' of ' +
+            totalRepos +
+            ' repositories blocked with ' +
+            data.total_violations +
+            ' violation' +
+            (data.total_violations === 1 ? '' : 's') +
+            '.';
+          showFeedbackBanner(regoEditorStatusEl, 'info', 'Live verification complete:', summaryMsg);
+          announceStatus('Live verification complete: ' + summaryMsg, 'polite');
+        }
+      } catch (err) {
+        const errMsg = formatRequestError(err);
+        liveTextarea.setAttribute('aria-invalid', 'true');
+        addDescribedBy(liveTextarea, 'rego-editor-error');
+        showFeedbackBanner(
+          regoEditorErrorEl,
+          'error',
+          'Live Verification Failed:',
+          ensureSentence(errMsg) + ' Previous AST status preserved.',
+          {
+            id: 'btn-retry-verify-live',
+            label: 'Retry Verification',
+            onClick: function () {
+              verifyLiveBtn.click();
+            }
+          }
+        );
+        announceStatus('Live verification failed: ' + errMsg, 'assertive');
       } finally {
+        verifyLiveBtn.disabled = false;
         verifyLiveBtn.removeAttribute('aria-busy');
       }
     });
@@ -1547,36 +2171,107 @@
     resetEditorBtn.addEventListener('click', function () {
       const orig = policySources[activePolicyFile] || '';
       liveTextarea.value = orig;
-      syncFromServerState(activePolicyFile === 'broken_fail_open.rego' ? 'fail-open-caught' : 'violations-detected');
+      liveTextarea.removeAttribute('aria-invalid');
+      removeDescribedBy(liveTextarea, 'rego-editor-error');
+      hideFeedbackBanner(regoEditorErrorEl);
+      hideFeedbackBanner(regoEditorStatusEl);
+      selectAndVerifyPolicy(activePolicyFile);
     });
   }
 
-  // Stage C Apply Patch button
+  // Stage C Apply Patch buttons (selected repository vs. all repositories)
   const applyPatchBtn = document.getElementById('btn-apply-patch');
-  if (applyPatchBtn) {
-    applyPatchBtn.addEventListener('click', async function () {
-      applyPatchBtn.setAttribute('aria-busy', 'true');
-      try {
-        const res = await fetch('/api/apply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo: 'all', write: Boolean(workspaceAllowWrite) })
-        });
-        if (res.ok) {
-          const ws = await res.json();
-          renderFullWorkspaceFromAPI(ws);
-          setView('backtest', { focusTarget: 'panel-heading' });
-          announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
-          return;
+  const applyAllPatchesBtn = document.getElementById('btn-apply-all-patches');
+  const stageCErrorBanner = document.getElementById('stage-c-error-banner');
+  const stageCStatusBanner = document.getElementById('stage-c-status-banner');
+
+  async function runStageCApply(scope, triggerBtn) {
+    const targetRepo = scope === 'all' ? 'all' : activePatchKey;
+    if (scope !== 'all' && !targetRepo) {
+      showFeedbackBanner(
+        stageCErrorBanner,
+        'error',
+        'No Patch Selected:',
+        'Select a staged repository patch before applying.'
+      );
+      announceStatus('Select a staged repository patch before applying.', 'assertive');
+      return;
+    }
+
+    hideFeedbackBanner(stageCErrorBanner);
+    hideFeedbackBanner(stageCStatusBanner);
+    stageCApplyInFlight = true;
+    updateStageCApplyControls();
+    if (triggerBtn) triggerBtn.setAttribute('aria-busy', 'true');
+
+    try {
+      const ws = await requestJSON('/api/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: targetRepo, write: Boolean(workspaceAllowWrite) })
+      });
+      renderFullWorkspaceFromAPI(ws);
+      const appliedCount = typeof ws.applied_count === 'number' ? ws.applied_count : 0;
+      const scopeLabel = targetRepo === 'all' ? 'all repositories' : targetRepo;
+      const modeLabel = ws.written_to_disk
+        ? 'written to disk (--write)'
+        : 'in-memory sandbox (no disk files modified)';
+      const summaryText =
+        'Applied ' +
+        appliedCount +
+        ' patch' +
+        (appliedCount === 1 ? '' : 'es') +
+        ' for ' +
+        scopeLabel +
+        ' (' +
+        modeLabel +
+        ').';
+      showFeedbackBanner(
+        stageCStatusBanner,
+        'success',
+        'Remediation Complete:',
+        summaryText,
+        {
+          id: 'btn-stage-c-goto-backtest',
+          label: 'View Updated Stage A Matrix →',
+          onClick: function () {
+            setView('backtest', { focusTarget: 'panel-heading' });
+          }
         }
-      } catch (_err) {
-        // Fallback
-      } finally {
-        applyPatchBtn.removeAttribute('aria-busy');
-      }
-      const ws = await syncFromServerState('enforce-ready');
-      setView('backtest', { focusTarget: 'panel-heading' });
-      announceStatus('Remediation patches applied. ' + getVerdictAnnouncement(ws), 'polite');
+      );
+      announceStatus(summaryText + ' ' + getVerdictAnnouncement(ws), 'polite');
+    } catch (err) {
+      const errMsg = formatRequestError(err);
+      showFeedbackBanner(
+        stageCErrorBanner,
+        'error',
+        'Remediation Failed:',
+        errMsg,
+        {
+          id: 'btn-retry-stage-c-apply',
+          label: 'Retry',
+          onClick: function () {
+            runStageCApply(scope, triggerBtn);
+          }
+        }
+      );
+      announceStatus('Remediation failed: ' + errMsg, 'assertive');
+    } finally {
+      stageCApplyInFlight = false;
+      if (triggerBtn) triggerBtn.removeAttribute('aria-busy');
+      updateStageCApplyControls();
+    }
+  }
+
+  if (applyPatchBtn) {
+    applyPatchBtn.addEventListener('click', function () {
+      runStageCApply('selected', applyPatchBtn);
+    });
+  }
+
+  if (applyAllPatchesBtn) {
+    applyAllPatchesBtn.addEventListener('click', function () {
+      runStageCApply('all', applyAllPatchesBtn);
     });
   }
 
@@ -1612,6 +2307,68 @@
       } finally {
         runSimBtn.removeAttribute('aria-busy');
       }
+    });
+  }
+
+  // CLI Equivalent Copy button
+  const copyCliBtn = document.getElementById('btn-copy-cli');
+  let copyCliTimer = null;
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_err) {
+        // Fall back to temporary textarea when clipboard API is blocked (e.g. non-HTTPS contexts).
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    if (typeof ta.setSelectionRange === 'function') {
+      ta.setSelectionRange(0, text.length);
+    }
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch (_err) {
+      copied = false;
+    }
+    document.body.removeChild(ta);
+    return copied;
+  }
+
+  if (copyCliBtn) {
+    copyCliBtn.addEventListener('click', async function () {
+      const cliEl = document.getElementById('cli-cmd-preview');
+      const text = cliEl ? (cliEl.textContent || '').trim() : '';
+      if (!text) return;
+      const copied = await copyTextToClipboard(text);
+      if (copyCliTimer) {
+        clearTimeout(copyCliTimer);
+      }
+      if (copied) {
+        copyCliBtn.textContent = 'Copied';
+        copyCliBtn.setAttribute('data-copied', 'true');
+        announceStatus('CLI command copied to clipboard.', 'polite');
+      } else {
+        copyCliBtn.textContent = 'Copy failed';
+        copyCliBtn.removeAttribute('data-copied');
+        announceStatus('Unable to copy CLI command to clipboard.', 'assertive');
+      }
+      copyCliTimer = setTimeout(function () {
+        copyCliBtn.textContent = 'Copy';
+        copyCliBtn.removeAttribute('data-copied');
+        copyCliTimer = null;
+      }, 1800);
     });
   }
 
