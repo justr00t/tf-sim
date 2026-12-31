@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,7 +30,7 @@ func TestPackFS_EmbeddedCorpusIntegrity(t *testing.T) {
 		t.Fatalf("fs.WalkDir(policies.PackFS) failed: %v", err)
 	}
 
-	sort.Strings(files)
+	slices.Sort(files)
 	want := []string{
 		"aws/ebs.rego",
 		"aws/ec2.rego",
@@ -218,7 +218,7 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 			}
 
 			// Verify deterministic sorted order.
-			if !sort.StringsAreSorted(paths) {
+			if !slices.IsSorted(paths) {
 				t.Errorf("expected loaded policy paths to be deterministically sorted, got: %v", paths)
 			}
 		})
@@ -304,7 +304,7 @@ func TestLoadPolicies_FilesystemAndMixed(t *testing.T) {
 			}
 			paths1[i] = p.Path
 		}
-		if !sort.StringsAreSorted(paths1) {
+		if !slices.IsSorted(paths1) {
 			t.Errorf("expected sorted paths, got: %v", paths1)
 		}
 

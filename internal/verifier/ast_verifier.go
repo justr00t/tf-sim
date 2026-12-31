@@ -1,13 +1,13 @@
 package verifier
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/justr00t/tf-sim/internal/engine"
@@ -417,7 +417,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 	for k := range varTypeList {
 		varNames = append(varNames, k)
 	}
-	sort.Strings(varNames)
+	slices.Sort(varNames)
 
 	bindingSets := []map[string]string{{}}
 	for _, varName := range varNames {
@@ -748,7 +748,7 @@ func validateRuleRemediationPaths(r *ast.Rule, localVarTypes map[string]string, 
 			ruleResourceTypes = append(ruleResourceTypes, rt)
 		}
 	}
-	sort.Strings(ruleResourceTypes)
+	slices.Sort(ruleResourceTypes)
 
 	localTerms := extractLocalTermAssignments(r.Body)
 
@@ -1232,17 +1232,13 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 }
 
 func sortDiagnostics(diags []model.SchemaDiagnostic) {
-	sort.Slice(diags, func(i, j int) bool {
-		if diags[i].PolicyFile != diags[j].PolicyFile {
-			return diags[i].PolicyFile < diags[j].PolicyFile
-		}
-		if diags[i].Line != diags[j].Line {
-			return diags[i].Line < diags[j].Line
-		}
-		if diags[i].ResourceType != diags[j].ResourceType {
-			return diags[i].ResourceType < diags[j].ResourceType
-		}
-		return diags[i].InvalidPath < diags[j].InvalidPath
+	slices.SortFunc(diags, func(a, b model.SchemaDiagnostic) int {
+		return cmp.Or(
+			cmp.Compare(a.PolicyFile, b.PolicyFile),
+			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(a.ResourceType, b.ResourceType),
+			cmp.Compare(a.InvalidPath, b.InvalidPath),
+		)
 	})
 }
 
@@ -1353,7 +1349,7 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 					ruleIDs = append(ruleIDs, id)
 				}
 			}
-			sort.Strings(ruleIDs)
+			slices.Sort(ruleIDs)
 			fixtureDiags = append(fixtureDiags, model.SchemaDiagnostic{
 				PolicyFile:   policyFileLabel,
 				Line:         1,
@@ -1469,7 +1465,7 @@ func loadFixtureSnapshots(ctx context.Context, paths []string) ([]fixtureSnapsho
 		if len(jsonFiles) == 0 {
 			return nil, fmt.Errorf("fixture directory %q contains no .json plan files", rawPath)
 		}
-		sort.Strings(jsonFiles)
+		slices.Sort(jsonFiles)
 
 		for _, jf := range jsonFiles {
 			if err := ctx.Err(); err != nil {

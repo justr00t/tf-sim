@@ -1,13 +1,14 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -262,11 +263,11 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 	}
 
 	// 4. Deterministic sort: ResourceAddress ASC, RuleID ASC
-	sort.Slice(violations, func(i, j int) bool {
-		if violations[i].ResourceAddress != violations[j].ResourceAddress {
-			return violations[i].ResourceAddress < violations[j].ResourceAddress
-		}
-		return violations[i].RuleID < violations[j].RuleID
+	slices.SortFunc(violations, func(a, b model.PolicyViolation) int {
+		return cmp.Or(
+			cmp.Compare(a.ResourceAddress, b.ResourceAddress),
+			cmp.Compare(a.RuleID, b.RuleID),
+		)
 	})
 
 	nowFn := e.nowFn
@@ -429,7 +430,7 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 	for pkg := range packages {
 		pkgNames = append(pkgNames, pkg)
 	}
-	sort.Strings(pkgNames)
+	slices.Sort(pkgNames)
 
 	type entrypointSpec struct {
 		pkg        string
@@ -445,7 +446,7 @@ func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.Policy
 		for ep := range epMap {
 			epNames = append(epNames, ep)
 		}
-		sort.Strings(epNames)
+		slices.Sort(epNames)
 		for _, entrypoint := range epNames {
 			entrypoints = append(entrypoints, entrypointSpec{
 				pkg:        pkg,

@@ -10,7 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
@@ -526,7 +526,7 @@ func newTFWorkspace(ctx context.Context, roots resolvedRoots, tfDirLabel string)
 		return nil, fmt.Errorf("walking tfDir %q: %w", tfDirLabel, walkErr)
 	}
 
-	sort.Strings(tfFiles)
+	slices.Sort(tfFiles)
 	ws.parsedAll = make([]*parsedTFFile, 0, len(tfFiles))
 
 	for _, fullPath := range tfFiles {
@@ -593,7 +593,7 @@ func (ws *tfWorkspace) ensureDirLoaded(ctx context.Context, dirRel string) ([]*p
 			tfNames = append(tfNames, d.Name())
 		}
 	}
-	sort.Strings(tfNames)
+	slices.Sort(tfNames)
 
 	var loaded []*parsedTFFile
 	for _, name := range tfNames {
@@ -1449,7 +1449,7 @@ func toCtyValue(val any) (cty.Value, error) {
 		for k := range v {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		attrMap := make(map[string]cty.Value, len(v))
 		for _, k := range keys {
 			elemVal, err := toCtyValue(v[k])
