@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -3555,3 +3556,142 @@ func TestServer_StaticAccessibilityStructure(t *testing.T) {
 		}
 	})
 }
+
+func TestServer_LocalHelpers_RoutesResponsesAndPathChecks(t *testing.T) {
+	t.Run("HandlePost_RejectsNonPostAcrossAllSixRoutes", func(t *testing.T) {
+		srv := newTestServer(t)
+		for _, path := range []string{
+			"/api/workspace/upload",
+			"/api/workspace/configure",
+			"/api/verify",
+			"/api/backtest",
+			"/api/remediate",
+			"/api/apply",
+		} {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Errorf("GET %s: expected 405, got %d: %s", path, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("BuildApplyResponse_MapsAllFields", func(t *testing.T) {
+		ws := &WorkspaceResponse{
+			State:            StateEnforceReady,
+			EmptyWorkspace:   false,
+			CustomUploaded:   true,
+			ActivePolicy:     "policies/test.rego",
+			ActivePolicyName: "test.rego",
+			CorpusDir:        "corpus",
+			SchemaPath:       "schema.json",
+			ReposDir:         "repos",
+			EvalDurationMs:   42,
+			RawPolicySource:  "package terraform.policy",
+			Workers:          4,
+			Patches:          []PatchView{{Key: "repo-a", ResourceAddress: "aws_s3_bucket.b"}},
+			Skipped:          nil,
+			Backtest: &model.BlastRadiusReport{
+				TotalReposAnalyzed: 3,
+				BlockedPlansCount:  1,
+				TotalResources:     10,
+				TotalViolations:    2,
+			},
+		}
+
+		resetResp := buildApplyResponse(ws, false, false, 0)
+		if resetResp.Applied || resetResp.WrittenToDisk || resetResp.AppliedCount != 0 {
+			t.Fatalf("unexpected reset flags: %+v", resetResp)
+		}
+		if resetResp.Skipped == nil {
+			t.Fatalf("expected non-nil Skipped slice in reset response")
+		}
+		if resetResp.EvalMs != 42 || resetResp.TotalReposAnalyzed != 3 || resetResp.BlockedPlansCount != 1 || resetResp.TotalResources != 10 || resetResp.TotalViolations != 2 {
+			t.Fatalf("unexpected reset summary fields: %+v", resetResp)
+		}
+
+		appliedResp := buildApplyResponse(ws, true, true, 1)
+		if !appliedResp.Applied || !appliedResp.WrittenToDisk || appliedResp.AppliedCount != 1 {
+			t.Fatalf("unexpected applied flags: %+v", appliedResp)
+		}
+		if appliedResp.State != ws.State || appliedResp.ActivePolicy != ws.ActivePolicy || appliedResp.Workers != ws.Workers {
+			t.Fatalf("unexpected applied fields: %+v", appliedResp)
+		}
+	})
+
+	t.Run("IsPathEscape", func(t *testing.T) {
+		if !isPathEscape("..") {
+			t.Error("expected '..' to be treated as path escape")
+		}
+		if !isPathEscape(".." + string(filepath.Separator) + "secret.rego") {
+			t.Error("expected '../secret.rego' to be treated as path escape")
+		}
+		if isPathEscape("..hidden.rego") {
+			t.Error("expected '..hidden.rego' not to be treated as path escape")
+		}
+		if isPathEscape(filepath.Join("policies", "ok.rego")) {
+			t.Error("expected 'policies/ok.rego' not to be treated as path escape")
+		}
+	})
+
+	t.Run("PathAndSymlinkHelpers_PreserveEdgeCases", func(t *testing.T) {
+		rootDir := t.TempDir()
+		outsideDir := t.TempDir()
+
+		outsideRego := filepath.Join(outsideDir, "outside.rego")
+		if err := os.WriteFile(outsideRego, []byte("package terraform.policy\n"), 0o644); err != nil {
+			t.Fatalf("write outside rego: %v", err)
+		}
+
+		// resolvePathUnderRoot tolerates a non-existent target file under root.
+		gotAbs, gotRel, err := resolvePathUnderRoot(rootDir, "future/new_policy.rego")
+		if err != nil {
+			t.Fatalf("expected non-existent path under root to resolve, got err: %v", err)
+		}
+		if gotRel != "future/new_policy.rego" || !strings.HasSuffix(gotAbs, filepath.Join("future", "new_policy.rego")) {
+			t.Fatalf("unexpected resolved path: abs=%q rel=%q", gotAbs, gotRel)
+		}
+
+		// Dangling symlink: resolvePolicyFileUnderRoot wraps with custom message; readPolicyFileUnderRoot returns raw error.
+		danglingLink := filepath.Join(rootDir, "dangling.rego")
+		if err := os.Symlink(filepath.Join(rootDir, "does_not_exist.rego"), danglingLink); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, _, err := resolvePolicyFileUnderRoot(rootDir, "dangling.rego"); err == nil || !strings.Contains(err.Error(), "cannot resolve symlink") {
+			t.Errorf("resolvePolicyFileUnderRoot(dangling): expected 'cannot resolve symlink' error, got %v", err)
+		}
+		if _, err := readPolicyFileUnderRoot(rootDir, danglingLink); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("readPolicyFileUnderRoot(dangling): expected raw os.ErrNotExist, got %v", err)
+		}
+
+		// Escaping symlink: all three functions reject with ErrPathTraversal.
+		escapeLink := filepath.Join(rootDir, "escape.rego")
+		if err := os.Symlink(outsideRego, escapeLink); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, _, err := resolvePathUnderRoot(rootDir, "escape.rego"); !errors.Is(err, ErrPathTraversal) {
+			t.Errorf("resolvePathUnderRoot(escape): expected ErrPathTraversal, got %v", err)
+		}
+		if _, _, err := resolvePolicyFileUnderRoot(rootDir, "escape.rego"); !errors.Is(err, ErrPathTraversal) {
+			t.Errorf("resolvePolicyFileUnderRoot(escape): expected ErrPathTraversal, got %v", err)
+		}
+		if _, err := readPolicyFileUnderRoot(rootDir, escapeLink); !errors.Is(err, ErrPathTraversal) {
+			t.Errorf("readPolicyFileUnderRoot(escape): expected ErrPathTraversal, got %v", err)
+		}
+	})
+
+	t.Run("IsLoopbackOrigin_DelegatesToIsLoopbackHost", func(t *testing.T) {
+		for _, okOrigin := range []string{"", "http://localhost:8080", "https://LOCALHOST:8443", "http://127.0.0.1:8080", "http://[::1]:8080"} {
+			if !isLoopbackOrigin(okOrigin) {
+				t.Errorf("expected origin %q to be allowed", okOrigin)
+			}
+		}
+		for _, badOrigin := range []string{"http://evil.example", "ftp://localhost:8080", "null", "://bad"} {
+			if isLoopbackOrigin(badOrigin) {
+				t.Errorf("expected origin %q to be rejected", badOrigin)
+			}
+		}
+	})
+}
+
