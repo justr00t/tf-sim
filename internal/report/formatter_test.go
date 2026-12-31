@@ -1246,7 +1246,7 @@ func TestFormatRemediationReport_MarkdownPipeAndBacktickInjection(t *testing.T) 
 	}
 
 	var dataRow string
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if strings.Contains(line, "aws-s3-sse-kms") {
 			dataRow = line
 			break
@@ -1495,7 +1495,7 @@ func TestFormatMarkdown_WaiverReasonInjectionEscaped(t *testing.T) {
 		t.Fatalf("FormatEvalResult(Table) failed: %v", err)
 	}
 	var waivedRow string
-	for _, line := range strings.Split(tblOut, "\n") {
+	for line := range strings.SplitSeq(tblOut, "\n") {
 		if strings.Contains(line, "AWS-S3-LOG-001") {
 			waivedRow = line
 			break

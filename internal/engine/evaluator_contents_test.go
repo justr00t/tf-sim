@@ -847,9 +847,9 @@ deny contains v if {
 		const iterations = 10
 		errCh := make(chan error, workers*iterations)
 
-		for w := 0; w < workers; w++ {
+		for range workers {
 			go func() {
-				for i := 0; i < iterations; i++ {
+				for range iterations {
 					res, err := eval.EvaluatePlanContents(ctx, multiPkgPolicies, snapshot)
 					if err != nil {
 						errCh <- err
@@ -866,7 +866,7 @@ deny contains v if {
 			}()
 		}
 
-		for i := 0; i < workers*iterations; i++ {
+		for range workers * iterations {
 			if err := <-errCh; err != nil {
 				t.Fatalf("concurrent EvaluatePlanContents failed: %v", err)
 			}
@@ -932,7 +932,7 @@ func TestEvaluatePlanContents_SingleflightColdCompilation(t *testing.T) {
 	results := make([]*model.EvalResult, workers)
 	errs := make([]error, workers)
 
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -943,7 +943,7 @@ func TestEvaluatePlanContents_SingleflightColdCompilation(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		if errs[i] != nil {
 			t.Fatalf("worker %d failed: %v", i, errs[i])
 		}
@@ -960,7 +960,7 @@ func TestEvaluatePlanContents_SingleflightColdCompilation(t *testing.T) {
 
 	// Warm MRU cache hits across concurrent workers must not trigger recompilation.
 	var warmWG sync.WaitGroup
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		warmWG.Add(1)
 		go func(idx int) {
 			defer warmWG.Done()
@@ -1143,7 +1143,7 @@ func TestEvaluatePlanContents_ZeroValueConcurrentColdCompilation(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
 
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()

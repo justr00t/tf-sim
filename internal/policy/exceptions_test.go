@@ -627,7 +627,7 @@ func BenchmarkApplyEvalGovernance(b *testing.B) {
 		b.Run(fmt.Sprintf("%d_rules", numRules), func(b *testing.B) {
 			var buf strings.Builder
 			buf.WriteString(`{"exceptions":[`)
-			for i := 0; i < numRules; i++ {
+			for i := range numRules {
 				if i > 0 {
 					buf.WriteByte(',')
 				}
