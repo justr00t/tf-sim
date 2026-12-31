@@ -21,6 +21,8 @@
   const fallbackPatches = {
     'payments-aws': {
       title: 'Unified Git Diff · testdata/repos/payments-aws/main.tf',
+      filePath: 'testdata/repos/payments-aws/main.tf',
+      planPath: 'testdata/plans/repo_payments_aws.json',
       addr: 'aws_s3_bucket.unencrypted_reports',
       attr: '["server_side_encryption_configuration", "rule", "apply_server_side_encryption_by_default", "sse_algorithm"] = "aws:kms"',
       rawPatch: '',
@@ -41,6 +43,8 @@
     },
     'data-azure': {
       title: 'Unified Git Diff · testdata/repos/data-azure/main.tf',
+      filePath: 'testdata/repos/data-azure/main.tf',
+      planPath: 'testdata/plans/repo_data_azure.json',
       addr: 'azurerm_storage_account.insecure_transfer',
       attr: '["https_traffic_only_enabled"] = true',
       rawPatch: '',
@@ -57,6 +61,8 @@
     },
     'ml-gcp': {
       title: 'Unified Git Diff · testdata/repos/ml-gcp/main.tf',
+      filePath: 'testdata/repos/ml-gcp/main.tf',
+      planPath: 'testdata/plans/repo_ml_gcp.json',
       addr: 'google_storage_bucket.open_training_data',
       attr: '["uniform_bucket_level_access"] = true',
       rawPatch: '',
@@ -70,6 +76,12 @@
         ['21', '}', '']
       ]
     }
+  };
+
+  let patchPlanPaths = {
+    'payments-aws': fallbackPatches['payments-aws'].planPath,
+    'data-azure': fallbackPatches['data-azure'].planPath,
+    'ml-gcp': fallbackPatches['ml-gcp'].planPath
   };
 
   let livePatches = {
@@ -197,14 +209,30 @@
     const polPath = activePolicyRelPath || ('testdata/policies/' + activePolicyFile);
     const schemaPath = activeSchemaPath || 'testdata/schemas/multicloud_schema.json';
     const corpusDir = activeCorpusDir || 'testdata/plans/';
-    const reposDir = activeReposDir || 'testdata/repos';
-    const f = '-' + '-';
+    const reposDir = (activeReposDir || 'testdata/repos').replace(/\\/g, '/').replace(/\/+$/, '');
     if (viewName === 'verify') {
-      cliEl.textContent = 'tf-sim verify ' + f + 'policy ' + polPath + ' ' + f + 'schema ' + schemaPath;
+      cliEl.textContent = 'tf-sim verify --policy ' + polPath + ' --schema ' + schemaPath;
     } else if (viewName === 'remediate') {
-      cliEl.textContent = 'tf-sim remediate ' + f + 'policy ' + polPath + ' ' + f + 'plan ' + corpusDir + ' ' + f + 'hcl-dir ' + reposDir + '/' + (activePatchKey || '');
+      const activePatch = activePatchKey ? livePatches[activePatchKey] : null;
+      const planPath =
+        (activePatch && activePatch.planPath) ||
+        (activePatchKey && patchPlanPaths[activePatchKey]) ||
+        'plan.json';
+      let tfDir = reposDir;
+      if (activePatch && activePatch.filePath) {
+        const normalizedFilePath = String(activePatch.filePath).replace(/\\/g, '/').replace(/\/+$/, '');
+        const lastSlash = normalizedFilePath.lastIndexOf('/');
+        if (lastSlash > 0) {
+          tfDir = normalizedFilePath.slice(0, lastSlash);
+        } else if (activePatchKey) {
+          tfDir = reposDir + '/' + activePatchKey;
+        }
+      } else if (activePatchKey) {
+        tfDir = reposDir + '/' + activePatchKey;
+      }
+      cliEl.textContent = 'tf-sim remediate --policy ' + polPath + ' --plan ' + planPath + ' --tf-dir ' + tfDir;
     } else {
-      cliEl.textContent = 'tf-sim backtest ' + f + 'policy ' + polPath + ' ' + f + 'corpus ' + corpusDir;
+      cliEl.textContent = 'tf-sim backtest --policy ' + polPath + ' --plans-dir ' + corpusDir;
     }
   }
 
@@ -1019,6 +1047,19 @@
       diags
     );
 
+    // Map each patch_key (and repo_name) to its workspace-relative plan source_path
+    patchPlanPaths = {};
+    rows.forEach(function (r) {
+      const src = r && r.source_path ? String(r.source_path).replace(/\\/g, '/') : '';
+      if (!src) return;
+      if (r.patch_key) {
+        patchPlanPaths[r.patch_key] = src;
+      }
+      if (r.repo_name && !patchPlanPaths[r.repo_name]) {
+        patchPlanPaths[r.repo_name] = src;
+      }
+    });
+
     // Update Stage C Patches
     livePatches = {};
     patches.forEach(function (p) {
@@ -1033,6 +1074,8 @@
       ];
       livePatches[key] = {
         title: 'Unified Git Diff · ' + fp,
+        filePath: fp,
+        planPath: patchPlanPaths[key] || (p.repo_name && patchPlanPaths[p.repo_name]) || (fallbackPatches[key] ? fallbackPatches[key].planPath : ''),
         addr: p.resource_address || '',
         attr: attrStr,
         rawPatch: p.unified_diff || '',
@@ -1612,6 +1655,68 @@
       } finally {
         runSimBtn.removeAttribute('aria-busy');
       }
+    });
+  }
+
+  // CLI Equivalent Copy button
+  const copyCliBtn = document.getElementById('btn-copy-cli');
+  let copyCliTimer = null;
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_err) {
+        // Fall back to temporary textarea when clipboard API is blocked (e.g. non-HTTPS contexts).
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    if (typeof ta.setSelectionRange === 'function') {
+      ta.setSelectionRange(0, text.length);
+    }
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch (_err) {
+      copied = false;
+    }
+    document.body.removeChild(ta);
+    return copied;
+  }
+
+  if (copyCliBtn) {
+    copyCliBtn.addEventListener('click', async function () {
+      const cliEl = document.getElementById('cli-cmd-preview');
+      const text = cliEl ? (cliEl.textContent || '').trim() : '';
+      if (!text) return;
+      const copied = await copyTextToClipboard(text);
+      if (copyCliTimer) {
+        clearTimeout(copyCliTimer);
+      }
+      if (copied) {
+        copyCliBtn.textContent = 'Copied';
+        copyCliBtn.setAttribute('data-copied', 'true');
+        announceStatus('CLI command copied to clipboard.', 'polite');
+      } else {
+        copyCliBtn.textContent = 'Copy failed';
+        copyCliBtn.removeAttribute('data-copied');
+        announceStatus('Unable to copy CLI command to clipboard.', 'assertive');
+      }
+      copyCliTimer = setTimeout(function () {
+        copyCliBtn.textContent = 'Copy';
+        copyCliBtn.removeAttribute('data-copied');
+        copyCliTimer = null;
+      }, 1800);
     });
   }
 
