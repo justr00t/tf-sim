@@ -568,6 +568,22 @@ nav.stage-nav-bar #cli-cmd-preview {
   max-width: 100%;
 }
 
+.cli-preview-group {
+  align-items: center;
+}
+
+button.tactile-btn.cli-copy-btn {
+  padding: 0.25rem 0.6rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+button.tactile-btn.cli-copy-btn[data-copied="true"] {
+  background-color: var(--success-3);
+  border-color: var(--success-11);
+  color: var(--success-11);
+}
+
 /* === VIEW CONTAINERS === */
 main.stage-viewport {
   flex: 1;
