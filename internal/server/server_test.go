@@ -169,7 +169,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			`<span class="brand-rev" id="brand-rev">OPA v1</span>`,
 			`<code>format_version: 1.2</code>`,
 			`<code>rc.change.after.&lt;attr&gt;</code>`,
-			`<code>testdata/schemas/multicloud_schema.json</code>`,
+			`<code id="verify-subtitle-schema">provider schema</code>`,
 			`<code>hclwrite</code>`,
 			`<div class="kv-item" role="group" aria-label="Select Repository Patch">`,
 		} {
@@ -4302,6 +4302,64 @@ func TestServer_LocalHelpers_RoutesResponsesAndPathChecks(t *testing.T) {
 		for _, badOrigin := range []string{"http://evil.example", "ftp://localhost:8080", "null", "://bad"} {
 			if isLoopbackOrigin(badOrigin) {
 				t.Errorf("expected origin %q to be rejected", badOrigin)
+			}
+		}
+	})
+}
+
+func TestServer_StageBDynamicHydrationAssets(t *testing.T) {
+	srv := newTestServer(t)
+
+	t.Run("IndexHTML_DynamicStageBContainersWithoutHardcodedDemoRemnants", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`id="verify-policy-picker"`,
+			`id="schema-pane-heading"`,
+			`id="schema-count-badge"`,
+			`id="schema-tree-list"`,
+			`id="fixture-assertions-meta"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		for _, forbid := range []string{
+			`id="btn-pol-valid"`,
+			`id="btn-pol-broken"`,
+			`Provider Schema Tree · multicloud_schema.json`,
+			`compliant_plan.json`,
+			`non_compliant_plan.json`,
+		} {
+			if strings.Contains(body, forbid) {
+				t.Errorf("expected index.html NOT to contain hardcoded Stage B remnant %q", forbid)
+			}
+		}
+	})
+
+	t.Run("AppJS_StageBLazySchemaAndPolicyHydration", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		js := rec.Body.String()
+		for _, want := range []string{
+			"/api/workspace?include_schemas=true",
+			"/api/verify",
+			"verify-policy-picker",
+			"renderSchemaExplorer",
+			"renderFixtureAssertions",
+			"invalid_path",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
 			}
 		}
 	})

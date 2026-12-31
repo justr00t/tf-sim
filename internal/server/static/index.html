@@ -369,25 +369,18 @@
         <div class="section-header-bar">
           <div>
             <h2 class="section-title" id="heading-verify" tabindex="-1">OPA Rego v1 AST &amp; Provider Schema Verifier</h2>
-            <p class="provider-meta">Static walk of <code>rc.change.after.&lt;attr&gt;</code> references against <code>testdata/schemas/multicloud_schema.json</code> to prevent silent fail-open rules.</p>
+            <p class="provider-meta" id="verify-schema-subtitle">Static walk of <code>rc.change.after.&lt;attr&gt;</code> references against <code id="verify-subtitle-schema">provider schema</code> to prevent silent fail-open rules.</p>
           </div>
           <div class="kv-item" role="group" aria-label="Inspect Policy File">
             <span class="kv-label">Inspect Policy File:</span>
-            <button type="button" class="deep-link-btn" id="btn-pol-valid" data-select-policy="storage_encryption.rego" aria-pressed="true">
-              storage_encryption.rego (VALID)
-            </button>
-            <button type="button" class="deep-link-btn" id="btn-pol-broken" data-select-policy="broken_fail_open.rego" aria-pressed="false">
-              broken_fail_open.rego (2 FAIL-OPEN BUGS)
-            </button>
+            <div class="kv-item" id="verify-policy-picker"></div>
             <button type="button" class="deep-link-btn" id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap">
               Edit Rego Source
             </button>
           </div>
         </div>
 
-        <div id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off" hidden>
-          <strong>[FAIL-OPEN SCHEMA ERROR]</strong> Line 12-14 in <code>broken_fail_open.rego</code> references <code>rc.change.after.https_only_enabled</code> on <code>azurerm_storage_account</code>. Attribute does not exist in provider schema (Did you mean <code>https_traffic_only_enabled</code>?). Standard OPA silently evaluates undefined paths as <code>PASS</code>.
-        </div>
+        <div id="verify-diag-banner" class="diagnostic-banner" role="alert" aria-live="off" hidden></div>
 
         <div class="split-workbench">
           <div class="pane-left">
@@ -437,40 +430,20 @@
 
           <aside class="pane-right" aria-label="Provider Schema Explorer">
             <div class="pane-toolbar">
-              <h3 class="pane-heading">Provider Schema Tree · multicloud_schema.json</h3>
-              <span class="code-inline" id="schema-count-badge">3 Resource Schemas Loaded</span>
+              <h3 class="pane-heading" id="schema-pane-heading">Provider Schema Tree</h3>
+              <span class="code-inline" id="schema-count-badge">0 Resource Schemas Loaded</span>
             </div>
             <ul class="schema-list" id="schema-tree-list">
               <li class="schema-item">
-                <strong>azurerm_storage_account</strong> <span class="code-inline">hashicorp/azurerm</span>
-                <div class="provider-meta">
-                  &#10003; <code>https_traffic_only_enabled</code> : <code>bool</code> (Valid schema attribute)<br>
-                  &#10003; <code>min_tls_version</code> : <code>string</code><br>
-                  &#10007; <code>https_only_enabled</code> : <strong>UNDEFINED (Triggers SchemaDiagnostic)</strong>
-                </div>
-              </li>
-              <li class="schema-item">
-                <strong>aws_s3_bucket</strong> <span class="code-inline">hashicorp/aws</span>
-                <div class="provider-meta">
-                  &#10003; <code>server_side_encryption_configuration.rule.apply_server_side_encryption_by_default.sse_algorithm</code> : <code>string</code><br>
-                  &#10007; <code>invalid_encrypt</code> : <strong>UNDEFINED (Triggers SchemaDiagnostic)</strong>
-                </div>
-              </li>
-              <li class="schema-item">
-                <strong>google_storage_bucket</strong> <span class="code-inline">hashicorp/google</span>
-                <div class="provider-meta">
-                  &#10003; <code>uniform_bucket_level_access</code> : <code>bool</code> (Valid schema attribute)<br>
-                  &#10003; <code>encryption.default_kms_key_name</code> : <code>string</code>
-                </div>
-              </li>
-              <li class="schema-item">
-                <strong>Unit Test Fixture Assertions</strong>
-                <div class="provider-meta" id="fixture-assertions-meta">
-                  <code>-&#45;pass-fixtures testdata/plans/compliant_plan.json</code> &rarr; <strong>0 violations (PASS)</strong><br>
-                  <code>-&#45;fail-fixtures testdata/plans/non_compliant_plan.json</code> &rarr; <strong>3 violations caught (PASS)</strong>
-                </div>
+                <div class="provider-meta">Open Stage B to load active provider schemas.</div>
               </li>
             </ul>
+            <div class="schema-item" id="fixture-assertions-section">
+              <strong>Unit Test Fixture Assertions</strong>
+              <div class="provider-meta" id="fixture-assertions-meta">
+                No CLI fixture assertions are configured for this workspace.
+              </div>
+            </div>
           </aside>
         </div>
       </section>
