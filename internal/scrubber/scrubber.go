@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/justr00t/tf-sim/internal/model"
@@ -315,15 +316,20 @@ func (s *Scrubber) ScrubStream(ctx context.Context, r io.Reader, w io.Writer) (*
 					return nil, fmt.Errorf("decode resource_change at index %d: %w", elemIdx, err)
 				}
 
-				scrubbedIndex, err := scrubResourceIndex(rawRC.Index, summary)
+				var redactedAddrKeys map[string]struct{}
+				scrubbedAddress := scrubResourceAddress(rawRC.Address, summary, &redactedAddrKeys)
+				scrubbedPreviousAddress := scrubResourceAddress(rawRC.PreviousAddress, summary, &redactedAddrKeys)
+				scrubbedModuleAddress := scrubResourceAddress(rawRC.ModuleAddress, summary, &redactedAddrKeys)
+
+				scrubbedIndex, err := scrubResourceIndex(rawRC.Index, summary, &redactedAddrKeys)
 				if err != nil {
-					return nil, fmt.Errorf("validate index for %q: %w", rawRC.Address, err)
+					return nil, fmt.Errorf("validate index for %q: %w", scrubbedAddress, err)
 				}
 
 				scrubbedRC := scrubbedResourceChange{
-					Address:         rawRC.Address,
-					PreviousAddress: rawRC.PreviousAddress,
-					ModuleAddress:   rawRC.ModuleAddress,
+					Address:         scrubbedAddress,
+					PreviousAddress: scrubbedPreviousAddress,
+					ModuleAddress:   scrubbedModuleAddress,
 					Mode:            rawRC.Mode,
 					Type:            rawRC.Type,
 					Name:            rawRC.Name,
@@ -335,15 +341,15 @@ func (s *Scrubber) ScrubStream(ctx context.Context, r io.Reader, w io.Writer) (*
 				if rawRC.Change != nil {
 					scrubbedBefore, err := scrubStateValue(rawRC.Change.Before, rawRC.Change.BeforeSensitive, s.customRedactKeys, summary)
 					if err != nil {
-						return nil, fmt.Errorf("scrub change.before for %q: %w", rawRC.Address, err)
+						return nil, fmt.Errorf("scrub change.before for %q: %w", scrubbedAddress, err)
 					}
 					scrubbedAfter, err := scrubStateValue(rawRC.Change.After, rawRC.Change.AfterSensitive, s.customRedactKeys, summary)
 					if err != nil {
-						return nil, fmt.Errorf("scrub change.after for %q: %w", rawRC.Address, err)
+						return nil, fmt.Errorf("scrub change.after for %q: %w", scrubbedAddress, err)
 					}
 					scrubbedAfterUnknown, err := scrubAfterUnknown(rawRC.Change.AfterUnknown)
 					if err != nil {
-						return nil, fmt.Errorf("scrub change.after_unknown for %q: %w", rawRC.Address, err)
+						return nil, fmt.Errorf("scrub change.after_unknown for %q: %w", scrubbedAddress, err)
 					}
 					scrubbedRC.Change = &scrubbedChange{
 						Actions:      rawRC.Change.Actions,
@@ -355,7 +361,7 @@ func (s *Scrubber) ScrubStream(ctx context.Context, r io.Reader, w io.Writer) (*
 
 				elemBytes, err := marshalJSONNoEscape(scrubbedRC, s.indent+s.indent, s.indent)
 				if err != nil {
-					return nil, fmt.Errorf("marshal scrubbed resource_change %q: %w", rawRC.Address, err)
+					return nil, fmt.Errorf("marshal scrubbed resource_change %q: %w", scrubbedAddress, err)
 				}
 
 				if elemIdx > 0 {
@@ -662,7 +668,104 @@ func tokenKind(tok json.Token) string {
 	}
 }
 
-func scrubResourceIndex(idx any, summary *model.ScrubSummary) (any, error) {
+func recordRedactedAddressKey(key string, summary *model.ScrubSummary, redactedKeys *map[string]struct{}) {
+	if redactedKeys != nil {
+		if *redactedKeys == nil {
+			*redactedKeys = make(map[string]struct{})
+		}
+		if _, exists := (*redactedKeys)[key]; exists {
+			return
+		}
+		(*redactedKeys)[key] = struct{}{}
+	}
+	if summary != nil {
+		summary.RedactedByValueCount++
+	}
+}
+
+func scrubResourceAddress(addr string, summary *model.ScrubSummary, redactedKeys *map[string]struct{}) string {
+	if addr == "" || !strings.Contains(addr, `["`) {
+		return addr
+	}
+
+	var b strings.Builder
+	lastCopied := 0
+	modified := false
+
+	for i := 0; i+1 < len(addr); {
+		if addr[i] != '[' || addr[i+1] != '"' {
+			i++
+			continue
+		}
+
+		// Scan the double-quoted string literal starting at i+1.
+		j := i + 2
+		foundClose := false
+		for j < len(addr) {
+			if addr[j] == '\\' {
+				if j+1 >= len(addr) {
+					break
+				}
+				j += 2
+				continue
+			}
+			if addr[j] == '"' {
+				foundClose = true
+				break
+			}
+			j++
+		}
+
+		if !foundClose || j+1 >= len(addr) || addr[j+1] != ']' {
+			i++
+			continue
+		}
+
+		key := unescapeAddressKey(addr[i+1 : j+1])
+		if isSecretStringValue(key) {
+			if !modified {
+				b.Grow(len(addr))
+				modified = true
+			}
+			b.WriteString(addr[lastCopied:i])
+			b.WriteString(`["` + RedactedPlaceholder + `"]`)
+			lastCopied = j + 2
+			recordRedactedAddressKey(key, summary, redactedKeys)
+		}
+
+		i = j + 2
+	}
+
+	if !modified {
+		return addr
+	}
+	b.WriteString(addr[lastCopied:])
+	return b.String()
+}
+
+func unescapeAddressKey(quoted string) string {
+	if unquoted, err := strconv.Unquote(quoted); err == nil {
+		return unquoted
+	}
+	// Fallback for non-standard escape sequences inside a double-quoted key.
+	inner := quoted[1 : len(quoted)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			next := inner[i+1]
+			if next == '"' || next == '\\' {
+				b.WriteByte(next)
+				i++
+				continue
+			}
+		}
+		b.WriteByte(inner[i])
+	}
+	return b.String()
+}
+
+func scrubResourceIndex(idx any, summary *model.ScrubSummary, redactedKeys *map[string]struct{}) (any, error) {
 	switch v := idx.(type) {
 	case nil, json.Number:
 		return v, nil
@@ -671,7 +774,7 @@ func scrubResourceIndex(idx any, summary *model.ScrubSummary) (any, error) {
 			return RedactedPlaceholder, nil
 		}
 		if isSecretStringValue(v) {
-			summary.RedactedByValueCount++
+			recordRedactedAddressKey(v, summary, redactedKeys)
 			return RedactedPlaceholder, nil
 		}
 		return v, nil

@@ -560,6 +560,7 @@ func newServeCmd(stdout, _ io.Writer) *cobra.Command {
 		reposDirAlt  string
 		workers      int
 		allowWrite   bool
+		allowedHosts []string
 	)
 
 	cmd := &cobra.Command{
@@ -589,6 +590,7 @@ func newServeCmd(stdout, _ io.Writer) *cobra.Command {
 				ReposDir:     resolvedRepos,
 				Workers:      workers,
 				AllowWrite:   allowWrite,
+				AllowedHosts: allowedHosts,
 			})
 			if err != nil {
 				return fmt.Errorf("initializing control-plane server: %w", err)
@@ -609,6 +611,7 @@ func newServeCmd(stdout, _ io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&reposDirAlt, "repos-dir", "", "Alias for --repos directory containing target Terraform (.tf) repositories")
 	cmd.Flags().IntVar(&workers, "workers", 0, "Worker pool concurrency for corpus simulation (defaults to runtime.NumCPU())")
 	cmd.Flags().BoolVar(&allowWrite, "allow-write", false, "Allow POST /api/apply with write=true to mutate .tf files on disk")
+	cmd.Flags().StringSliceVar(&allowedHosts, "allowed-hosts", nil, "Additional allowed Host header values (host or host:port) for reverse-proxy or container access")
 
 	return cmd
 }
