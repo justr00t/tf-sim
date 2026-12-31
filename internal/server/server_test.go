@@ -2,8 +2,10 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -282,9 +284,58 @@ func TestServer_GetWorkspace_DefaultViolationsDetected(t *testing.T) {
 		}
 	}
 
+	// Default GET /api/workspace omits heavy/duplicate fields from serialized JSON.
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawMap); err != nil {
+		t.Fatalf("unmarshaling raw workspace JSON map: %v", err)
+	}
+	for _, omittedKey := range []string{"schemas", "policy_lines", "policy_source"} {
+		if _, exists := rawMap[omittedKey]; exists {
+			t.Errorf("expected default GET /api/workspace JSON to omit %q", omittedKey)
+		}
+	}
+	if _, exists := rawMap["raw_policy_source"]; !exists {
+		t.Errorf("expected default GET /api/workspace JSON to preserve raw_policy_source")
+	}
+	if resp.RawPolicySource == "" {
+		t.Errorf("expected non-empty raw_policy_source in default workspace response")
+	}
+	if len(resp.Schemas) != 0 {
+		t.Errorf("expected empty schemas in default workspace response, got %d", len(resp.Schemas))
+	}
+	if len(resp.PolicyLines) != 0 {
+		t.Errorf("expected empty policy_lines in default workspace response, got %d", len(resp.PolicyLines))
+	}
+	var rawPatches []map[string]json.RawMessage
+	if err := json.Unmarshal(rawMap["patches"], &rawPatches); err != nil {
+		t.Fatalf("unmarshaling raw patches array: %v", err)
+	}
+	for i, p := range rawPatches {
+		if _, exists := p["original_hcl"]; exists {
+			t.Errorf("expected patches[%d] to omit original_hcl by default", i)
+		}
+		if _, exists := p["patched_hcl"]; !exists {
+			t.Errorf("expected patches[%d] to preserve patched_hcl", i)
+		}
+		if _, exists := p["unified_diff"]; !exists {
+			t.Errorf("expected patches[%d] to preserve unified_diff", i)
+		}
+	}
+
+	// Opt-in GET /api/workspace?include_schemas=true returns loaded provider schemas.
+	schemaReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?include_schemas=true", nil)
+	schemaRec := httptest.NewRecorder()
+	srv.ServeHTTP(schemaRec, schemaReq)
+	if schemaRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for include_schemas=true, got %d: %s", schemaRec.Code, schemaRec.Body.String())
+	}
+	var schemaResp WorkspaceResponse
+	if err := json.Unmarshal(schemaRec.Body.Bytes(), &schemaResp); err != nil {
+		t.Fatalf("unmarshaling opt-in WorkspaceResponse: %v", err)
+	}
 	for _, resType := range []string{"aws_s3_bucket", "azurerm_storage_account", "google_storage_bucket"} {
-		if _, ok := resp.Schemas[resType]; !ok {
-			t.Errorf("expected schemas map to contain resource type %q", resType)
+		if _, ok := schemaResp.Schemas[resType]; !ok {
+			t.Errorf("expected opt-in schemas map to contain resource type %q", resType)
 		}
 	}
 }
@@ -1684,7 +1735,7 @@ resource "aws_ebs_volume" "var_driven" {
 	}
 
 	type diagEnvelope struct {
-		Patches []json.RawMessage           `json:"patches"`
+		Patches []json.RawMessage             `json:"patches"`
 		Skipped []model.RemediationDiagnostic `json:"skipped"`
 	}
 
@@ -2207,6 +2258,436 @@ func TestServer_Security_HostHeaderValidation(t *testing.T) {
 				t.Errorf("expected 403 Forbidden for unlisted Host %q, got %d", rejected, rec.Code)
 			}
 		}
+	})
+}
+
+// TestServer_OptInResponseFields_WorkspaceAndVerify verifies opt-in query parameters on /api/workspace
+// and matching boolean request fields on POST /api/verify.
+func TestServer_OptInResponseFields_WorkspaceAndVerify(t *testing.T) {
+	srv := newTestServer(t)
+
+	t.Run("Workspace_OptInQueryParams", func(t *testing.T) {
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"http://127.0.0.1/api/workspace?include_schemas=true&include_policy_lines=true&include_original_hcl=true&include_policy_source=true",
+			nil,
+		)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var resp WorkspaceResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshaling WorkspaceResponse: %v", err)
+		}
+		if len(resp.Schemas) < 3 {
+			t.Errorf("expected schemas to be populated when include_schemas=true, got %d", len(resp.Schemas))
+		}
+		if len(resp.PolicyLines) == 0 {
+			t.Errorf("expected policy_lines to be populated when include_policy_lines=true")
+		}
+		if resp.PolicySource == "" || resp.PolicySource != resp.RawPolicySource {
+			t.Errorf("expected policy_source to match raw_policy_source when include_policy_source=true")
+		}
+		if len(resp.Patches) == 0 {
+			t.Fatal("expected non-empty patches")
+		}
+		for i, p := range resp.Patches {
+			if strings.TrimSpace(p.OriginalHCL) == "" {
+				t.Errorf("expected patches[%d].original_hcl to be populated when include_original_hcl=true", i)
+			}
+		}
+	})
+
+	t.Run("Verify_DefaultOmissionAndOptInFields", func(t *testing.T) {
+		defaultBody, _ := json.Marshal(VerifyRequest{
+			PolicyPath: "testdata/policies/storage_encryption.rego",
+		})
+		req := newJSONRequest(http.MethodPost, "/api/verify", bytes.NewReader(defaultBody))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &rawMap); err != nil {
+			t.Fatalf("unmarshaling raw verify response: %v", err)
+		}
+		for _, omittedKey := range []string{"schemas", "policy_lines", "policy_source"} {
+			if _, exists := rawMap[omittedKey]; exists {
+				t.Errorf("expected default POST /api/verify JSON to omit %q", omittedKey)
+			}
+		}
+		if _, exists := rawMap["raw_policy_source"]; !exists {
+			t.Errorf("expected default POST /api/verify JSON to preserve raw_policy_source")
+		}
+
+		optInBody, _ := json.Marshal(VerifyRequest{
+			PolicyPath:          "testdata/policies/storage_encryption.rego",
+			IncludeSchemas:      true,
+			IncludePolicyLines:  true,
+			IncludePolicySource: true,
+		})
+		optReq := newJSONRequest(http.MethodPost, "/api/verify", bytes.NewReader(optInBody))
+		optRec := httptest.NewRecorder()
+		srv.ServeHTTP(optRec, optReq)
+		if optRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for opt-in verify, got %d: %s", optRec.Code, optRec.Body.String())
+		}
+
+		var optResp VerifyResponse
+		if err := json.Unmarshal(optRec.Body.Bytes(), &optResp); err != nil {
+			t.Fatalf("unmarshaling opt-in VerifyResponse: %v", err)
+		}
+		if len(optResp.Schemas) < 3 {
+			t.Errorf("expected schemas to be populated when include_schemas=true, got %d", len(optResp.Schemas))
+		}
+		if len(optResp.PolicyLines) == 0 {
+			t.Errorf("expected policy_lines to be populated when include_policy_lines=true")
+		}
+		if optResp.PolicySource == "" || optResp.PolicySource != optResp.RawPolicySource {
+			t.Errorf("expected policy_source to match raw_policy_source when include_policy_source=true")
+		}
+	})
+}
+
+// TestServer_CompactJSONAndGzipCompression verifies compact JSON serialization and Accept-Encoding: gzip middleware.
+func TestServer_CompactJSONAndGzipCompression(t *testing.T) {
+	srv := newTestServer(t)
+
+	t.Run("CompactJSONWithoutIndentation", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		if rec.Header().Get("Content-Encoding") != "" {
+			t.Errorf("expected no Content-Encoding when client does not send Accept-Encoding, got %q", rec.Header().Get("Content-Encoding"))
+		}
+		if !strings.Contains(rec.Header().Get("Vary"), "Accept-Encoding") {
+			t.Errorf("expected Vary header to contain Accept-Encoding, got %q", rec.Header().Get("Vary"))
+		}
+
+		body := strings.TrimSuffix(rec.Body.String(), "\n")
+		if strings.Contains(body, "\n") {
+			t.Errorf("expected compact single-line JSON without newlines, got multi-line output")
+		}
+		if strings.Contains(body, "\n  ") {
+			t.Errorf("expected compact JSON without two-space indentation")
+		}
+	})
+
+	t.Run("GzipCompressedJSONPreservesHeadersAndPayload", func(t *testing.T) {
+		plainReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+		plainRec := httptest.NewRecorder()
+		srv.ServeHTTP(plainRec, plainReq)
+		if plainRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for uncompressed request, got %d", plainRec.Code)
+		}
+
+		gzReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+		gzReq.Header.Set("Accept-Encoding", "gzip, deflate, br")
+		gzRec := httptest.NewRecorder()
+		srv.ServeHTTP(gzRec, gzReq)
+
+		if gzRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for gzip request, got %d", gzRec.Code)
+		}
+		if gzRec.Header().Get("Content-Encoding") != "gzip" {
+			t.Errorf("expected Content-Encoding: gzip, got %q", gzRec.Header().Get("Content-Encoding"))
+		}
+		if !strings.Contains(gzRec.Header().Get("Vary"), "Accept-Encoding") {
+			t.Errorf("expected Vary: Accept-Encoding, got %q", gzRec.Header().Get("Vary"))
+		}
+		if gzRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("expected X-Content-Type-Options: nosniff, got %q", gzRec.Header().Get("X-Content-Type-Options"))
+		}
+		if gzRec.Header().Get("X-Frame-Options") != "DENY" {
+			t.Errorf("expected X-Frame-Options: DENY, got %q", gzRec.Header().Get("X-Frame-Options"))
+		}
+		if gzRec.Header().Get("Cache-Control") != "no-store, no-cache, must-revalidate" {
+			t.Errorf("expected Cache-Control header intact, got %q", gzRec.Header().Get("Cache-Control"))
+		}
+
+		gr, err := gzip.NewReader(bytes.NewReader(gzRec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("creating gzip reader: %v", err)
+		}
+		defer gr.Close()
+
+		decompressed, err := io.ReadAll(gr)
+		if err != nil {
+			t.Fatalf("decompressing gzip response: %v", err)
+		}
+
+		var gzResp WorkspaceResponse
+		if err := json.Unmarshal(decompressed, &gzResp); err != nil {
+			t.Fatalf("unmarshaling decompressed WorkspaceResponse: %v", err)
+		}
+		if gzResp.State != StateViolationsDetected {
+			t.Errorf("expected state %q, got %q", StateViolationsDetected, gzResp.State)
+		}
+		if gzRec.Body.Len() >= plainRec.Body.Len() {
+			t.Errorf("expected gzipped response (%d bytes) to be smaller than uncompressed response (%d bytes)",
+				gzRec.Body.Len(), plainRec.Body.Len())
+		}
+	})
+
+	t.Run("GzipRejectedWhenQualityZero", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+		req.Header.Set("Accept-Encoding", "gzip;q=0")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", rec.Code)
+		}
+		if rec.Header().Get("Content-Encoding") != "" {
+			t.Errorf("expected no Content-Encoding when gzip;q=0, got %q", rec.Header().Get("Content-Encoding"))
+		}
+		var resp WorkspaceResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("expected plain JSON when gzip;q=0: %v", err)
+		}
+	})
+
+	t.Run("StaticAssetGzipDeletesContentLength", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for GET /app.js, got %d", rec.Code)
+		}
+		if rec.Header().Get("Content-Encoding") != "gzip" {
+			t.Errorf("expected Content-Encoding: gzip for /app.js, got %q", rec.Header().Get("Content-Encoding"))
+		}
+		if rec.Header().Get("Content-Length") != "" {
+			t.Errorf("expected Content-Length to be removed for gzipped static asset, got %q", rec.Header().Get("Content-Length"))
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("creating gzip reader for /app.js: %v", err)
+		}
+		defer gr.Close()
+		jsBytes, err := io.ReadAll(gr)
+		if err != nil {
+			t.Fatalf("reading gzipped /app.js: %v", err)
+		}
+		if !strings.Contains(string(jsBytes), "/api/workspace") {
+			t.Errorf("expected decompressed /app.js to contain /api/workspace")
+		}
+	})
+}
+
+// buildLargeSchemaTestServer creates a Server in a temp workspace whose provider schema includes
+// 120 synthetic resource types in addition to the default multi-cloud schemas.
+func buildLargeSchemaTestServer(tb testing.TB) *Server {
+	tb.Helper()
+
+	srcRoot := ""
+	for _, cand := range []string{filepath.Join("..", ".."), "."} {
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			continue
+		}
+		if info, statErr := os.Stat(filepath.Join(abs, "testdata", "policies", "storage_encryption.rego")); statErr == nil && !info.IsDir() {
+			srcRoot = abs
+			break
+		}
+	}
+	if srcRoot == "" {
+		tb.Fatal("unable to locate repository workspace root containing testdata/")
+	}
+
+	dstRoot := tb.TempDir()
+	err := filepath.Walk(filepath.Join(srcRoot, "testdata"), func(p string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstRoot, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o600)
+	})
+	if err != nil {
+		tb.Fatalf("copying testdata: %v", err)
+	}
+
+	schemaPath := filepath.Join(dstRoot, "testdata", "schemas", "multicloud_schema.json")
+	rawSchema, err := os.ReadFile(schemaPath)
+	if err != nil {
+		tb.Fatalf("reading base schema: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawSchema, &doc); err != nil {
+		tb.Fatalf("unmarshaling base schema: %v", err)
+	}
+	providerSchemas := doc["provider_schemas"].(map[string]any)
+	awsProvider := providerSchemas["registry.terraform.io/hashicorp/aws"].(map[string]any)
+	awsResources := awsProvider["resource_schemas"].(map[string]any)
+	for i := 0; i < 120; i++ {
+		attrs := make(map[string]any, 20)
+		for a := 0; a < 20; a++ {
+			attrs[fmt.Sprintf("attribute_%02d", a)] = map[string]any{
+				"type":     "string",
+				"optional": true,
+				"computed": a%2 == 0,
+			}
+		}
+		awsResources[fmt.Sprintf("aws_synthetic_resource_%03d", i)] = map[string]any{
+			"version": 1,
+			"block": map[string]any{
+				"attributes": attrs,
+			},
+		}
+	}
+	augmented, err := json.Marshal(doc)
+	if err != nil {
+		tb.Fatalf("marshaling augmented schema: %v", err)
+	}
+	if err := os.WriteFile(schemaPath, augmented, 0o600); err != nil {
+		tb.Fatalf("writing augmented schema: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		Addr:         "127.0.0.1:0",
+		WorkspaceDir: dstRoot,
+		PolicyPath:   "testdata/policies/storage_encryption.rego",
+		SchemaPath:   "testdata/schemas/multicloud_schema.json",
+		CorpusDir:    "testdata/plans",
+		ReposDir:     "testdata/repos",
+		Workers:      2,
+		AllowWrite:   false,
+	})
+	if err != nil {
+		tb.Fatalf("NewServer failed: %v", err)
+	}
+	return srv
+}
+
+// TestServer_PayloadSizeReduction_LargeSchema verifies measurable payload byte reduction from
+// omitting heavy fields by default, compact JSON serialization, and gzip compression.
+func TestServer_PayloadSizeReduction_LargeSchema(t *testing.T) {
+	srv := buildLargeSchemaTestServer(t)
+
+	// Measure opt-in full response (pretty-printed equivalent represents pre-change baseline).
+	fullReq := httptest.NewRequest(
+		http.MethodGet,
+		"http://127.0.0.1/api/workspace?include_schemas=true&include_policy_lines=true&include_original_hcl=true&include_policy_source=true",
+		nil,
+	)
+	fullRec := httptest.NewRecorder()
+	srv.ServeHTTP(fullRec, fullReq)
+	if fullRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for full opt-in workspace, got %d", fullRec.Code)
+	}
+	var prettyBuf bytes.Buffer
+	if err := json.Indent(&prettyBuf, fullRec.Body.Bytes(), "", "  "); err != nil {
+		t.Fatalf("indenting full response for baseline comparison: %v", err)
+	}
+	baselineBytes := prettyBuf.Len()
+
+	// Measure default compact uncompressed response.
+	compactReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+	compactRec := httptest.NewRecorder()
+	srv.ServeHTTP(compactRec, compactReq)
+	if compactRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for default workspace, got %d", compactRec.Code)
+	}
+	compactBytes := compactRec.Body.Len()
+
+	// Measure default compact gzipped response.
+	gzReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip")
+	gzRec := httptest.NewRecorder()
+	srv.ServeHTTP(gzRec, gzReq)
+	if gzRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for gzipped default workspace, got %d", gzRec.Code)
+	}
+	gzipBytes := gzRec.Body.Len()
+
+	t.Logf("Workspace payload size (large schema): baseline_pretty_full=%d B, default_compact=%d B (%.1f%% smaller), default_compact_gzip=%d B (%.1f%% smaller)",
+		baselineBytes,
+		compactBytes, 100.0*(1.0-float64(compactBytes)/float64(baselineBytes)),
+		gzipBytes, 100.0*(1.0-float64(gzipBytes)/float64(baselineBytes)),
+	)
+
+	if compactBytes >= baselineBytes/4 {
+		t.Errorf("expected default compact payload (%d B) to be less than 25%% of baseline full pretty payload (%d B)", compactBytes, baselineBytes)
+	}
+	if gzipBytes >= compactBytes {
+		t.Errorf("expected gzipped default payload (%d B) to be smaller than uncompressed compact payload (%d B)", gzipBytes, compactBytes)
+	}
+}
+
+func BenchmarkServer_GetWorkspacePayload(b *testing.B) {
+	srv := buildLargeSchemaTestServer(b)
+
+	b.Run("OptInAll_CompactUncompressed", func(b *testing.B) {
+		var totalBytes int64
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(
+				http.MethodGet,
+				"http://127.0.0.1/api/workspace?include_schemas=true&include_policy_lines=true&include_original_hcl=true&include_policy_source=true",
+				nil,
+			)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("unexpected status %d", rec.Code)
+			}
+			totalBytes += int64(rec.Body.Len())
+		}
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "B/response")
+	})
+
+	b.Run("Default_CompactUncompressed", func(b *testing.B) {
+		var totalBytes int64
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("unexpected status %d", rec.Code)
+			}
+			totalBytes += int64(rec.Body.Len())
+		}
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "B/response")
+	})
+
+	b.Run("Default_CompactGzip", func(b *testing.B) {
+		var totalBytes int64
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("unexpected status %d", rec.Code)
+			}
+			totalBytes += int64(rec.Body.Len())
+		}
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "B/response")
 	})
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"embed"
 	"encoding/json"
@@ -103,7 +104,7 @@ type PatchView struct {
 	RuleID          string                 `json:"rule_id"`
 	Severity        string                 `json:"severity"`
 	Remediation     *model.RemediationSpec `json:"remediation,omitempty"`
-	OriginalHCL     string                 `json:"original_hcl"`
+	OriginalHCL     string                 `json:"original_hcl,omitempty"`
 	PatchedHCL      string                 `json:"patched_hcl"`
 	UnifiedDiff     string                 `json:"unified_diff"`
 	Applied         bool                   `json:"applied"`
@@ -123,10 +124,10 @@ type WorkspaceResponse struct {
 	Workers           int                           `json:"workers"`
 	EvalDurationMs    float64                       `json:"eval_duration_ms"`
 	Verification      *model.VerificationResult     `json:"verification"`
-	PolicyLines       []PolicyLine                  `json:"policy_lines"`
+	PolicyLines       []PolicyLine                  `json:"policy_lines,omitempty"`
 	RawPolicySource   string                        `json:"raw_policy_source"`
-	PolicySource      string                        `json:"policy_source"`
-	Schemas           model.ProviderSchemaMap       `json:"schemas"`
+	PolicySource      string                        `json:"policy_source,omitempty"`
+	Schemas           model.ProviderSchemaMap       `json:"schemas,omitempty"`
 	Backtest          *model.BlastRadiusReport      `json:"backtest"`
 	SnapshotRows      []SnapshotRow                 `json:"snapshot_rows"`
 	Patches           []PatchView                   `json:"patches"`
@@ -162,11 +163,14 @@ type WorkspaceConfigureRequest struct {
 
 // VerifyRequest defines the JSON request payload for POST /api/verify.
 type VerifyRequest struct {
-	PolicyPath    string   `json:"policy_path"`
-	PolicyContent string   `json:"policy_content"`
-	SchemaPath    string   `json:"schema_path"`
-	PassFixtures  []string `json:"pass_fixtures,omitempty"`
-	FailFixtures  []string `json:"fail_fixtures,omitempty"`
+	PolicyPath          string   `json:"policy_path"`
+	PolicyContent       string   `json:"policy_content"`
+	SchemaPath          string   `json:"schema_path"`
+	PassFixtures        []string `json:"pass_fixtures,omitempty"`
+	FailFixtures        []string `json:"fail_fixtures,omitempty"`
+	IncludeSchemas      bool     `json:"include_schemas,omitempty"`
+	IncludePolicyLines  bool     `json:"include_policy_lines,omitempty"`
+	IncludePolicySource bool     `json:"include_policy_source,omitempty"`
 }
 
 // VerifyResponse defines the JSON response payload for POST /api/verify.
@@ -179,10 +183,10 @@ type VerifyResponse struct {
 	ActivePolicy     string                    `json:"active_policy"`
 	ActivePolicyName string                    `json:"active_policy_name"`
 	Verification     *model.VerificationResult `json:"verification"`
-	PolicyLines      []PolicyLine              `json:"policy_lines"`
+	PolicyLines      []PolicyLine              `json:"policy_lines,omitempty"`
 	RawPolicySource  string                    `json:"raw_policy_source"`
-	PolicySource     string                    `json:"policy_source"`
-	Schemas          model.ProviderSchemaMap   `json:"schemas"`
+	PolicySource     string                    `json:"policy_source,omitempty"`
+	Schemas          model.ProviderSchemaMap   `json:"schemas,omitempty"`
 }
 
 // BacktestRequest defines the JSON request payload for POST /api/backtest.
@@ -488,7 +492,135 @@ func (s *Server) Addr() string {
 	return s.boundAddr
 }
 
-// ServeHTTP implements http.Handler with defensive security headers and Host header validation.
+// workspaceResponseOptions controls optional heavy response fields that are omitted by default.
+type workspaceResponseOptions struct {
+	includeSchemas      bool
+	includePolicyLines  bool
+	includeOriginalHCL  bool
+	includePolicySource bool
+}
+
+func parseBoolQueryParam(q url.Values, key string) bool {
+	val := strings.TrimSpace(q.Get(key))
+	if val == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(val)
+	return err == nil && b
+}
+
+func parseWorkspaceResponseOptions(r *http.Request) workspaceResponseOptions {
+	if r == nil || r.URL == nil {
+		return workspaceResponseOptions{}
+	}
+	q := r.URL.Query()
+	return workspaceResponseOptions{
+		includeSchemas:      parseBoolQueryParam(q, "include_schemas"),
+		includePolicyLines:  parseBoolQueryParam(q, "include_policy_lines"),
+		includeOriginalHCL:  parseBoolQueryParam(q, "include_original_hcl"),
+		includePolicySource: parseBoolQueryParam(q, "include_policy_source"),
+	}
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	compressing bool
+}
+
+func (w *gzipResponseWriter) WriteHeader(statusCode int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if statusCode >= http.StatusOK &&
+		statusCode != http.StatusNoContent &&
+		statusCode != http.StatusNotModified &&
+		statusCode != http.StatusPartialContent &&
+		w.Header().Get("Content-Encoding") == "" {
+		w.compressing = true
+		w.Header().Del("Content-Length")
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(w.ResponseWriter)
+		w.gz = gz
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(b))
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.compressing && w.gz != nil {
+		return w.gz.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if w.compressing && w.gz != nil {
+		_ = w.gz.Flush()
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *gzipResponseWriter) Close() {
+	if w.gz != nil {
+		_ = w.gz.Close()
+		w.gz.Reset(io.Discard)
+		gzipWriterPool.Put(w.gz)
+		w.gz = nil
+	}
+}
+
+func acceptsGzip(acceptEncoding string) bool {
+	for _, part := range strings.Split(acceptEncoding, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		token, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(token), "gzip") {
+			continue
+		}
+		if params == "" {
+			return true
+		}
+		rejected := false
+		for _, param := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q == 0 {
+					rejected = true
+				}
+			}
+		}
+		if !rejected {
+			return true
+		}
+	}
+	return false
+}
+
+// ServeHTTP implements http.Handler with defensive security headers, Host header validation,
+// and optional gzip response compression when advertised via Accept-Encoding.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -497,6 +629,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error": "forbidden: invalid or untrusted Host header",
 		})
+		return
+	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	if r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		gzw := &gzipResponseWriter{ResponseWriter: w}
+		defer gzw.Close()
+		s.mux.ServeHTTP(gzw, r)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
@@ -778,7 +917,8 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.buildWorkspaceState(r.Context(), "", "")
+	opts := parseWorkspaceResponseOptions(r)
+	resp, err := s.buildWorkspaceState(r.Context(), "", "", opts)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1009,7 +1149,7 @@ func (s *Server) handlePostWorkspaceUpload(w http.ResponseWriter, r *http.Reques
 		_ = os.RemoveAll(oldUploadDir)
 	}
 
-	wsResp, err := s.buildWorkspaceState(ctx, "", "")
+	wsResp, err := s.buildWorkspaceState(ctx, "", "", parseWorkspaceResponseOptions(r))
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1169,7 +1309,7 @@ func (s *Server) handlePostWorkspaceConfigure(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	wsResp, err := s.buildWorkspaceState(ctx, "", "")
+	wsResp, err := s.buildWorkspaceState(ctx, "", "", parseWorkspaceResponseOptions(r))
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1186,6 +1326,11 @@ func (s *Server) handlePostVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err)
 		return
 	}
+
+	queryOpts := parseWorkspaceResponseOptions(r)
+	includeSchemas := req.IncludeSchemas || queryOpts.includeSchemas
+	includePolicyLines := req.IncludePolicyLines || queryOpts.includePolicyLines
+	includePolicySource := req.IncludePolicySource || queryOpts.includePolicySource
 
 	policyRel := s.getActivePolicyRel()
 	if strings.TrimSpace(req.PolicyPath) != "" {
@@ -1218,7 +1363,7 @@ func (s *Server) handlePostVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	verRes, rawSource, policyLines, err := s.verifyPolicyOrContent(ctx, policyRel, req.PolicyContent, schemas, req.PassFixtures, req.FailFixtures)
+	verRes, rawSource, policyLines, err := s.verifyPolicyOrContent(ctx, policyRel, req.PolicyContent, schemas, req.PassFixtures, req.FailFixtures, includePolicyLines)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1245,6 +1390,15 @@ func (s *Server) handlePostVerify(w http.ResponseWriter, r *http.Request) {
 		diags = []model.SchemaDiagnostic{}
 	}
 
+	var respSchemas model.ProviderSchemaMap
+	if includeSchemas {
+		respSchemas = schemas
+	}
+	var policySource string
+	if includePolicySource {
+		policySource = rawSource
+	}
+
 	resp := VerifyResponse{
 		State:            state,
 		PolicyPath:       verRes.PolicyPath,
@@ -1256,8 +1410,8 @@ func (s *Server) handlePostVerify(w http.ResponseWriter, r *http.Request) {
 		Verification:     verRes,
 		PolicyLines:      policyLines,
 		RawPolicySource:  rawSource,
-		PolicySource:     rawSource,
-		Schemas:          schemas,
+		PolicySource:     policySource,
+		Schemas:          respSchemas,
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -1308,20 +1462,20 @@ func (s *Server) handlePostBacktest(w http.ResponseWriter, r *http.Request) {
 		corpusRel = rel
 	}
 
+	opts := parseWorkspaceResponseOptions(r)
 	var wsResp *WorkspaceResponse
 	var err error
 	// If live policy_content was supplied, evaluate against the in-memory content directly
 	// without first building and discarding the on-disk workspace state.
 	if strings.TrimSpace(req.PolicyContent) != "" {
-		wsResp, err = s.evaluateLivePolicyWorkspace(ctx, policyRel, req.PolicyContent, corpusRel)
+		wsResp, err = s.evaluateLivePolicyWorkspace(ctx, policyRel, req.PolicyContent, corpusRel, opts)
 	} else {
-		wsResp, err = s.buildWorkspaceState(ctx, policyRel, corpusRel)
+		wsResp, err = s.buildWorkspaceState(ctx, policyRel, corpusRel, opts)
 	}
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-
 	var diags []model.SchemaDiagnostic
 	if wsResp.Verification != nil && wsResp.Verification.Diagnostics != nil {
 		diags = wsResp.Verification.Diagnostics
@@ -1434,7 +1588,8 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allPatchViews, rawPatches, allSkipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, backtestRep)
+	opts := parseWorkspaceResponseOptions(r)
+	allPatchViews, rawPatches, allSkipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, backtestRep, opts.includeOriginalHCL)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1494,7 +1649,7 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, corpusRel, &precomputedWorkspaceInputs{
+	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, corpusRel, opts, &precomputedWorkspaceInputs{
 		startTime:     startTime,
 		reposRel:      reposRel,
 		rawSnapshots:  snapshots,
@@ -1539,6 +1694,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	opts := parseWorkspaceResponseOptions(r)
 	if req.Reset {
 		s.mu.Lock()
 		s.remediatedResources = make(map[string]*model.RemediationSpec)
@@ -1546,7 +1702,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		s.forcedState = StateViolationsDetected
 		s.mu.Unlock()
 
-		wsResp, err := s.buildWorkspaceState(ctx, "", "")
+		wsResp, err := s.buildWorkspaceState(ctx, "", "", opts)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -1641,7 +1797,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	patchViews, rawPatches, skipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, rawBacktest)
+	patchViews, rawPatches, skipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, rawBacktest, opts.includeOriginalHCL)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1699,7 +1855,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, s.defaultCorpusDir(), &precomputedWorkspaceInputs{
+	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, s.defaultCorpusDir(), opts, &precomputedWorkspaceInputs{
 		startTime:     startTime,
 		reposRel:      reposRel,
 		rawSnapshots:  rawSnapshots,
@@ -1808,10 +1964,7 @@ func (s *Server) buildEmptyWorkspaceResponse(elapsedMs float64) *WorkspaceRespon
 			Valid:       true,
 			Diagnostics: []model.SchemaDiagnostic{},
 		},
-		PolicyLines:     []PolicyLine{},
 		RawPolicySource: "",
-		PolicySource:    "",
-		Schemas:         model.ProviderSchemaMap{},
 		Backtest: &model.BlastRadiusReport{
 			PolicyPath:          "",
 			TotalReposAnalyzed:  0,
@@ -1841,8 +1994,8 @@ type precomputedWorkspaceInputs struct {
 }
 
 // buildWorkspaceState computes the complete WorkspaceResponse for the active policy and corpus.
-func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, corpusRelOverride string) (*WorkspaceResponse, error) {
-	return s.assembleWorkspaceState(ctx, policyRelOverride, corpusRelOverride, nil)
+func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, corpusRelOverride string, opts workspaceResponseOptions) (*WorkspaceResponse, error) {
+	return s.assembleWorkspaceState(ctx, policyRelOverride, corpusRelOverride, opts, nil)
 }
 
 // assembleWorkspaceState builds a WorkspaceResponse, reusing precomputed baseline snapshots,
@@ -1851,6 +2004,7 @@ func (s *Server) buildWorkspaceState(ctx context.Context, policyRelOverride, cor
 func (s *Server) assembleWorkspaceState(
 	ctx context.Context,
 	policyRelOverride, corpusRelOverride string,
+	opts workspaceResponseOptions,
 	pre *precomputedWorkspaceInputs,
 ) (*WorkspaceResponse, error) {
 	startTime := time.Now()
@@ -1924,7 +2078,7 @@ func (s *Server) assembleWorkspaceState(
 		passFixtures = s.cfg.PassFixtures
 		failFixtures = s.cfg.FailFixtures
 	}
-	verRes, rawSource, policyLines, err := s.verifyPolicyOrContent(ctx, policyRelSlash, "", schemas, passFixtures, failFixtures)
+	verRes, rawSource, policyLines, err := s.verifyPolicyOrContent(ctx, policyRelSlash, "", schemas, passFixtures, failFixtures, opts.includePolicyLines)
 	if err != nil {
 		return nil, err
 	}
@@ -1978,12 +2132,11 @@ func (s *Server) assembleWorkspaceState(
 			rawBacktest.PolicyPath = policyRelSlash
 		}
 
-		patchViews, _, skipped, allViolations, err = s.generateCorpusPatches(ctx, reposAbs, rawBacktest)
+		patchViews, _, skipped, allViolations, err = s.generateCorpusPatches(ctx, reposAbs, rawBacktest, opts.includeOriginalHCL)
 		if err != nil {
 			return nil, err
 		}
 	}
-
 	// If forcedState is StateEnforceReady, ensure all baseline violations are registered in remediatedResources.
 	s.mu.Lock()
 	if s.forcedState == StateEnforceReady {
@@ -2033,6 +2186,15 @@ func (s *Server) assembleWorkspaceState(
 		elapsedMs = 0.1
 	}
 
+	var respSchemas model.ProviderSchemaMap
+	if opts.includeSchemas {
+		respSchemas = schemas
+	}
+	var policySource string
+	if opts.includePolicySource {
+		policySource = rawSource
+	}
+
 	return &WorkspaceResponse{
 		State:             state,
 		EmptyWorkspace:    false,
@@ -2048,8 +2210,8 @@ func (s *Server) assembleWorkspaceState(
 		Verification:      verRes,
 		PolicyLines:       policyLines,
 		RawPolicySource:   rawSource,
-		PolicySource:      rawSource,
-		Schemas:           schemas,
+		PolicySource:      policySource,
+		Schemas:           respSchemas,
 		Backtest:          activeBacktest,
 		SnapshotRows:      snapshotRows,
 		Patches:           patchViews,
@@ -2059,7 +2221,7 @@ func (s *Server) assembleWorkspaceState(
 }
 
 // evaluateLivePolicyWorkspace runs AST verification and corpus backtesting against in-memory Rego content.
-func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, policyContent, corpusRel string) (*WorkspaceResponse, error) {
+func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, policyContent, corpusRel string, opts workspaceResponseOptions) (*WorkspaceResponse, error) {
 	startTime := time.Now()
 
 	schemaAbs, schemaRelSlash, err := s.ResolveWorkspaceRel(s.defaultSchemaPath())
@@ -2080,7 +2242,7 @@ func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, pol
 		return nil, err
 	}
 
-	verRes, rawSource, policyLines, err := s.verifyPolicyOrContent(ctx, policyRel, policyContent, schemas, nil, nil)
+	verRes, rawSource, policyLines, err := s.verifyPolicyOrContent(ctx, policyRel, policyContent, schemas, nil, nil, opts.includePolicyLines)
 	if err != nil {
 		return nil, err
 	}
@@ -2132,7 +2294,7 @@ func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, pol
 		}
 	}
 
-	patchViews, _, skipped, _, _ := s.generateCorpusPatches(ctx, reposAbs, backtestRep)
+	patchViews, _, skipped, _, _ := s.generateCorpusPatches(ctx, reposAbs, backtestRep, opts.includeOriginalHCL)
 	snapshotRows := s.buildSnapshotRows(snapshots, backtestRep, patchViews)
 
 	state := StateViolationsDetected
@@ -2145,6 +2307,15 @@ func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, pol
 	elapsedMs := float64(time.Since(startTime).Microseconds()) / 1000.0
 	if elapsedMs < 0.1 {
 		elapsedMs = 0.1
+	}
+
+	var respSchemas model.ProviderSchemaMap
+	if opts.includeSchemas {
+		respSchemas = schemas
+	}
+	var policySource string
+	if opts.includePolicySource {
+		policySource = rawSource
 	}
 
 	return &WorkspaceResponse{
@@ -2162,8 +2333,8 @@ func (s *Server) evaluateLivePolicyWorkspace(ctx context.Context, policyRel, pol
 		Verification:      verRes,
 		PolicyLines:       policyLines,
 		RawPolicySource:   rawSource,
-		PolicySource:      rawSource,
-		Schemas:           schemas,
+		PolicySource:      policySource,
+		Schemas:           respSchemas,
 		Backtest:          backtestRep,
 		SnapshotRows:      snapshotRows,
 		Patches:           patchViews,
@@ -2181,6 +2352,7 @@ func (s *Server) verifyPolicyOrContent(
 	schemas model.ProviderSchemaMap,
 	passFixtures []string,
 	failFixtures []string,
+	includePolicyLines bool,
 ) (*model.VerificationResult, string, []PolicyLine, error) {
 	var targetPath string
 	var rawSource string
@@ -2248,7 +2420,10 @@ func (s *Server) verifyPolicyOrContent(
 		verRes.Diagnostics = []model.SchemaDiagnostic{}
 	}
 
-	lines := buildAnnotatedPolicyLines(rawSource, verRes.Diagnostics)
+	var lines []PolicyLine
+	if includePolicyLines {
+		lines = buildAnnotatedPolicyLines(rawSource, verRes.Diagnostics)
+	}
 	return verRes, rawSource, lines, nil
 }
 
@@ -2461,6 +2636,7 @@ func appendRemediationReportResults(
 	violations []model.PolicyViolation,
 	repoByAddr map[string]string,
 	rep *model.RemediationReport,
+	includeOriginalHCL bool,
 	views []PatchView,
 	rawPatches []model.RemediationPatch,
 	skipped []model.RemediationDiagnostic,
@@ -2503,6 +2679,11 @@ func appendRemediationReportResults(
 		key := derivePatchKey(rpCopy.FilePath, repoName)
 		fullRelPath := filepath.ToSlash(filepath.Join(reposRelSlash, filepath.FromSlash(rpCopy.FilePath)))
 
+		var originalHCL string
+		if includeOriginalHCL {
+			originalHCL = rpCopy.OriginalHCL
+		}
+
 		views = append(views, PatchView{
 			Key:             key,
 			RepoName:        repoName,
@@ -2511,7 +2692,7 @@ func appendRemediationReportResults(
 			RuleID:          ruleID,
 			Severity:        v.Severity,
 			Remediation:     v.Remediation,
-			OriginalHCL:     rpCopy.OriginalHCL,
+			OriginalHCL:     originalHCL,
 			PatchedHCL:      rpCopy.PatchedHCL,
 			UnifiedDiff:     rpCopy.UnifiedDiff,
 			Applied:         false,
@@ -2542,6 +2723,7 @@ func (s *Server) generateCorpusPatches(
 	ctx context.Context,
 	reposAbs string,
 	backtestRep *model.BlastRadiusReport,
+	includeOriginalHCL bool,
 ) ([]PatchView, []model.RemediationPatch, []model.RemediationDiagnostic, []model.PolicyViolation, error) {
 	if backtestRep == nil {
 		return []PatchView{}, []model.RemediationPatch{}, []model.RemediationDiagnostic{}, []model.PolicyViolation{}, nil
@@ -2578,7 +2760,7 @@ func (s *Server) generateCorpusPatches(
 				return nil, nil, nil, nil, fmt.Errorf("generating HCL remediation patches for %s: %w", ri.RepoName, err)
 			}
 			views, rawPatches, skipped = appendRemediationReportResults(
-				reposRelSlash, repoSubRel, ri.RepoName, ri.Violations, nil, rep, views, rawPatches, skipped,
+				reposRelSlash, repoSubRel, ri.RepoName, ri.Violations, nil, rep, includeOriginalHCL, views, rawPatches, skipped,
 			)
 			continue
 		}
@@ -2594,7 +2776,7 @@ func (s *Server) generateCorpusPatches(
 			return nil, nil, nil, nil, fmt.Errorf("generating HCL remediation patches: %w", err)
 		}
 		views, rawPatches, skipped = appendRemediationReportResults(
-			reposRelSlash, "", "", unmatchedViolations, unmatchedRepoByAddr, rep, views, rawPatches, skipped,
+			reposRelSlash, "", "", unmatchedViolations, unmatchedRepoByAddr, rep, includeOriginalHCL, views, rawPatches, skipped,
 		)
 	}
 
@@ -2963,7 +3145,6 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
 	_ = enc.Encode(payload)
 }
 
