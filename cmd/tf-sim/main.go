@@ -591,6 +591,7 @@ func newServeCmd(stdout io.Writer) *cobra.Command {
 				Workers:      workers,
 				AllowWrite:   allowWrite,
 				AllowedHosts: allowedHosts,
+				Version:      currentBuildInfo().Version,
 			})
 			if err != nil {
 				return fmt.Errorf("initializing control-plane server: %w", err)

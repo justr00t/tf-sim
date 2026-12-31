@@ -163,9 +163,49 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			`id="heading-remediate" tabindex="-1"`,
 			`class="tactile-btn" id="btn-close-loader"`,
 			`id="btn-toggle-editor" aria-expanded="false" aria-controls="rego-editor-wrap"`,
+			`--plans-dir`,
+			`id="btn-copy-cli"`,
+			`aria-label="Copy CLI command"`,
+			`<span class="brand-rev" id="brand-rev">OPA v1</span>`,
+			`<code>format_version: 1.2</code>`,
+			`<code>rc.change.after.&lt;attr&gt;</code>`,
+			`<code>testdata/schemas/multicloud_schema.json</code>`,
+			`<code>hclwrite</code>`,
+			`<div class="kv-item" role="group" aria-label="Select Repository Patch">`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{"--corpus", "-&#45;corpus", "--hcl-dir"} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("expected index.html NOT to contain invalid CLI flag %q", forbidden)
+			}
+		}
+
+		for _, forbidden := range []string{
+			"`",
+			"Basel Brass",
+			"Seed 92.01",
+			"v0.4.2",
+			"POST /api/workspace/upload",
+		} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("expected index.html NOT to contain %q", forbidden)
+			}
+		}
+		for _, forbiddenClass := range []string{
+			"filter-btn",
+			"filter-label",
+			"sticky-repo-col",
+			"repo-name",
+			"repo-path",
+			"provider-sub",
+			"violation-addr",
+			"row-actions",
+		} {
+			if strings.Contains(body, forbiddenClass) {
+				t.Errorf("expected index.html not to reference undefined CSS class %q", forbiddenClass)
 			}
 		}
 	})
@@ -234,12 +274,188 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			t.Fatalf("expected 200 OK for GET /app.js, got %d", rec.Code)
 		}
 		js := rec.Body.String()
-		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/apply"} {
+		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/apply", "brand-rev", "formatBrandRev"} {
 			if !strings.Contains(js, endpoint) {
-				t.Errorf("expected app.js to reference endpoint %q", endpoint)
+				t.Errorf("expected app.js to reference %q", endpoint)
+			}
+		}
+		for _, want := range []string{
+			"--plans-dir",
+			"--tf-dir",
+			"btn-copy-cli",
+			`[aria-label="Select Repository Patch"]`,
+			`class="kv-label"`,
+			`class="deep-link-btn"`,
+			`class="cell-stack"`,
+			`class="provider-meta"`,
+			`class="verdict-cell"`,
+			`class="mono-val"`,
+			`class="cell-actions"`,
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+		for _, forbidden := range []string{"--corpus", "--hcl-dir"} {
+			if strings.Contains(js, forbidden) {
+				t.Errorf("expected app.js NOT to contain invalid CLI flag %q", forbidden)
+			}
+		}
+		for _, forbiddenClass := range []string{
+			"filter-btn",
+			"filter-label",
+			"sticky-repo-col",
+			"repo-name",
+			"repo-path",
+			"provider-sub",
+			"violation-addr",
+			"row-actions",
+		} {
+			if strings.Contains(js, forbiddenClass) {
+				t.Errorf("expected app.js not to reference undefined CSS class %q", forbiddenClass)
 			}
 		}
 	})
+
+	t.Run("GET_Workspace_VersionOmittedWhenEmpty", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for GET /api/workspace, got %d", rec.Code)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decoding workspace JSON: %v", err)
+		}
+		if _, exists := raw["version"]; exists {
+			t.Errorf("expected version field to be omitted when Config.Version is empty, got %v", raw["version"])
+		}
+	})
+
+	t.Run("GET_Workspace_VersionPresentWhenConfigured", func(t *testing.T) {
+		wsRoot := resolveTestWorkspaceRoot(t)
+		verSrv, err := NewServer(Config{
+			Addr:         "127.0.0.1:0",
+			WorkspaceDir: wsRoot,
+			PolicyPath:   "testdata/policies/storage_encryption.rego",
+			SchemaPath:   "testdata/schemas/multicloud_schema.json",
+			CorpusDir:    "testdata/plans",
+			ReposDir:     "testdata/repos",
+			Workers:      2,
+			Version:      "0.2.1",
+		})
+		if err != nil {
+			t.Fatalf("NewServer with Version failed: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+		rec := httptest.NewRecorder()
+		verSrv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for GET /api/workspace, got %d", rec.Code)
+		}
+		var ws WorkspaceResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &ws); err != nil {
+			t.Fatalf("decoding workspace JSON: %v", err)
+		}
+		if ws.Version != "0.2.1" {
+			t.Errorf("expected workspace version %q, got %q", "0.2.1", ws.Version)
+		}
+
+		// Also verify empty workspace state retains configured version.
+		cfgReq := newJSONRequest(http.MethodPost, "/api/workspace/configure", strings.NewReader(`{"mode":"empty"}`))
+		cfgRec := httptest.NewRecorder()
+		verSrv.ServeHTTP(cfgRec, cfgReq)
+		if cfgRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for POST /api/workspace/configure mode=empty, got %d: %s", cfgRec.Code, cfgRec.Body.String())
+		}
+		var emptyWS WorkspaceResponse
+		if err := json.Unmarshal(cfgRec.Body.Bytes(), &emptyWS); err != nil {
+			t.Fatalf("decoding empty workspace JSON: %v", err)
+		}
+		if emptyWS.Version != "0.2.1" {
+			t.Errorf("expected empty workspace version %q, got %q", "0.2.1", emptyWS.Version)
+		}
+	})
+}
+
+// TestServer_CLIPreviewFlagsMatchCobraDefinitions verifies that Stage A, Stage B, and Stage C
+// CLI preview flags emitted by the embedded frontend match the Cobra flag definitions in cmd/tf-sim/main.go.
+func TestServer_CLIPreviewFlagsMatchCobraDefinitions(t *testing.T) {
+	srv := newTestServer(t)
+	wsRoot := resolveTestWorkspaceRoot(t)
+
+	mainGoBytes, err := os.ReadFile(filepath.Join(wsRoot, "cmd", "tf-sim", "main.go"))
+	if err != nil {
+		t.Fatalf("reading cmd/tf-sim/main.go: %v", err)
+	}
+	mainGo := string(mainGoBytes)
+
+	// Verify Cobra flag definitions exist in cmd/tf-sim/main.go for all three stages.
+	for _, flagDef := range []string{
+		`StringVar(&plansDir, "plans-dir"`,
+		`StringSliceVar(&policyPaths, "policy"`,
+		`StringVar(&schemaPath, "schema"`,
+		`StringVar(&planPath, "plan"`,
+		`StringVar(&tfDir, "tf-dir"`,
+	} {
+		if !strings.Contains(mainGo, flagDef) {
+			t.Errorf("expected cmd/tf-sim/main.go to define Cobra flag %q", flagDef)
+		}
+	}
+
+	// Verify GET / and GET /app.js emit only valid Cobra flags and include the copy button.
+	htmlRec := httptest.NewRecorder()
+	srv.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil))
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d", htmlRec.Code)
+	}
+	htmlBody := htmlRec.Body.String()
+	for _, want := range []string{
+		"tf-sim backtest --policy",
+		"--plans-dir",
+		`id="btn-copy-cli"`,
+		`class="tactile-btn cli-copy-btn"`,
+		`aria-label="Copy CLI command"`,
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Errorf("GET / missing expected CLI preview markup %q", want)
+		}
+	}
+	for _, forbidden := range []string{"--corpus", "-&#45;corpus", "--hcl-dir"} {
+		if strings.Contains(htmlBody, forbidden) {
+			t.Errorf("GET / unexpectedly contains invalid CLI flag %q", forbidden)
+		}
+	}
+
+	jsRec := httptest.NewRecorder()
+	srv.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil))
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js returned %d", jsRec.Code)
+	}
+	jsBody := jsRec.Body.String()
+	for _, want := range []string{
+		"tf-sim backtest --policy ",
+		" --plans-dir ",
+		"tf-sim verify --policy ",
+		" --schema ",
+		"tf-sim remediate --policy ",
+		" --plan ",
+		" --tf-dir ",
+		"btn-copy-cli",
+		"navigator.clipboard",
+	} {
+		if !strings.Contains(jsBody, want) {
+			t.Errorf("GET /app.js missing expected CLI preview logic %q", want)
+		}
+	}
+	for _, forbidden := range []string{"--corpus", "--hcl-dir"} {
+		if strings.Contains(jsBody, forbidden) {
+			t.Errorf("GET /app.js unexpectedly contains invalid CLI flag %q", forbidden)
+		}
+	}
 }
 
 // TestServer_AccessibilityLiveAnnouncersAndFieldErrors verifies persistent ARIA live regions,
@@ -3522,8 +3738,8 @@ func TestServer_StageATableAccessibilitySemantics(t *testing.T) {
 		if strings.Contains(renderBlock, `tabindex="0"`) {
 			t.Error("renderSnapshotRowsTable must not emit tabindex=\"0\" on tr elements")
 		}
-		if !strings.Contains(renderBlock, `<th scope="row" class="sticky-repo-col">`) {
-			t.Error("renderSnapshotRowsTable must render repository cells as <th scope=\"row\" class=\"sticky-repo-col\">")
+		if !strings.Contains(renderBlock, `<th scope="row">`) {
+			t.Error("renderSnapshotRowsTable must render repository cells as <th scope=\"row\">")
 		}
 		if !strings.Contains(renderBlock, `aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '"`) {
 			t.Error("renderSnapshotRowsTable must set escaped contextual aria-label on Preview HCL Patch button")
@@ -4090,3 +4306,63 @@ func TestServer_LocalHelpers_RoutesResponsesAndPathChecks(t *testing.T) {
 		}
 	})
 }
+
+func TestServer_CompactHeaderDrawerPresetsAndDynamicVerdictCTA(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("reading embedded static/index.html: %v", err)
+	}
+	jsBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+
+	html := string(htmlBytes)
+	js := string(jsBytes)
+
+	t.Run("DemoPresetsMovedFromHeaderToDrawer", func(t *testing.T) {
+		headerStart := strings.Index(html, `<header class="top-ledger-bar">`)
+		headerEnd := strings.Index(html, `</header>`)
+		if headerStart == -1 || headerEnd == -1 || headerEnd <= headerStart {
+			t.Fatal("could not locate <header class=\"top-ledger-bar\"> block in index.html")
+		}
+		headerHTML := html[headerStart:headerEnd]
+		if strings.Contains(headerHTML, `state-switcher-cell`) || strings.Contains(headerHTML, `data-set-state=`) {
+			t.Error("expected header.top-ledger-bar not to contain demo state preset buttons")
+		}
+
+		drawerStart := strings.Index(html, `id="workspace-loader-drawer"`)
+		mainStart := strings.Index(html, `<main class="stage-viewport"`)
+		if drawerStart == -1 || mainStart == -1 || mainStart <= drawerStart {
+			t.Fatal("could not locate #workspace-loader-drawer block in index.html")
+		}
+		drawerHTML := html[drawerStart:mainStart]
+		for _, preset := range []string{
+			`data-set-state="empty"`,
+			`data-set-state="violations-detected"`,
+			`data-set-state="fail-open-caught"`,
+			`data-set-state="enforce-ready"`,
+		} {
+			if !strings.Contains(drawerHTML, preset) {
+				t.Errorf("expected #workspace-loader-drawer to host preset %s", preset)
+			}
+		}
+	})
+
+	t.Run("DynamicVerdictRemediateCTA", func(t *testing.T) {
+		if !strings.Contains(html, `id="btn-verdict-remediate" data-goto-view="remediate"`) {
+			t.Error("expected stable ID #btn-verdict-remediate on verdict remediation button")
+		}
+		for _, want := range []string{
+			"function updateVerdictRemediateButton(",
+			"document.getElementById('btn-verdict-remediate')",
+			"Manual ",
+			"No Patches Staged",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+	})
+}
+
