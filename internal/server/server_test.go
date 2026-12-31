@@ -167,6 +167,17 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		for _, want := range []string{
 			"--neutral-1: #fdfdfc",
 			"--accent-9: #d4b550",
+			"--border-control: #727068",
+			"--error-gutter-bg: var(--error-11)",
+			"--error-gutter-fg: var(--background)",
+			"--placeholder-text: var(--text-secondary)",
+			"background-color: var(--error-gutter-bg);",
+			"color: var(--error-gutter-fg);",
+			"border: 1px solid var(--border-control);",
+			".text-input::placeholder",
+			"textarea.rego-live-textarea::placeholder",
+			"color: var(--placeholder-text);",
+			"opacity: 1;",
 			"Newsreader",
 			"Archivo",
 			"IBM Plex Mono",
@@ -3245,6 +3256,99 @@ func TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify(t *testing.T) {
 		}
 		if got := strings.Count(block, "fetch("); got != 1 {
 			t.Errorf("expected exactly 1 fetch() call in btn-apply-patch handler, got %d", got)
+		}
+	})
+}
+
+// TestServer_StaticAccessibilityStructure verifies WCAG 2.2 Level A landmark, heading, and ARIA group structure
+// in the embedded static assets.
+func TestServer_StaticAccessibilityStructure(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("reading embedded static/index.html: %v", err)
+	}
+	cssBytes, err := staticEmbedFS.ReadFile("static/styles.css")
+	if err != nil {
+		t.Fatalf("reading embedded static/styles.css: %v", err)
+	}
+	jsBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+
+	html := string(htmlBytes)
+	css := string(cssBytes)
+	js := string(jsBytes)
+
+	t.Run("SkipLinkAndMainLandmark", func(t *testing.T) {
+		skipIdx := strings.Index(html, `<a class="skip-link" href="#main-content">Skip to main content</a>`)
+		headerIdx := strings.Index(html, `<header class="top-ledger-bar">`)
+		mainIdx := strings.Index(html, `<main class="stage-viewport" id="main-content" tabindex="-1">`)
+		verdictIdx := strings.Index(html, `<section class="verdict-ledger"`)
+		navIdx := strings.Index(html, `<nav class="stage-nav-bar"`)
+
+		if skipIdx == -1 {
+			t.Fatal("expected skip-link anchor targeting #main-content in index.html")
+		}
+		if headerIdx == -1 || skipIdx > headerIdx {
+			t.Errorf("expected skip-link (%d) to precede header (%d)", skipIdx, headerIdx)
+		}
+		if mainIdx == -1 {
+			t.Fatal("expected <main class=\"stage-viewport\" id=\"main-content\" tabindex=\"-1\"> in index.html")
+		}
+		if verdictIdx == -1 || verdictIdx < mainIdx {
+			t.Errorf("expected section.verdict-ledger (%d) inside <main> (%d)", verdictIdx, mainIdx)
+		}
+		if navIdx == -1 || navIdx < mainIdx {
+			t.Errorf("expected nav.stage-nav-bar (%d) inside <main> (%d)", navIdx, mainIdx)
+		}
+	})
+
+	t.Run("HeadingOrderStartsAtH1", func(t *testing.T) {
+		h1Idx := strings.Index(html, `<h1 `)
+		if h1Idx == -1 {
+			t.Fatal("expected <h1> in index.html")
+		}
+		beforeH1 := html[:h1Idx]
+		headingRe := regexp.MustCompile(`<h[1-6]\b`)
+		if matches := headingRe.FindAllString(beforeH1, -1); len(matches) > 0 {
+			t.Errorf("found headings before <h1>: %v", matches)
+		}
+		if strings.Contains(css, "h3.pane-heading") {
+			t.Error("expected h3.pane-heading selector in styles.css to be generalized to .pane-heading")
+		}
+		if !strings.Contains(css, ".pane-heading {") {
+			t.Error("expected generalized .pane-heading rule in styles.css")
+		}
+	})
+
+	t.Run("NoButtonInsideVerdictTitleAndSiblingUploadAction", func(t *testing.T) {
+		if !strings.Contains(html, `id="btn-verdict-open-loader" data-open-loader="open"`) {
+			t.Error("expected sibling upload button #btn-verdict-open-loader in .verdict-actions")
+		}
+		if strings.Contains(js, `title.innerHTML = 'Workspace Ready: <em>0 of 0 repositories</em> loaded · Click <button`) {
+			t.Error("expected empty-state #verdict-title in app.js not to nest a <button>")
+		}
+	})
+
+	t.Run("ValidRolesAndNamedButtonGroups", func(t *testing.T) {
+		for _, want := range []string{
+			`<div class="context-strip" role="group" aria-label="Active Workspace Corpus">`,
+			`<section class="verdict-telemetry-col" aria-label="Corpus Blast-Radius Telemetry">`,
+			`<section class="provider-strip" aria-label="Cloud Provider Breakdown">`,
+			`<div class="kv-item" role="group" aria-label="Filter Provider">`,
+			`<div class="kv-item" role="group" aria-label="Inspect Policy File">`,
+			`<div class="kv-item" role="group" aria-label="Select Repository Patch">`,
+		} {
+			if !strings.Contains(html, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		if strings.Contains(js, `class="filter-label"`) || strings.Contains(js, `class="filter-btn"`) {
+			t.Error("expected app.js Stage C patch rebuild to emit .kv-label and .deep-link-btn instead of undefined .filter-label/.filter-btn")
+		}
+		if !strings.Contains(js, `<span class="kv-label">Repository Target:</span>`) || !strings.Contains(js, `class="deep-link-btn" data-select-patch="`) {
+			t.Error("expected app.js Stage C patch rebuild to emit .kv-label and .deep-link-btn")
 		}
 	})
 }
