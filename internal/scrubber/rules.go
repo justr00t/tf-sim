@@ -69,25 +69,24 @@ var (
 	reBearerToken        = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{20,}=*`)
 	reBasicAuth          = regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`)
 
-	reUUID        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reAWSHexID    = regexp.MustCompile(`^[a-z]{2,10}-[0-9a-f]{8,17}$`)
-	simpleRegexes = []*regexp.Regexp{
-		rePEMPrivateKey,
-		reAWSAccessKeyID,
-		reGitHubClassicToken,
-		reGitHubFineToken,
-		reGitLabPAT,
-		reSlackToken,
-		reGoogleAPIKey,
-		reStripeKey,
-		reOpenAIAnthropicKey,
-		reJWT,
-		reBearerToken,
-		reBasicAuth,
-	}
+	reUUID     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reAWSHexID = regexp.MustCompile(`^[a-z]{2,10}-[0-9a-f]{8,17}$`)
 )
 
+func isNormalizedASCIIKey(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeKey(key string) string {
+	if isNormalizedASCIIKey(key) {
+		return key
+	}
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" {
 		return ""
@@ -110,7 +109,10 @@ func normalizeKey(key string) string {
 }
 
 func isBuiltinSensitiveKey(key string) bool {
-	norm := normalizeKey(key)
+	return isBuiltinSensitiveNormalizedKey(normalizeKey(key))
+}
+
+func isBuiltinSensitiveNormalizedKey(norm string) bool {
 	if norm == "" {
 		return false
 	}
@@ -125,30 +127,132 @@ func isBuiltinSensitiveKey(key string) bool {
 	return false
 }
 
-func isKnownSecretPattern(s string) bool {
-	for _, re := range simpleRegexes {
-		if re.MatchString(s) {
-			return true
-		}
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
 	}
-	for _, m := range reCredentialedURI.FindAllStringSubmatch(s, -1) {
-		if len(m) > 1 && m[1] != RedactedPlaceholder {
-			return true
-		}
+	if len(s) < n {
+		return false
 	}
-	for _, m := range reConnStringSecret.FindAllStringSubmatch(s, -1) {
-		if len(m) > 1 && strings.Trim(m[1], "\"'") != RedactedPlaceholder {
+	firstLower := lowerNeedle[0]
+	firstUpper := firstLower
+	if firstLower >= 'a' && firstLower <= 'z' {
+		firstUpper = firstLower - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != firstLower && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
 			return true
 		}
 	}
 	return false
 }
 
-func isHighEntropySecret(s string) bool {
-	if len(s) < 32 || len(s) > 16384 || s == RedactedPlaceholder {
+func hasPrefixASCIIFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
 		return false
 	}
-	if hasWhitespace(s) || hasStructuralPrefixOrFormat(s) {
+	for i := 0; i < len(lowerPrefix); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasUnredactedSubmatch(re *regexp.Regexp, s string, trimQuotes bool) bool {
+	for rem := s; len(rem) > 0; {
+		loc := re.FindStringSubmatchIndex(rem)
+		if loc == nil {
+			return false
+		}
+		if len(loc) >= 4 && loc[2] >= 0 && loc[3] >= 0 {
+			group := rem[loc[2]:loc[3]]
+			if trimQuotes {
+				group = strings.Trim(group, "\"'")
+			}
+			if group != RedactedPlaceholder {
+				return true
+			}
+		}
+		end := loc[1]
+		if end <= 0 {
+			end = 1
+		}
+		rem = rem[end:]
+	}
+	return false
+}
+
+func isKnownSecretPattern(s string) bool {
+	n := len(s)
+	if n >= 27 && strings.Contains(s, "-----BEGIN") && rePEMPrivateKey.MatchString(s) {
+		return true
+	}
+	if n >= 20 && (strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA") || strings.Contains(s, "ABIA") || strings.Contains(s, "ACCA")) && reAWSAccessKeyID.MatchString(s) {
+		return true
+	}
+	if n >= 40 && strings.Contains(s, "gh") && reGitHubClassicToken.MatchString(s) {
+		return true
+	}
+	if n >= 33 && strings.Contains(s, "github_pat_") && reGitHubFineToken.MatchString(s) {
+		return true
+	}
+	if n >= 26 && strings.Contains(s, "glpat-") && reGitLabPAT.MatchString(s) {
+		return true
+	}
+	if n >= 15 && strings.Contains(s, "xox") && reSlackToken.MatchString(s) {
+		return true
+	}
+	if n >= 39 && strings.Contains(s, "AIza") && reGoogleAPIKey.MatchString(s) {
+		return true
+	}
+	if n >= 28 && (strings.Contains(s, "_live_") || strings.Contains(s, "_test_")) && reStripeKey.MatchString(s) {
+		return true
+	}
+	if n >= 35 && strings.Contains(s, "sk-") && reOpenAIAnthropicKey.MatchString(s) {
+		return true
+	}
+	if n >= 38 && strings.Contains(s, "eyJ") && reJWT.MatchString(s) {
+		return true
+	}
+	if n >= 27 && containsASCIIFold(s, "bearer") && reBearerToken.MatchString(s) {
+		return true
+	}
+	if n >= 18 && containsASCIIFold(s, "basic") && reBasicAuth.MatchString(s) {
+		return true
+	}
+	if n >= 8 && strings.Contains(s, "://") && strings.IndexByte(s, '@') >= 0 && hasUnredactedSubmatch(reCredentialedURI, s, false) {
+		return true
+	}
+	if n >= 10 && strings.Contains(s, "=") && hasUnredactedSubmatch(reConnStringSecret, s, true) {
+		return true
+	}
+	return false
+}
+
+func isHighEntropySecret(s string) bool {
+	if len(s) < 32 || len(s) > 16384 || s == RedactedPlaceholder {
 		return false
 	}
 
@@ -165,42 +269,37 @@ func isHighEntropySecret(s string) bool {
 			hasDigit = true
 		case c == '/':
 			slashCount++
+			if slashCount >= 3 {
+				return false
+			}
 		case c == '+' || c == '=' || c == '_' || c == '-':
 		default:
 			return false
 		}
 	}
-	if !hasUpper || !hasLower || !hasDigit || slashCount >= 3 {
+	if !hasUpper || !hasLower || !hasDigit {
+		return false
+	}
+	if hasStructuralPrefixOrFormat(s) {
 		return false
 	}
 	return shannonEntropy(s) >= 4.3
-}
-
-func hasWhitespace(s string) bool {
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case ' ', '\t', '\n', '\r':
-			return true
-		}
-	}
-	return false
 }
 
 func hasStructuralPrefixOrFormat(s string) bool {
 	if strings.HasPrefix(s, "/") {
 		return true
 	}
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "arn:") ||
-		strings.HasPrefix(lower, "projects/") ||
-		strings.HasPrefix(lower, "organizations/") ||
-		strings.HasPrefix(lower, "folders/") ||
-		strings.HasPrefix(lower, "billingaccounts/") ||
-		strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "https://") {
+	if hasPrefixASCIIFold(s, "arn:") ||
+		hasPrefixASCIIFold(s, "projects/") ||
+		hasPrefixASCIIFold(s, "organizations/") ||
+		hasPrefixASCIIFold(s, "folders/") ||
+		hasPrefixASCIIFold(s, "billingaccounts/") ||
+		hasPrefixASCIIFold(s, "http://") ||
+		hasPrefixASCIIFold(s, "https://") {
 		return true
 	}
-	if reUUID.MatchString(s) || reAWSHexID.MatchString(s) {
+	if (len(s) == 36 && reUUID.MatchString(s)) || (len(s) >= 11 && len(s) <= 28 && reAWSHexID.MatchString(s)) {
 		return true
 	}
 	return false
