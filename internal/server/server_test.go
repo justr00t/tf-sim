@@ -3327,36 +3327,132 @@ func TestEmbeddedAppJS_SingleRequestApplyAndLiveVerify(t *testing.T) {
 
 	t.Run("LiveVerify_SingleBacktestRequest_NoRemediateCall", func(t *testing.T) {
 		block := extractBlock("if (verifyLiveBtn && liveTextarea)", "if (resetEditorBtn && liveTextarea)")
-		if !strings.Contains(block, "fetch('/api/backtest'") {
-			t.Error("expected btn-verify-live handler to call fetch('/api/backtest')")
+		if !strings.Contains(block, "requestJSON('/api/backtest'") {
+			t.Error("expected btn-verify-live handler to call requestJSON('/api/backtest')")
 		}
 		if strings.Contains(block, "/api/remediate") {
 			t.Error("btn-verify-live handler must not call /api/remediate")
 		}
-		if got := strings.Count(block, "fetch("); got != 1 {
-			t.Errorf("expected exactly 1 fetch() call in btn-verify-live handler, got %d", got)
+		if got := strings.Count(block, "requestJSON("); got != 1 {
+			t.Errorf("expected exactly 1 requestJSON() call in btn-verify-live handler, got %d", got)
+		}
+		if strings.Contains(block, "fetch(") {
+			t.Error("expected btn-verify-live handler to route through shared requestJSON helper")
 		}
 	})
 
 	t.Run("ApplyPatch_SingleApplyRequest_NoWorkspaceRefetch", func(t *testing.T) {
 		block := extractBlock("const applyPatchBtn = document.getElementById('btn-apply-patch');", "// Stage C Export .patch File button")
-		if !strings.Contains(block, "fetch('/api/apply'") {
-			t.Error("expected btn-apply-patch handler to call fetch('/api/apply')")
+		if !strings.Contains(block, "requestJSON('/api/apply'") {
+			t.Error("expected Stage C apply handler to call requestJSON('/api/apply')")
 		}
 		if strings.Contains(block, "/api/workspace") {
-			t.Error("btn-apply-patch handler must not call /api/workspace")
-		}
-		if !strings.Contains(block, "await res.json()") {
-			t.Error("expected btn-apply-patch handler to parse POST /api/apply JSON response")
+			t.Error("Stage C apply handler must not call /api/workspace")
 		}
 		if !strings.Contains(block, "renderFullWorkspaceFromAPI(") {
-			t.Error("expected btn-apply-patch handler to pass ApplyResponse directly to renderFullWorkspaceFromAPI")
+			t.Error("expected Stage C apply handler to pass ApplyResponse directly to renderFullWorkspaceFromAPI")
 		}
-		if !strings.Contains(block, "syncFromServerState('enforce-ready')") {
-			t.Error("expected btn-apply-patch handler to retain fallback to syncFromServerState('enforce-ready')")
+		if strings.Contains(block, "syncFromServerState('enforce-ready')") {
+			t.Error("Stage C apply handler must not fall back to syncFromServerState('enforce-ready') on failure")
 		}
-		if got := strings.Count(block, "fetch("); got != 1 {
-			t.Errorf("expected exactly 1 fetch() call in btn-apply-patch handler, got %d", got)
+		if got := strings.Count(block, "requestJSON("); got != 1 {
+			t.Errorf("expected exactly 1 requestJSON() call in Stage C apply handler, got %d", got)
+		}
+		if strings.Contains(block, "fetch(") {
+			t.Error("expected Stage C apply handler to route through shared requestJSON helper")
+		}
+	})
+}
+
+// TestServer_InlineErrorBannersAndHonestScopedApply verifies inline alert/status regions,
+// honest Stage C write-mode labels, dual scoped apply actions, and removal of silent fallbacks.
+func TestServer_InlineErrorBannersAndHonestScopedApply(t *testing.T) {
+	htmlBytes, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("reading embedded static/index.html: %v", err)
+	}
+	cssBytes, err := staticEmbedFS.ReadFile("static/styles.css")
+	if err != nil {
+		t.Fatalf("reading embedded static/styles.css: %v", err)
+	}
+	jsBytes, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+
+	html := string(htmlBytes)
+	css := string(cssBytes)
+	js := string(jsBytes)
+
+	t.Run("IndexHTML_InlineBannersAndReadOnlyDefaults", func(t *testing.T) {
+		for _, want := range []string{
+			`id="cfg-paths-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden`,
+			`id="rego-editor-error" class="inline-feedback-banner feedback-error" role="alert" hidden`,
+			`id="rego-editor-status" class="inline-feedback-banner feedback-info" role="status" hidden`,
+			`id="stage-c-write-mode-badge"`,
+			`id="btn-apply-patch"`,
+			`Simulate Selected Patch (In-Memory)`,
+			`id="btn-apply-all-patches"`,
+			`Simulate All Patches (In-Memory)`,
+			`id="stage-c-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden`,
+			`id="stage-c-status-banner" class="inline-feedback-banner feedback-success" role="status" hidden`,
+		} {
+			if !strings.Contains(html, want) {
+				t.Errorf("expected index.html to contain %q", want)
+			}
+		}
+		if strings.Contains(html, "Apply Patch &amp; Re-Verify Corpus") || strings.Contains(html, "(-&#45;write)") || strings.Contains(html, "(--write)") {
+			t.Error("expected static index.html Stage C buttons not to hardcode (--write) in default read-only mode")
+		}
+	})
+
+	t.Run("StylesCSS_TokenCompliantFeedbackBanners", func(t *testing.T) {
+		for _, want := range []string{
+			".inline-feedback-banner",
+			".inline-feedback-banner.feedback-error",
+			".inline-feedback-banner.feedback-success",
+			".inline-feedback-banner.feedback-info",
+			"span.badge-stamp.stamp-info",
+			"button.tactile-btn:disabled",
+		} {
+			if !strings.Contains(css, want) {
+				t.Errorf("expected styles.css to contain %q", want)
+			}
+		}
+	})
+
+	t.Run("AppJS_SharedRequestHelperAndSafeErrorPaths", func(t *testing.T) {
+		for _, want := range []string{
+			"async function requestJSON(",
+			"function updateStageCApplyControls(",
+			"Apply Selected Patch to Disk (--write)",
+			"Simulate Selected Patch (In-Memory)",
+			"Apply All Patches to Disk (--write)",
+			"Simulate All Patches (In-Memory)",
+			"runStageCApply('selected'",
+			"runStageCApply('all'",
+			"written_to_disk",
+			"applied_count",
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+
+		// Ensure verify-live catch block never calls renderPolicySourceLines(..., []).
+		verifyStart := strings.Index(js, "if (verifyLiveBtn && liveTextarea)")
+		verifyEnd := strings.Index(js[verifyStart:], "if (resetEditorBtn && liveTextarea)")
+		if verifyStart == -1 || verifyEnd == -1 {
+			t.Fatal("could not locate verifyLiveBtn block in app.js")
+		}
+		verifyBlock := js[verifyStart : verifyStart+verifyEnd]
+		catchIdx := strings.Index(verifyBlock, "catch (err)")
+		if catchIdx == -1 {
+			t.Fatal("could not locate catch block in verifyLiveBtn handler")
+		}
+		catchBlock := verifyBlock[catchIdx:]
+		if strings.Contains(catchBlock, "renderPolicySourceLines(") {
+			t.Error("verifyLiveBtn catch block must never call renderPolicySourceLines (prevents false [AST VALID] on error)")
 		}
 	})
 }

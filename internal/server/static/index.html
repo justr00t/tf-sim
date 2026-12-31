@@ -125,7 +125,8 @@
                 Clear to Empty State (0 Loaded)
               </button>
             </div>
-            <span class="code-inline status-msg" id="cfg-paths-status-msg">Ready to load workspace paths</span>
+            <div id="cfg-paths-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden></div>
+            <span class="code-inline status-msg" id="cfg-paths-status-msg" role="status">Ready to load workspace paths</span>
           </div>
         </div>
       </div>
@@ -420,6 +421,8 @@
                   </button>
                 </div>
               </div>
+              <div id="rego-editor-error" class="inline-feedback-banner feedback-error" role="alert" hidden></div>
+              <div id="rego-editor-status" class="inline-feedback-banner feedback-info" role="status" hidden></div>
               <textarea
                 id="rego-live-textarea"
                 class="rego-live-textarea"
@@ -507,6 +510,7 @@
           <aside class="pane-right" aria-label="Remediation Spec Details">
             <div class="pane-toolbar">
               <h3 class="pane-heading">Remediation Contract &amp; GitOps Export</h3>
+              <span class="badge-stamp stamp-info" id="stage-c-write-mode-badge">READ-ONLY SANDBOX (IN-MEMORY)</span>
             </div>
             <ul class="schema-list">
               <li class="schema-item">
@@ -519,14 +523,20 @@
               </li>
               <li class="schema-item">
                 <strong>Apply or Export Patch</strong>
+                <div class="provider-meta" id="stage-c-mode-hint">In-memory sandbox mode: patches update backtest verification without modifying files on disk.</div>
                 <div class="verdict-actions">
                   <button type="button" class="tactile-btn cta-primary" id="btn-apply-patch">
-                    Apply Patch &amp; Re-Verify Corpus (-&#45;write)
+                    Simulate Selected Patch (In-Memory)
+                  </button>
+                  <button type="button" class="tactile-btn" id="btn-apply-all-patches">
+                    Simulate All Patches (In-Memory)
                   </button>
                   <button type="button" class="tactile-btn" id="btn-export-patch">
                     Export .patch File
                   </button>
                 </div>
+                <div id="stage-c-error-banner" class="inline-feedback-banner feedback-error" role="alert" hidden></div>
+                <div id="stage-c-status-banner" class="inline-feedback-banner feedback-success" role="status" hidden></div>
               </li>
               <li class="schema-item" id="rem-skipped-panel" hidden>
                 <strong>Manual-Review Diagnostics (<span id="rem-skipped-count">0</span>)</strong>
