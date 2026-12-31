@@ -13,6 +13,7 @@
   let activeReposDir = 'testdata/repos';
   let activePatchKey = 'data-azure';
   let activeFilterProvider = 'all';
+  let workspaceAllowWrite = false;
   let policySources = {};
 
   const fallbackPatches = {
@@ -585,6 +586,7 @@
     if (ws.corpus_dir !== undefined) activeCorpusDir = ws.corpus_dir;
     if (ws.schema_path !== undefined) activeSchemaPath = ws.schema_path;
     if (ws.repos_dir !== undefined) activeReposDir = ws.repos_dir;
+    if (ws.allow_write !== undefined) workspaceAllowWrite = Boolean(ws.allow_write);
 
     if (ws.raw_policy_source && activePolicyFile) {
       policySources[activePolicyFile] = ws.raw_policy_source;
@@ -862,7 +864,11 @@
 
   async function syncFromServerState(stateName) {
     try {
-      const res = await fetch('/api/workspace?state=' + encodeURIComponent(stateName));
+      const res = await fetch('/api/workspace/configure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: stateName })
+      });
       if (res.ok) {
         const ws = await res.json();
         renderFullWorkspaceFromAPI(ws);
@@ -1162,7 +1168,7 @@
         const res = await fetch('/api/apply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo: 'all' })
+          body: JSON.stringify({ repo: 'all', write: Boolean(workspaceAllowWrite) })
         });
         if (res.ok) {
           const wsRes = await fetch('/api/workspace');
