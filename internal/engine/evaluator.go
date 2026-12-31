@@ -16,6 +16,7 @@ import (
 	"github.com/justr00t/tf-sim/internal/policy"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
+	"golang.org/x/sync/singleflight"
 )
 
 const maxCacheEntries = 64
@@ -34,12 +35,14 @@ type rawPolicyFile struct {
 // Evaluator implements in-memory Rego policy evaluation against PlanSnapshot models.
 type Evaluator struct {
 	mu             sync.RWMutex
+	compileGroup   singleflight.Group
 	maxEntries     int
 	cache          map[string][]preparedEntrypoint
 	order          []string
 	failOnSeverity string
 	exceptions     *policy.ExceptionSet
 	nowFn          func() time.Time
+	compileHook    func()
 }
 
 // Option configures Evaluator instances.
@@ -114,6 +117,9 @@ func (e *Evaluator) CacheLen() int {
 // promoteKey moves key to the end of e.order (most recently used).
 // Caller MUST hold e.mu.Lock().
 func (e *Evaluator) promoteKey(key string) {
+	if len(e.order) > 0 && e.order[len(e.order)-1] == key {
+		return
+	}
 	for i, k := range e.order {
 		if k == key {
 			e.order = append(e.order[:i], e.order[i+1:]...)
@@ -270,10 +276,105 @@ func (e *Evaluator) EvaluatePlanContents(ctx context.Context, policies []model.P
 	return policy.ApplyEvalGovernance(rawRes, e.failOnSeverity, e.exceptions, nowFn().UTC())
 }
 
+func (e *Evaluator) lookupCache(cacheKey string) ([]preparedEntrypoint, bool) {
+	e.mu.RLock()
+	if e.cache != nil {
+		if cached, ok := e.cache[cacheKey]; ok {
+			isMRU := len(e.order) > 0 && e.order[len(e.order)-1] == cacheKey
+			e.mu.RUnlock()
+			if !isMRU {
+				e.mu.Lock()
+				if _, stillCached := e.cache[cacheKey]; stillCached {
+					e.promoteKey(cacheKey)
+				}
+				e.mu.Unlock()
+			}
+			return cached, true
+		}
+	}
+	e.mu.RUnlock()
+	return nil, false
+}
+
 func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.PolicyContent) ([]preparedEntrypoint, error) {
-	rawFiles := make([]rawPolicyFile, 0, len(policies))
 	hasher := sha256.New()
 
+	for i, p := range policies {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := p.Path
+		if name == "" {
+			name = fmt.Sprintf("policy_%d.rego", i)
+		}
+		fmt.Fprintf(hasher, "%d:%s:%d:", len(name), name, len(p.Content))
+		hasher.Write(p.Content)
+	}
+
+	cacheKey := hex.EncodeToString(hasher.Sum(nil))
+
+	if cached, ok := e.lookupCache(cacheKey); ok {
+		return cached, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	compileCtx := context.WithoutCancel(ctx)
+	ch := e.compileGroup.DoChan(cacheKey, func() (any, error) {
+		if cached, ok := e.lookupCache(cacheKey); ok {
+			return cached, nil
+		}
+
+		prepared, err := e.compilePolicies(compileCtx, policies)
+		if err != nil {
+			return nil, err
+		}
+
+		e.mu.Lock()
+		if e.cache == nil {
+			e.cache = make(map[string][]preparedEntrypoint)
+		}
+		limit := e.maxEntries
+		if limit <= 0 {
+			limit = maxCacheEntries
+		}
+
+		if _, exists := e.cache[cacheKey]; exists {
+			e.promoteKey(cacheKey)
+			e.cache[cacheKey] = prepared
+		} else {
+			for len(e.order) >= limit {
+				oldest := e.order[0]
+				e.order = e.order[1:]
+				delete(e.cache, oldest)
+			}
+			e.cache[cacheKey] = prepared
+			e.order = append(e.order, cacheKey)
+		}
+		e.mu.Unlock()
+
+		return prepared, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]preparedEntrypoint), nil
+	}
+}
+
+func (e *Evaluator) compilePolicies(ctx context.Context, policies []model.PolicyContent) ([]preparedEntrypoint, error) {
+	if e.compileHook != nil {
+		e.compileHook()
+	}
+
+	rawFiles := make([]rawPolicyFile, 0, len(policies))
 	for i, p := range policies {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -286,25 +387,7 @@ func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.Po
 			path:    name,
 			content: string(p.Content),
 		})
-		fmt.Fprintf(hasher, "%d:%s:%d:", len(name), name, len(p.Content))
-		hasher.Write(p.Content)
 	}
-
-	cacheKey := hex.EncodeToString(hasher.Sum(nil))
-
-	e.mu.RLock()
-	if e.cache != nil {
-		if cached, ok := e.cache[cacheKey]; ok {
-			e.mu.RUnlock()
-			e.mu.Lock()
-			if _, stillCached := e.cache[cacheKey]; stillCached {
-				e.promoteKey(cacheKey)
-			}
-			e.mu.Unlock()
-			return cached, nil
-		}
-	}
-	e.mu.RUnlock()
 
 	packages := make(map[string]map[string]bool) // pkgName -> set of entrypoint rule heads ("deny", "violation")
 	for _, rf := range rawFiles {
@@ -375,29 +458,6 @@ func (e *Evaluator) getOrPrepareQueries(ctx context.Context, policies []model.Po
 			})
 		}
 	}
-
-	e.mu.Lock()
-	if e.cache == nil {
-		e.cache = make(map[string][]preparedEntrypoint)
-	}
-	limit := e.maxEntries
-	if limit <= 0 {
-		limit = maxCacheEntries
-	}
-
-	if _, exists := e.cache[cacheKey]; exists {
-		e.promoteKey(cacheKey)
-		e.cache[cacheKey] = prepared
-	} else {
-		for len(e.order) >= limit {
-			oldest := e.order[0]
-			e.order = e.order[1:]
-			delete(e.cache, oldest)
-		}
-		e.cache[cacheKey] = prepared
-		e.order = append(e.order, cacheKey)
-	}
-	e.mu.Unlock()
 
 	return prepared, nil
 }
