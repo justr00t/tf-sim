@@ -9,8 +9,12 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/justr00t/tf-sim/internal/backtest"
 	"github.com/justr00t/tf-sim/internal/engine"
 	"github.com/justr00t/tf-sim/internal/model"
 	"github.com/justr00t/tf-sim/internal/parser"
@@ -868,4 +872,441 @@ deny contains v if {
 			}
 		}
 	})
+}
+
+func testConcurrencyFixture() ([]model.PolicyContent, *model.PlanSnapshot) {
+	policies := []model.PolicyContent{
+		{
+			Path: "pack://concurrent/ebs.rego",
+			Content: []byte(`package tfsim.concurrent
+import rego.v1
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "aws_ebs_volume"
+	rc.change.after.encrypted == false
+	v := {
+		"rule_id": "CONC-EBS-001",
+		"severity": "HIGH",
+		"message": "ebs unencrypted",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		},
+	}
+	snap := &model.PlanSnapshot{
+		SnapshotID: "snap-conc",
+		RepoName:   "conc-repo",
+		ResourceChanges: []model.ResourceChange{
+			{
+				Address:      "aws_ebs_volume.data",
+				Type:         "aws_ebs_volume",
+				Name:         "data",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After:        map[string]any{"encrypted": false},
+			},
+		},
+	}
+	return policies, snap
+}
+
+func TestEvaluatePlanContents_SingleflightColdCompilation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	policies, snap := testConcurrencyFixture()
+
+	eval := engine.NewEvaluator()
+	var compileCount atomic.Int64
+	eval.SetCompileHookForTest(func() {
+		compileCount.Add(1)
+		time.Sleep(25 * time.Millisecond)
+	})
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]*model.EvalResult, workers)
+	errs := make([]error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = eval.EvaluatePlanContents(ctx, policies, snap)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		if results[i] == nil || results[i].Passed || len(results[i].Violations) != 1 || results[i].Violations[0].RuleID != "CONC-EBS-001" {
+			t.Fatalf("worker %d unexpected result: %+v", i, results[i])
+		}
+	}
+	if got := compileCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 cold compilation across %d concurrent workers, got %d", workers, got)
+	}
+	if eval.CacheLen() != 1 {
+		t.Fatalf("expected cache len == 1, got %d", eval.CacheLen())
+	}
+
+	// Warm MRU cache hits across concurrent workers must not trigger recompilation.
+	var warmWG sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		warmWG.Add(1)
+		go func(idx int) {
+			defer warmWG.Done()
+			res, err := eval.EvaluatePlanContents(ctx, policies, snap)
+			if err != nil {
+				t.Errorf("warm worker %d failed: %v", idx, err)
+				return
+			}
+			if len(res.Violations) != 1 || res.Violations[0].RuleID != "CONC-EBS-001" {
+				t.Errorf("warm worker %d unexpected result: %+v", idx, res)
+			}
+		}(i)
+	}
+	warmWG.Wait()
+
+	if got := compileCount.Load(); got != 1 {
+		t.Fatalf("expected compile count to remain 1 on warm hits, got %d", got)
+	}
+}
+
+func TestEvaluatePlanContents_SingleflightIsolatedCancellation(t *testing.T) {
+	t.Parallel()
+
+	policies, snap := testConcurrencyFixture()
+	eval := engine.NewEvaluator()
+
+	var compileCount atomic.Int64
+	var startedOnce sync.Once
+	compileStarted := make(chan struct{})
+	releaseCompile := make(chan struct{})
+
+	eval.SetCompileHookForTest(func() {
+		compileCount.Add(1)
+		startedOnce.Do(func() { close(compileStarted) })
+		<-releaseCompile
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := eval.EvaluatePlanContents(ctx1, policies, snap)
+		err1Ch <- err
+	}()
+
+	// Wait until caller 1 is actively compiling inside singleflight.
+	<-compileStarted
+
+	type resPair struct {
+		res *model.EvalResult
+		err error
+	}
+	res2Ch := make(chan resPair, 1)
+	go func() {
+		res, err := eval.EvaluatePlanContents(context.Background(), policies, snap)
+		res2Ch <- resPair{res: res, err: err}
+	}()
+
+	// Give caller 2 a moment to join the in-flight singleflight group, then cancel caller 1.
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+
+	select {
+	case err1 := <-err1Ch:
+		if !errors.Is(err1, context.Canceled) {
+			t.Fatalf("expected caller 1 to receive context.Canceled, got %v", err1)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseCompile)
+		t.Fatal("timed out waiting for canceled caller 1 to return")
+	}
+
+	// Release compilation; caller 2 must still succeed with the shared compilation.
+	close(releaseCompile)
+
+	select {
+	case r2 := <-res2Ch:
+		if r2.err != nil {
+			t.Fatalf("expected caller 2 to succeed despite caller 1 cancellation, got: %v", r2.err)
+		}
+		if r2.res == nil || r2.res.Passed || len(r2.res.Violations) != 1 || r2.res.Violations[0].RuleID != "CONC-EBS-001" {
+			t.Fatalf("caller 2 unexpected result: %+v", r2.res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for caller 2 to complete")
+	}
+
+	if got := compileCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 compilation, got %d", got)
+	}
+	if eval.CacheLen() != 1 {
+		t.Fatalf("expected cache len == 1 after shared compilation, got %d", eval.CacheLen())
+	}
+
+	// Subsequent call should hit cache without recompiling.
+	res3, err := eval.EvaluatePlanContents(context.Background(), policies, snap)
+	if err != nil {
+		t.Fatalf("subsequent EvaluatePlanContents failed: %v", err)
+	}
+	if len(res3.Violations) != 1 || res3.Violations[0].RuleID != "CONC-EBS-001" {
+		t.Fatalf("unexpected cached result: %+v", res3)
+	}
+	if got := compileCount.Load(); got != 1 {
+		t.Fatalf("expected compile count to remain 1 on cached call, got %d", got)
+	}
+}
+
+func TestEvaluatePlanContents_AlreadyCanceledSkipsCompilation(t *testing.T) {
+	t.Parallel()
+
+	policies, snap := testConcurrencyFixture()
+	eval := engine.NewEvaluator()
+	var compileCount atomic.Int64
+	eval.SetCompileHookForTest(func() {
+		compileCount.Add(1)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := eval.EvaluatePlanContents(ctx, policies, snap)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if got := compileCount.Load(); got != 0 {
+		t.Fatalf("expected 0 compilations for already-canceled context, got %d", got)
+	}
+	if eval.CacheLen() != 0 {
+		t.Fatalf("expected empty cache, got %d", eval.CacheLen())
+	}
+}
+
+func TestEvaluatePlanContents_FailedCompilationNotCached(t *testing.T) {
+	t.Parallel()
+
+	_, snap := testConcurrencyFixture()
+	badPolicies := []model.PolicyContent{
+		{
+			Path:    "pack://broken/invalid.rego",
+			Content: []byte(`package tfsim.broken; this is not valid rego {{{`),
+		},
+	}
+
+	eval := engine.NewEvaluator()
+	var compileCount atomic.Int64
+	eval.SetCompileHookForTest(func() {
+		compileCount.Add(1)
+	})
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err := eval.EvaluatePlanContents(context.Background(), badPolicies, snap)
+		if err == nil {
+			t.Fatalf("attempt %d: expected compile error for invalid rego, got nil", attempt)
+		}
+		if eval.CacheLen() != 0 {
+			t.Fatalf("attempt %d: failed compilation must not populate cache, got len=%d", attempt, eval.CacheLen())
+		}
+	}
+	if got := compileCount.Load(); got != 2 {
+		t.Fatalf("expected failed compilation to retry on each call (2 attempts), got %d", got)
+	}
+}
+
+func TestEvaluatePlanContents_ZeroValueConcurrentColdCompilation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	policies, snap := testConcurrencyFixture()
+
+	eval := &engine.Evaluator{}
+	var compileCount atomic.Int64
+	eval.SetCompileHookForTest(func() {
+		compileCount.Add(1)
+		time.Sleep(25 * time.Millisecond)
+	})
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			res, err := eval.EvaluatePlanContents(ctx, policies, snap)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if res == nil || len(res.Violations) != 1 || res.Violations[0].RuleID != "CONC-EBS-001" {
+				errs[idx] = fmt.Errorf("unexpected result: %+v", res)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("zero-value worker %d failed: %v", i, err)
+		}
+	}
+	if got := compileCount.Load(); got != 1 {
+		t.Fatalf("expected 1 cold compilation on zero-value Evaluator, got %d", got)
+	}
+	if eval.CacheLen() != 1 {
+		t.Fatalf("expected cache len == 1 on zero-value Evaluator, got %d", eval.CacheLen())
+	}
+}
+
+func TestEvaluatePlanContents_LRUEvictionWithMRUFastPath(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	_, snap := testConcurrencyFixture()
+
+	makePolicy := func(id int) []model.PolicyContent {
+		return []model.PolicyContent{
+			{
+				Path: fmt.Sprintf("lru_policy_%d.rego", id),
+				Content: []byte(fmt.Sprintf(`package tfsim.lru
+import rego.v1
+# policy %d
+deny contains v if {
+	false
+	v := {"rule_id": "LRU-%d", "resource_address": "none"}
+}
+`, id, id)),
+			},
+		}
+	}
+
+	eval := engine.NewEvaluator()
+	eval.SetMaxCacheEntries(3)
+	var compileCount atomic.Int64
+	eval.SetCompileHookForTest(func() {
+		compileCount.Add(1)
+	})
+
+	p1, p2, p3, p4 := makePolicy(1), makePolicy(2), makePolicy(3), makePolicy(4)
+
+	// Populate [p1, p2, p3].
+	for _, p := range [][]model.PolicyContent{p1, p2, p3} {
+		if _, err := eval.EvaluatePlanContents(ctx, p, snap); err != nil {
+			t.Fatalf("initial EvaluatePlanContents failed: %v", err)
+		}
+	}
+	if compileCount.Load() != 3 {
+		t.Fatalf("expected 3 initial compilations, got %d", compileCount.Load())
+	}
+
+	// Hit MRU (p3) — fast path without lock upgrade; order remains [p1, p2, p3].
+	if _, err := eval.EvaluatePlanContents(ctx, p3, snap); err != nil {
+		t.Fatalf("MRU hit p3 failed: %v", err)
+	}
+	if compileCount.Load() != 3 {
+		t.Fatalf("expected p3 to hit cache, compileCount=%d", compileCount.Load())
+	}
+
+	// Hit LRU (p1) — upgrades lock and promotes p1; order becomes [p2, p3, p1].
+	if _, err := eval.EvaluatePlanContents(ctx, p1, snap); err != nil {
+		t.Fatalf("non-MRU hit p1 failed: %v", err)
+	}
+	if compileCount.Load() != 3 {
+		t.Fatalf("expected p1 to hit cache, compileCount=%d", compileCount.Load())
+	}
+
+	// Insert p4 — must evict p2 (the true LRU); order becomes [p3, p1, p4].
+	if _, err := eval.EvaluatePlanContents(ctx, p4, snap); err != nil {
+		t.Fatalf("insert p4 failed: %v", err)
+	}
+	if compileCount.Load() != 4 || eval.CacheLen() != 3 {
+		t.Fatalf("expected compileCount=4 and cacheLen=3, got compileCount=%d cacheLen=%d", compileCount.Load(), eval.CacheLen())
+	}
+
+	// p3 and p1 must still be cached.
+	if _, err := eval.EvaluatePlanContents(ctx, p3, snap); err != nil {
+		t.Fatalf("p3 re-eval failed: %v", err)
+	}
+	if _, err := eval.EvaluatePlanContents(ctx, p1, snap); err != nil {
+		t.Fatalf("p1 re-eval failed: %v", err)
+	}
+	if compileCount.Load() != 4 {
+		t.Fatalf("expected p3 and p1 to remain cached, got compileCount=%d", compileCount.Load())
+	}
+
+	// p2 must have been evicted and require recompilation.
+	if _, err := eval.EvaluatePlanContents(ctx, p2, snap); err != nil {
+		t.Fatalf("p2 re-eval failed: %v", err)
+	}
+	if compileCount.Load() != 5 {
+		t.Fatalf("expected evicted p2 to recompile (compileCount=5), got %d", compileCount.Load())
+	}
+}
+
+func BenchmarkRunBacktestContents_50Plans13Policies(b *testing.B) {
+	ctx := context.Background()
+	p := parser.NewParser()
+
+	allPolicies, err := policy.LoadPolicies(nil, []string{"all"})
+	if err != nil {
+		b.Fatalf("LoadPolicies(all) failed: %v", err)
+	}
+	if len(allPolicies) != 13 {
+		b.Fatalf("expected 13 starter policies, got %d", len(allPolicies))
+	}
+
+	fixtureFiles := []string{
+		filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "fail", "aws_fail.json"),
+		filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "fail", "azure_fail.json"),
+		filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "fail", "gcp_fail.json"),
+		filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "pass", "aws_pass.json"),
+		filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "pass", "azure_pass.json"),
+		filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "pass", "gcp_pass.json"),
+	}
+	baseSnapshots := make([]*model.PlanSnapshot, 0, len(fixtureFiles))
+	for _, f := range fixtureFiles {
+		snap, err := p.ParsePlanFile(ctx, f, filepath.Base(f))
+		if err != nil {
+			b.Fatalf("ParsePlanFile(%s) failed: %v", f, err)
+		}
+		baseSnapshots = append(baseSnapshots, snap)
+	}
+
+	snapshots := make([]*model.PlanSnapshot, 50)
+	for i := range snapshots {
+		base := baseSnapshots[i%len(baseSnapshots)]
+		cp := *base
+		cp.SnapshotID = fmt.Sprintf("bench-snap-%02d", i)
+		cp.RepoName = fmt.Sprintf("bench-repo-%02d", i%10)
+		snapshots[i] = &cp
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		runner := backtest.NewRunner(backtest.WithEvaluator(engine.NewEvaluator()))
+		report, err := runner.RunBacktestContents(ctx, allPolicies, snapshots)
+		if err != nil {
+			b.Fatalf("RunBacktestContents failed: %v", err)
+		}
+		if report.TotalPlansAnalyzed != 50 {
+			b.Fatalf("expected 50 plans analyzed, got %d", report.TotalPlansAnalyzed)
+		}
+	}
 }
