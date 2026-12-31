@@ -3789,6 +3789,74 @@ func TestWorkspaceHelpers_ResolveLoadAndBuildResponse(t *testing.T) {
 	})
 }
 
+func TestEmbeddedAppJS_SharedVerdictAndTelemetryRenderer(t *testing.T) {
+	raw, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+	src := string(raw)
+
+	extractBlock := func(startMarker, endMarker string) string {
+		t.Helper()
+		startIdx := strings.Index(src, startMarker)
+		if startIdx == -1 {
+			t.Fatalf("start marker %q not found in embedded static/app.js", startMarker)
+		}
+		rest := src[startIdx:]
+		endIdx := strings.Index(rest, endMarker)
+		if endIdx == -1 {
+			t.Fatalf("end marker %q not found after %q in embedded static/app.js", endMarker, startMarker)
+		}
+		return rest[:endIdx]
+	}
+
+	helperBlock := extractBlock("function renderVerdictAndTelemetry(", "function renderFullWorkspaceFromAPI(")
+	apiBlock := extractBlock("function renderFullWorkspaceFromAPI(", "function applyDomState(")
+	fallbackBlock := extractBlock("function applyDomState(", "async function syncFromServerState(")
+
+	if !strings.Contains(apiBlock, "renderVerdictAndTelemetry(") {
+		t.Error("expected renderFullWorkspaceFromAPI to call renderVerdictAndTelemetry")
+	}
+	if !strings.Contains(fallbackBlock, "renderVerdictAndTelemetry(") {
+		t.Error("expected applyDomState to call renderVerdictAndTelemetry")
+	}
+
+	// Verdict banner and telemetry card DOM updates must live in renderVerdictAndTelemetry
+	// rather than being duplicated in renderFullWorkspaceFromAPI or applyDomState.
+	// Other helpers (e.g., buildWorkspaceStatusAnnouncement) may still read these elements.
+	for _, id := range []string{
+		"verdict-stamp",
+		"verdict-ast-pill",
+		"verdict-title",
+		"verdict-desc",
+		"metric-repos",
+		"metric-violations",
+		"metric-schema",
+		"metric-patches",
+	} {
+		quoted := "'" + id + "'"
+		if !strings.Contains(helperBlock, quoted) {
+			t.Errorf("expected renderVerdictAndTelemetry to update %s", id)
+		}
+		if strings.Contains(apiBlock, quoted) {
+			t.Errorf("expected renderFullWorkspaceFromAPI not to directly touch %s", id)
+		}
+		if strings.Contains(fallbackBlock, quoted) {
+			t.Errorf("expected applyDomState not to directly touch %s", id)
+		}
+	}
+
+	if strings.Contains(src, "LINE 12") {
+		t.Error("expected stale hardcoded 'LINE 12' string to be removed from app.js")
+	}
+	if !strings.Contains(helperBlock, "(diags[0] && diags[0].line) ? diags[0].line : 14") {
+		t.Error("expected renderVerdictAndTelemetry to default fail-open-caught firstLine to 14")
+	}
+	if strings.Contains(fallbackBlock, "100.0% corpus blast radius") {
+		t.Error("expected applyDomState not to hardcode '100.0% corpus blast radius'")
+	}
+}
+
 func TestServer_LocalHelpers_RoutesResponsesAndPathChecks(t *testing.T) {
 	t.Run("HandlePost_RejectsNonPostAcrossAllSixRoutes", func(t *testing.T) {
 		srv := newTestServer(t)
