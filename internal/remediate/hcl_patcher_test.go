@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2837,4 +2838,411 @@ func TestRepoRoot_WindowsNTFSJunctionContainment(t *testing.T) {
 			t.Errorf("outside file was modified via NTFS junction: %q", string(got))
 		}
 	})
+}
+
+// verifyMyersEdits validates that edits reconstruct oldLines and newLines exactly,
+// assign valid 1-based line numbers, and maintain deterministic delete-before-insert order.
+func verifyMyersEdits(t *testing.T, oldLines, newLines []string, edits []diffEdit) {
+	t.Helper()
+
+	var gotOld, gotNew []string
+	oldIdx, newIdx := 0, 0
+	seenInsertInRun := false
+
+	for i, e := range edits {
+		switch e.kind {
+		case editEqual:
+			seenInsertInRun = false
+			if e.oldLine != oldIdx+1 || e.newLine != newIdx+1 {
+				t.Fatalf("edit[%d] equal line numbers = (%d, %d), want (%d, %d)", i, e.oldLine, e.newLine, oldIdx+1, newIdx+1)
+			}
+			gotOld = append(gotOld, e.text)
+			gotNew = append(gotNew, e.text)
+			oldIdx++
+			newIdx++
+		case editDelete:
+			if seenInsertInRun {
+				t.Fatalf("edit[%d] emitted delete after insert in same non-equal run: %+v", i, edits)
+			}
+			if e.oldLine != oldIdx+1 {
+				t.Fatalf("edit[%d] delete oldLine = %d, want %d", i, e.oldLine, oldIdx+1)
+			}
+			gotOld = append(gotOld, e.text)
+			oldIdx++
+		case editInsert:
+			seenInsertInRun = true
+			if e.newLine != newIdx+1 {
+				t.Fatalf("edit[%d] insert newLine = %d, want %d", i, e.newLine, newIdx+1)
+			}
+			gotNew = append(gotNew, e.text)
+			newIdx++
+		default:
+			t.Fatalf("edit[%d] unknown kind %v", i, e.kind)
+		}
+	}
+
+	if len(gotOld) != len(oldLines) {
+		t.Fatalf("reconstructed old len = %d, want %d", len(gotOld), len(oldLines))
+	}
+	for i := range oldLines {
+		if gotOld[i] != oldLines[i] {
+			t.Fatalf("reconstructed old[%d] = %q, want %q", i, gotOld[i], oldLines[i])
+		}
+	}
+	if len(gotNew) != len(newLines) {
+		t.Fatalf("reconstructed new len = %d, want %d", len(gotNew), len(newLines))
+	}
+	for i := range newLines {
+		if gotNew[i] != newLines[i] {
+			t.Fatalf("reconstructed new[%d] = %q, want %q", i, gotNew[i], newLines[i])
+		}
+	}
+}
+
+// TestComputeMyersEdits_EdgeCasesAndLargeFiles verifies Myers diff correctness across
+// empty, identical, insertion, deletion, boundary, and >2,500-line inputs.
+func TestComputeMyersEdits_EdgeCasesAndLargeFiles(t *testing.T) {
+	cases := []struct {
+		name     string
+		before   string
+		after    string
+		wantDiff bool
+	}{
+		{
+			name:     "BothEmpty",
+			before:   "",
+			after:    "",
+			wantDiff: false,
+		},
+		{
+			name:     "EmptyToNonEmpty",
+			before:   "",
+			after:    "a\nb\nc\n",
+			wantDiff: true,
+		},
+		{
+			name:     "NonEmptyToEmpty",
+			before:   "a\nb\nc\n",
+			after:    "",
+			wantDiff: true,
+		},
+		{
+			name:     "Identical",
+			before:   "line1\nline2\nline3\n",
+			after:    "line1\nline2\nline3\n",
+			wantDiff: false,
+		},
+		{
+			name:     "PureInsertionMiddle",
+			before:   "a\nb\nc\nd\n",
+			after:    "a\nb\nx\ny\nc\nd\n",
+			wantDiff: true,
+		},
+		{
+			name:     "PureDeletionMiddle",
+			before:   "a\nb\nx\ny\nc\nd\n",
+			after:    "a\nb\nc\nd\n",
+			wantDiff: true,
+		},
+		{
+			name:     "SingleLineReplacement",
+			before:   "old\n",
+			after:    "new\n",
+			wantDiff: true,
+		},
+		{
+			name:     "ReplaceTwoWithOne",
+			before:   "x\ny\n",
+			after:    "z\n",
+			wantDiff: true,
+		},
+		{
+			name:     "ReplaceOneWithTwo",
+			before:   "z\n",
+			after:    "x\ny\n",
+			wantDiff: true,
+		},
+		{
+			name:     "EditsSpanBothEnds",
+			before:   "start-old\nkeep1\nkeep2\nmid-old\nkeep3\nkeep4\nend-old\n",
+			after:    "start-new\nkeep1\nkeep2\nmid-new-1\nmid-new-2\nkeep3\nkeep4\nend-new\n",
+			wantDiff: true,
+		},
+		{
+			name:     "CompletelyDifferentOddEven",
+			before:   "a\nb\nc\nd\ne\n",
+			after:    "1\n2\n3\n",
+			wantDiff: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldLines := splitLines(tc.before)
+			newLines := splitLines(tc.after)
+			edits := computeMyersEdits(oldLines, newLines)
+			verifyMyersEdits(t, oldLines, newLines, edits)
+
+			diff := computeUnifiedDiff("main.tf", tc.before, tc.after)
+			if tc.wantDiff && diff == "" {
+				t.Fatalf("expected non-empty diff for %s", tc.name)
+			}
+			if !tc.wantDiff && diff != "" {
+				t.Fatalf("expected empty diff for %s, got:\n%s", tc.name, diff)
+			}
+		})
+	}
+
+	t.Run("LargeFileAbove2500Lines_MinimalHunksAndGitApply", func(t *testing.T) {
+		const totalLines = 3000 // 3000 * 3000 = 9,000,000 > former maxLCSCells (4,000,000)
+		oldLines := make([]string, totalLines)
+		newLines := make([]string, totalLines)
+		for i := 0; i < totalLines; i++ {
+			line := fmt.Sprintf("line_%04d = \"value_%04d\"", i+1, i+1)
+			oldLines[i] = line
+			newLines[i] = line
+		}
+		// Edit first, middle, and last lines so prefix=0 and suffix=0, exercising full 3000x3000 Myers.
+		newLines[0] = "line_0001 = \"updated_start\""
+		newLines[1500] = "line_1501 = \"updated_middle\""
+		newLines[totalLines-1] = "line_3000 = \"updated_end\""
+
+		edits := computeMyersEdits(oldLines, newLines)
+		verifyMyersEdits(t, oldLines, newLines, edits)
+
+		var changeCount int
+		for _, e := range edits {
+			if e.kind != editEqual {
+				changeCount++
+			}
+		}
+		// 3 line replacements = 3 deletes + 3 inserts = 6 non-equal edits.
+		if changeCount != 6 {
+			t.Fatalf("expected minimal 6 edit operations on 3000-line file, got %d", changeCount)
+		}
+
+		before := strings.Join(oldLines, "\n") + "\n"
+		after := strings.Join(newLines, "\n") + "\n"
+		diff := computeUnifiedDiff("large.tf", before, after)
+		if diff == "" {
+			t.Fatal("expected non-empty unified diff for 3000-line file")
+		}
+		if hunkCount := strings.Count(diff, "@@ "); hunkCount != 3 {
+			t.Errorf("expected 3 localized hunks, got %d", hunkCount)
+		}
+		if diffLines := strings.Count(diff, "\n"); diffLines > 50 {
+			t.Errorf("expected compact unified diff (<50 lines), got %d lines", diffLines)
+		}
+
+		if _, err := exec.LookPath("git"); err == nil {
+			tmpDir := t.TempDir()
+			filePath := filepath.Join(tmpDir, "large.tf")
+			if err := os.WriteFile(filePath, []byte(before), 0o600); err != nil {
+				t.Fatalf("write large.tf: %v", err)
+			}
+			cmd := exec.Command("git", "apply", "-")
+			cmd.Dir = tmpDir
+			cmd.Stdin = strings.NewReader(diff)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git apply failed on 3000-line diff: %v\noutput:\n%s", err, string(out))
+			}
+			got, err := os.ReadFile(filePath)
+			if err != nil {
+				t.Fatalf("read large.tf: %v", err)
+			}
+			// Normalize CRLF in case git apply runs with core.autocrlf=true (e.g. Windows).
+			gotNormalized := strings.ReplaceAll(string(got), "\r\n", "\n")
+			if gotNormalized != after {
+				t.Fatalf("git apply result did not match expected 3000-line output")
+			}
+		}
+	})
+}
+
+// TestGenerateRemediationReport_DeferredFormatAndDiffConsistency verifies that multiple
+// violations targeting the same file share identical final PatchedHCL and UnifiedDiff,
+// that git apply reproduces PatchedHCL cleanly, and that idempotent fixes emit empty diffs.
+func TestGenerateRemediationReport_DeferredFormatAndDiffConsistency(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("MultipleViolationsSameFile_ConsistentPatchesAndGitApply", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		var sb strings.Builder
+		for i := 0; i < 6; i++ {
+			fmt.Fprintf(&sb, "resource \"azurerm_storage_account\" \"acct_%d\" {\n", i)
+			fmt.Fprintf(&sb, "  name                       = \"storageacct%d\"\n", i)
+			fmt.Fprintf(&sb, "  https_traffic_only_enabled = false\n")
+			fmt.Fprintf(&sb, "}\n\n")
+		}
+		origHCL := sb.String()
+		tfPath := filepath.Join(tmpDir, "main.tf")
+		if err := os.WriteFile(tfPath, []byte(origHCL), 0o600); err != nil {
+			t.Fatalf("write main.tf: %v", err)
+		}
+
+		var violations []model.PolicyViolation
+		for i := 0; i < 6; i++ {
+			violations = append(violations, model.PolicyViolation{
+				RuleID:          "AZURE-STORAGE-HTTPS-001",
+				Severity:        "HIGH",
+				ResourceAddress: fmt.Sprintf("azurerm_storage_account.acct_%d", i),
+				ResourceType:    "azurerm_storage_account",
+				ResourceName:    fmt.Sprintf("acct_%d", i),
+				Remediation: &model.RemediationSpec{
+					AttributePath: []string{"https_traffic_only_enabled"},
+					SuggestedVal:  true,
+				},
+			})
+		}
+
+		rep, err := NewPatcher().GenerateRemediationReport(ctx, tmpDir, violations)
+		if err != nil {
+			t.Fatalf("GenerateRemediationReport failed: %v", err)
+		}
+		if len(rep.Patches) != 6 {
+			t.Fatalf("expected 6 patches, got %d", len(rep.Patches))
+		}
+
+		wantPatched := rep.Patches[0].PatchedHCL
+		wantDiff := rep.Patches[0].UnifiedDiff
+		if wantDiff == "" {
+			t.Fatal("expected non-empty UnifiedDiff")
+		}
+		if count := strings.Count(wantPatched, "https_traffic_only_enabled = true"); count != 6 {
+			t.Fatalf("expected all 6 updates in PatchedHCL, got %d", count)
+		}
+
+		for i, p := range rep.Patches {
+			if p.PatchedHCL != wantPatched {
+				t.Errorf("patch[%d].PatchedHCL differs from patch[0].PatchedHCL", i)
+			}
+			if p.UnifiedDiff != wantDiff {
+				t.Errorf("patch[%d].UnifiedDiff differs from patch[0].UnifiedDiff", i)
+			}
+		}
+
+		if _, err := exec.LookPath("git"); err == nil {
+			cmd := exec.Command("git", "apply", "-")
+			cmd.Dir = tmpDir
+			cmd.Stdin = strings.NewReader(wantDiff)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git apply failed: %v\noutput:\n%s\ndiff:\n%s", err, string(out), wantDiff)
+			}
+			diskBytes, err := os.ReadFile(tfPath)
+			if err != nil {
+				t.Fatalf("read main.tf: %v", err)
+			}
+			// Normalize CRLF in case git apply runs with core.autocrlf=true (e.g. Windows).
+			diskNormalized := strings.ReplaceAll(string(diskBytes), "\r\n", "\n")
+			if diskNormalized != wantPatched {
+				t.Fatalf("git apply output does not match PatchedHCL")
+			}
+		}
+	})
+
+	t.Run("IdempotentFix_EmptyUnifiedDiff", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		origHCL := `resource "azurerm_storage_account" "already_secure" {
+  name                       = "secureacct"
+  https_traffic_only_enabled = true
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "main.tf"), []byte(origHCL), 0o600); err != nil {
+			t.Fatalf("write main.tf: %v", err)
+		}
+
+		violations := []model.PolicyViolation{
+			{
+				RuleID:          "AZURE-STORAGE-HTTPS-001",
+				Severity:        "HIGH",
+				ResourceAddress: "azurerm_storage_account.already_secure",
+				ResourceType:    "azurerm_storage_account",
+				ResourceName:    "already_secure",
+				Remediation: &model.RemediationSpec{
+					AttributePath: []string{"https_traffic_only_enabled"},
+					SuggestedVal:  true,
+				},
+			},
+		}
+
+		rep, err := NewPatcher().GenerateRemediationReport(ctx, tmpDir, violations)
+		if err != nil {
+			t.Fatalf("GenerateRemediationReport failed: %v", err)
+		}
+		if len(rep.Patches) != 1 {
+			t.Fatalf("expected 1 patch, got %d", len(rep.Patches))
+		}
+		if rep.Patches[0].UnifiedDiff != "" {
+			t.Errorf("expected empty UnifiedDiff for idempotent fix, got:\n%s", rep.Patches[0].UnifiedDiff)
+		}
+		if rep.Patches[0].PatchedHCL != origHCL {
+			t.Errorf("expected PatchedHCL to equal OriginalHCL for idempotent fix")
+		}
+	})
+}
+
+// BenchmarkGenerateRemediationReport_LargeFile benchmarks patching 50 violations
+// in a ~1,500-line main.tf containing 100 aws_s3_bucket resources, matching the
+// remediate-large-file-latency workload.
+func BenchmarkGenerateRemediationReport_LargeFile(b *testing.B) {
+	ctx := context.Background()
+	tmpDir := b.TempDir()
+
+	var sb strings.Builder
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&sb, "resource \"aws_s3_bucket\" \"bucket_%03d\" {\n", i)
+		fmt.Fprintf(&sb, "  bucket        = \"company-workload-bucket-%03d\"\n", i)
+		fmt.Fprintf(&sb, "  force_destroy = false\n")
+		fmt.Fprintf(&sb, "\n")
+		fmt.Fprintf(&sb, "  tags = {\n")
+		fmt.Fprintf(&sb, "    Environment = \"production\"\n")
+		fmt.Fprintf(&sb, "    Owner       = \"platform-team\"\n")
+		fmt.Fprintf(&sb, "    Service     = \"analytics-%03d\"\n", i)
+		fmt.Fprintf(&sb, "    CostCenter  = \"cc-4200\"\n")
+		fmt.Fprintf(&sb, "    Compliance  = \"pci-dss\"\n")
+		fmt.Fprintf(&sb, "    ManagedBy   = \"terraform\"\n")
+		fmt.Fprintf(&sb, "    BucketIndex = \"%03d\"\n", i)
+		fmt.Fprintf(&sb, "  }\n")
+		fmt.Fprintf(&sb, "}\n\n")
+	}
+
+	if err := os.WriteFile(filepath.Join(tmpDir, "main.tf"), []byte(sb.String()), 0o600); err != nil {
+		b.Fatalf("write main.tf: %v", err)
+	}
+
+	spec := &model.RemediationSpec{
+		AttributePath: []string{
+			"server_side_encryption_configuration",
+			"rule",
+			"apply_server_side_encryption_by_default",
+			"sse_algorithm",
+		},
+		SuggestedVal: "aws:kms",
+	}
+
+	violations := make([]model.PolicyViolation, 0, 50)
+	for i := 0; i < 100; i += 2 {
+		violations = append(violations, model.PolicyViolation{
+			RuleID:          "AWS-S3-ENCRYPT-001",
+			Severity:        "HIGH",
+			ResourceAddress: fmt.Sprintf("aws_s3_bucket.bucket_%03d", i),
+			ResourceType:    "aws_s3_bucket",
+			ResourceName:    fmt.Sprintf("bucket_%03d", i),
+			Remediation:     spec,
+		})
+	}
+
+	patcher := NewPatcher()
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		rep, err := patcher.GenerateRemediationReport(ctx, tmpDir, violations)
+		if err != nil {
+			b.Fatalf("GenerateRemediationReport failed: %v", err)
+		}
+		if len(rep.Patches) != 50 {
+			b.Fatalf("expected 50 patches, got %d", len(rep.Patches))
+		}
+	}
 }

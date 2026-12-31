@@ -649,3 +649,223 @@ deny contains violation if {
 		}
 	})
 }
+
+func TestEvaluatePlanContents_SharedCompilerAndParsedInputRegression(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	snapshot := &model.PlanSnapshot{
+		SnapshotID:   "snap-regression",
+		RepoName:     "regression-repo",
+		TerraformVer: "1.9.0",
+		ResourceChanges: []model.ResourceChange{
+			{
+				Address:      "aws_ebs_volume.bad",
+				Type:         "aws_ebs_volume",
+				Name:         "bad",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After:        map[string]any{"encrypted": false},
+			},
+			{
+				Address:      "azurerm_storage_account.bad",
+				Type:         "azurerm_storage_account",
+				Name:         "bad",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				After:        map[string]any{"https_traffic_only_enabled": false},
+			},
+		},
+	}
+
+	multiPkgPolicies := []model.PolicyContent{
+		{
+			Path: "pack://reg/set_deny.rego",
+			Content: []byte(`package tfsim.reg.setpkg
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "aws_ebs_volume"
+	rc.change.after.encrypted == false
+	v := {
+		"rule_id": "REG-SET-DENY",
+		"severity": "HIGH",
+		"message": "set deny output",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		},
+		{
+			Path: "pack://reg/object_violation.rego",
+			Content: []byte(`package tfsim.reg.objpkg
+import rego.v1
+
+violation := {
+	"rule_id": "REG-OBJ-VIOLATION",
+	"severity": "MEDIUM",
+	"message": "single-object violation output",
+	"resource_address": rc.address,
+	"resource_type": rc.type,
+	"resource_name": rc.name,
+} if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.after.https_traffic_only_enabled == false
+}
+`),
+		},
+		{
+			Path: "pack://reg/helper_only.rego",
+			Content: []byte(`package tfsim.reg.helper
+import rego.v1
+
+is_create(rc) if {
+	some a in rc.actions
+	a == "create"
+}
+`),
+		},
+	}
+
+	assertMultiPkgResult := func(t *testing.T, res *model.EvalResult) {
+		t.Helper()
+		if res == nil {
+			t.Fatal("expected non-nil EvalResult")
+		}
+		if res.Passed {
+			t.Fatalf("expected Passed == false, got true")
+		}
+		if len(res.Violations) != 2 {
+			t.Fatalf("expected 2 violations, got %d: %+v", len(res.Violations), res.Violations)
+		}
+		if res.Violations[0].ResourceAddress != "aws_ebs_volume.bad" || res.Violations[0].RuleID != "REG-SET-DENY" {
+			t.Errorf("unexpected violations[0]: %+v", res.Violations[0])
+		}
+		if res.Violations[1].ResourceAddress != "azurerm_storage_account.bad" || res.Violations[1].RuleID != "REG-OBJ-VIOLATION" {
+			t.Errorf("unexpected violations[1]: %+v", res.Violations[1])
+		}
+	}
+
+	t.Run("MultiPackageSetAndSingleObjectOutputs", func(t *testing.T) {
+		t.Parallel()
+		eval := engine.NewEvaluator()
+		res, err := eval.EvaluatePlanContents(ctx, multiPkgPolicies, snapshot)
+		if err != nil {
+			t.Fatalf("EvaluatePlanContents failed: %v", err)
+		}
+		assertMultiPkgResult(t, res)
+	})
+
+	t.Run("NoEntrypointsSkipsCompileAndReturnsEmpty", func(t *testing.T) {
+		t.Parallel()
+		eval := engine.NewEvaluator()
+		res, err := eval.EvaluatePlanContents(ctx, []model.PolicyContent{
+			{
+				Path: "pack://reg/no_entrypoints.rego",
+				Content: []byte(`package tfsim.reg.noop
+import rego.v1
+
+helper_rule if {
+	true
+}
+`),
+			},
+		}, snapshot)
+		if err != nil {
+			t.Fatalf("expected nil error for policy with no entrypoints, got: %v", err)
+		}
+		if !res.Passed || len(res.Violations) != 0 {
+			t.Fatalf("expected Passed=true and 0 violations, got: %+v", res)
+		}
+	})
+
+	t.Run("SyntaxError", func(t *testing.T) {
+		t.Parallel()
+		eval := engine.NewEvaluator()
+		_, err := eval.EvaluatePlanContents(ctx, []model.PolicyContent{
+			{
+				Path:    "pack://reg/syntax_bad.rego",
+				Content: []byte(`package tfsim.reg.bad\ndeny contains v if {`),
+			},
+		}, snapshot)
+		if err == nil {
+			t.Fatal("expected syntax error, got nil")
+		}
+		if !strings.Contains(err.Error(), "parse policy file") {
+			t.Errorf("expected parse error wrapper, got: %v", err)
+		}
+	})
+
+	t.Run("CompileError", func(t *testing.T) {
+		t.Parallel()
+		eval := engine.NewEvaluator()
+		_, err := eval.EvaluatePlanContents(ctx, []model.PolicyContent{
+			{
+				Path: "pack://reg/compile_bad.rego",
+				Content: []byte(`package tfsim.reg.compilebad
+import rego.v1
+
+deny contains v if {
+	v := {"rule_id": unsafe_unbound_var, "resource_address": "aws_ebs_volume.bad"}
+}
+`),
+			},
+		}, snapshot)
+		if err == nil {
+			t.Fatal("expected compile error, got nil")
+		}
+		if !strings.Contains(err.Error(), "compile policy modules") {
+			t.Errorf("expected compile error wrapper, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "unsafe_unbound_var") {
+			t.Errorf("expected compile error to mention unsafe_unbound_var, got: %v", err)
+		}
+	})
+
+	t.Run("ZeroValueEvaluator", func(t *testing.T) {
+		t.Parallel()
+		eval := &engine.Evaluator{}
+		res, err := eval.EvaluatePlanContents(ctx, multiPkgPolicies, snapshot)
+		if err != nil {
+			t.Fatalf("zero-value Evaluator failed: %v", err)
+		}
+		assertMultiPkgResult(t, res)
+	})
+
+	t.Run("ConcurrentEvaluatePlanContents", func(t *testing.T) {
+		t.Parallel()
+		eval := engine.NewEvaluator()
+		const workers = 12
+		const iterations = 10
+		errCh := make(chan error, workers*iterations)
+
+		for w := 0; w < workers; w++ {
+			go func() {
+				for i := 0; i < iterations; i++ {
+					res, err := eval.EvaluatePlanContents(ctx, multiPkgPolicies, snapshot)
+					if err != nil {
+						errCh <- err
+						continue
+					}
+					if res.Passed || len(res.Violations) != 2 ||
+						res.Violations[0].RuleID != "REG-SET-DENY" ||
+						res.Violations[1].RuleID != "REG-OBJ-VIOLATION" {
+						errCh <- fmt.Errorf("unexpected concurrent result: %+v", res)
+						continue
+					}
+					errCh <- nil
+				}
+			}()
+		}
+
+		for i := 0; i < workers*iterations; i++ {
+			if err := <-errCh; err != nil {
+				t.Fatalf("concurrent EvaluatePlanContents failed: %v", err)
+			}
+		}
+	})
+}

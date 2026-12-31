@@ -40,14 +40,25 @@ func walkValue(
 	case map[string]any:
 		maskMap, _ := mask.(map[string]any)
 		out := make(map[string]any, len(v))
+		hasCustomKeys := len(customRedactKeys) > 0
 		for k, childVal := range v {
 			var childMask any
 			if maskMap != nil {
 				childMask = maskMap[k]
 			}
-			_, isCustom := customRedactKeys[normalizeKey(k)]
-			childForceMask := forceMask || isCustom
-			childForceKey := forceKey || (!childForceMask && isBuiltinSensitiveKey(k))
+			childForceMask := forceMask
+			childForceKey := forceKey
+			if !childForceMask {
+				if hasCustomKeys || !childForceKey {
+					norm := normalizeKey(k)
+					if hasCustomKeys {
+						_, childForceMask = customRedactKeys[norm]
+					}
+					if !childForceMask && !childForceKey {
+						childForceKey = isBuiltinSensitiveNormalizedKey(norm)
+					}
+				}
+			}
 
 			scrubbedChild, err := walkValue(childVal, childMask, childForceMask, childForceKey, depth+1, customRedactKeys, summary)
 			if err != nil {
