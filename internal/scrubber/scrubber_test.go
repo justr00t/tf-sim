@@ -1506,3 +1506,232 @@ func TestScrubStream_AfterUnknown_MaxRecursionDepth(t *testing.T) {
 		t.Errorf("expected error containing 'maximum JSON nesting depth', got: %v", err)
 	}
 }
+
+func TestScrubStream_ScrubsSecretKeysInAddresses(t *testing.T) {
+	ctx := context.Background()
+	s := scrubber.NewScrubber()
+
+	tokAddr := "ghp_" + strings.Repeat("A", 36)
+	tokPrev := "gho_" + strings.Repeat("B", 36)
+	tokMod := "AKIA" + strings.Repeat("0", 16)
+	highEntropyKey := "wJalrXUtnFEMI/" + "K7MDENG/bPxRfiCYEXAMPLEKEY"
+	escapedSecretKey := `prefix "` + tokAddr + `" suffix\`
+	escapedSafeKey := `hello "world"\path`
+
+	plan := map[string]any{
+		"format_version":    "1.2",
+		"terraform_version": "1.9.0",
+		"resource_changes": []any{
+			// 1. Known secret patterns across module_address, address, previous_address, and index.
+			// Unique secret keys here: tokMod, tokAddr, tokPrev (3 unique, must not double-count).
+			map[string]any{
+				"address":          `module.auth["` + tokMod + `"].aws_ssm_parameter.tok["` + tokAddr + `"]`,
+				"previous_address": `module.auth["` + tokMod + `"].aws_ssm_parameter.old["` + tokPrev + `"]`,
+				"module_address":   `module.auth["` + tokMod + `"]`,
+				"mode":             "managed",
+				"type":             "aws_ssm_parameter",
+				"name":             "tok",
+				"index":            tokAddr,
+				"change": map[string]any{
+					"actions": []string{"update"},
+					"before":  map[string]any{"name": "p1"},
+					"after":   map[string]any{"name": "p1"},
+				},
+			},
+			// 2. High-entropy key + nested modules + mixed non-secret key + numeric count index.
+			// Unique secret keys here: highEntropyKey, tokMod (2 unique).
+			map[string]any{
+				"address":        `module.env["prod"].module.nested["` + tokMod + `"].module.deep["` + highEntropyKey + `"].aws_instance.worker[0]`,
+				"module_address": `module.env["prod"].module.nested["` + tokMod + `"].module.deep["` + highEntropyKey + `"]`,
+				"mode":           "managed",
+				"type":           "aws_instance",
+				"name":           "worker",
+				"index":          0,
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"before":  nil,
+					"after":   map[string]any{"instance_type": "t3.micro"},
+				},
+			},
+			// 3. Escaped quotes and backslashes inside a secret key (including `"]` inside quotes).
+			// Unique secret keys here: escapedSecretKey (1 unique).
+			map[string]any{
+				"address": `aws_ssm_parameter.escaped["prefix \"` + tokAddr + `\" suffix\\"]`,
+				"mode":    "managed",
+				"type":    "aws_ssm_parameter",
+				"name":    "escaped",
+				"index":   escapedSecretKey,
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"before":  nil,
+					"after":   map[string]any{"name": "p2"},
+				},
+			},
+			// 4. Non-secret keys (including escaped quotes/backslashes) preserved verbatim,
+			// with a secret only in moved previous_address (1 unique).
+			map[string]any{
+				"address":          `module.app["us-east-1"].aws_ssm_parameter.safe["hello \"world\"\\path"]`,
+				"previous_address": `module.app["us-east-1"].aws_ssm_parameter.legacy["` + tokPrev + `"]`,
+				"module_address":   `module.app["us-east-1"]`,
+				"mode":             "managed",
+				"type":             "aws_ssm_parameter",
+				"name":             "safe",
+				"index":            escapedSafeKey,
+				"change": map[string]any{
+					"actions": []string{"no-op"},
+					"before":  map[string]any{"name": "p3"},
+					"after":   map[string]any{"name": "p3"},
+				},
+			},
+		},
+	}
+
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatalf("marshal plan failed: %v", err)
+	}
+
+	var out bytes.Buffer
+	summary, err := s.ScrubStream(ctx, bytes.NewReader(raw), &out)
+	if err != nil {
+		t.Fatalf("ScrubStream failed: %v", err)
+	}
+
+	// Expected unique secret keys per resource_change: 3 + 2 + 1 + 1 = 7.
+	if summary.RedactedByValueCount != 7 {
+		t.Errorf("expected RedactedByValueCount == 7 (deduplicated per resource_change), got %d", summary.RedactedByValueCount)
+	}
+	if summary.TotalRedactedLeaves != 7 {
+		t.Errorf("expected TotalRedactedLeaves == 7, got %d", summary.TotalRedactedLeaves)
+	}
+
+	outStr := out.String()
+	for _, secret := range []string{tokAddr, tokPrev, tokMod, highEntropyKey} {
+		if strings.Contains(outStr, secret) {
+			t.Errorf("output leaked secret %q:\n%s", secret, outStr)
+		}
+	}
+
+	var scrubbed struct {
+		ResourceChanges []struct {
+			Address         string `json:"address"`
+			PreviousAddress string `json:"previous_address"`
+			ModuleAddress   string `json:"module_address"`
+			Index           any    `json:"index"`
+		} `json:"resource_changes"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &scrubbed); err != nil {
+		t.Fatalf("unmarshal scrubbed output failed: %v", err)
+	}
+	if len(scrubbed.ResourceChanges) != 4 {
+		t.Fatalf("expected 4 resource_changes, got %d", len(scrubbed.ResourceChanges))
+	}
+
+	rc0 := scrubbed.ResourceChanges[0]
+	if rc0.Address != `module.auth["[REDACTED]"].aws_ssm_parameter.tok["[REDACTED]"]` {
+		t.Errorf("rc0.Address mismatch: got %q", rc0.Address)
+	}
+	if rc0.PreviousAddress != `module.auth["[REDACTED]"].aws_ssm_parameter.old["[REDACTED]"]` {
+		t.Errorf("rc0.PreviousAddress mismatch: got %q", rc0.PreviousAddress)
+	}
+	if rc0.ModuleAddress != `module.auth["[REDACTED]"]` {
+		t.Errorf("rc0.ModuleAddress mismatch: got %q", rc0.ModuleAddress)
+	}
+	if rc0.Index != scrubber.RedactedPlaceholder {
+		t.Errorf("rc0.Index mismatch: got %#v", rc0.Index)
+	}
+
+	rc1 := scrubbed.ResourceChanges[1]
+	if rc1.Address != `module.env["prod"].module.nested["[REDACTED]"].module.deep["[REDACTED]"].aws_instance.worker[0]` {
+		t.Errorf("rc1.Address mismatch: got %q", rc1.Address)
+	}
+	if rc1.ModuleAddress != `module.env["prod"].module.nested["[REDACTED]"].module.deep["[REDACTED]"]` {
+		t.Errorf("rc1.ModuleAddress mismatch: got %q", rc1.ModuleAddress)
+	}
+
+	rc2 := scrubbed.ResourceChanges[2]
+	if rc2.Address != `aws_ssm_parameter.escaped["[REDACTED]"]` {
+		t.Errorf("rc2.Address mismatch: got %q", rc2.Address)
+	}
+	if rc2.Index != scrubber.RedactedPlaceholder {
+		t.Errorf("rc2.Index mismatch: got %#v", rc2.Index)
+	}
+
+	rc3 := scrubbed.ResourceChanges[3]
+	if rc3.Address != `module.app["us-east-1"].aws_ssm_parameter.safe["hello \"world\"\\path"]` {
+		t.Errorf("rc3.Address mismatch (non-secret should be preserved): got %q", rc3.Address)
+	}
+	if rc3.PreviousAddress != `module.app["us-east-1"].aws_ssm_parameter.legacy["[REDACTED]"]` {
+		t.Errorf("rc3.PreviousAddress mismatch: got %q", rc3.PreviousAddress)
+	}
+	if rc3.ModuleAddress != `module.app["us-east-1"]` {
+		t.Errorf("rc3.ModuleAddress mismatch: got %q", rc3.ModuleAddress)
+	}
+	if rc3.Index != escapedSafeKey {
+		t.Errorf("rc3.Index mismatch: got %#v, want %q", rc3.Index, escapedSafeKey)
+	}
+
+	// Verify idempotency: re-scrubbing produces identical output and 0 additional redactions.
+	var out2 bytes.Buffer
+	summary2, err := s.ScrubStream(ctx, bytes.NewReader(out.Bytes()), &out2)
+	if err != nil {
+		t.Fatalf("second ScrubStream failed: %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), out2.Bytes()) {
+		t.Errorf("scrubbing addresses is not idempotent:\nfirst:  %s\nsecond: %s", out.String(), out2.String())
+	}
+	if summary2.TotalRedactedLeaves != 0 {
+		t.Errorf("expected 0 redactions on second pass, got %d", summary2.TotalRedactedLeaves)
+	}
+}
+
+func TestScrubStream_ErrorMessagesRedactSecretAddressKeys(t *testing.T) {
+	ctx := context.Background()
+	s := scrubber.NewScrubber()
+
+	tokAddr := "ghp_" + strings.Repeat("A", 36)
+	tokMod := "AKIA" + strings.Repeat("0", 16)
+	rawAddr := `module.auth["` + tokMod + `"].aws_ssm_parameter.tok["` + tokAddr + `"]`
+	escapedAddr := strings.ReplaceAll(rawAddr, `"`, `\"`)
+
+	deepObj := strings.Repeat(`{"a":`, 600) + `"leaf"` + strings.Repeat(`}`, 600)
+
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "InvalidIndex",
+			input: `{"format_version":"1.2","resource_changes":[{"address":"` + escapedAddr + `","mode":"managed","type":"aws_ssm_parameter","name":"tok","index":{"bad":true},"change":{"actions":["create"],"before":null,"after":{}}}]}`,
+		},
+		{
+			name:  "MaxDepthInBefore",
+			input: `{"format_version":"1.2","resource_changes":[{"address":"` + escapedAddr + `","mode":"managed","type":"aws_ssm_parameter","name":"tok","change":{"actions":["update"],"before":` + deepObj + `,"after":{}}}]}`,
+		},
+		{
+			name:  "MaxDepthInAfter",
+			input: `{"format_version":"1.2","resource_changes":[{"address":"` + escapedAddr + `","mode":"managed","type":"aws_ssm_parameter","name":"tok","change":{"actions":["create"],"before":null,"after":` + deepObj + `}}]}`,
+		},
+		{
+			name:  "InvalidAfterUnknown",
+			input: `{"format_version":"1.2","resource_changes":[{"address":"` + escapedAddr + `","mode":"managed","type":"aws_ssm_parameter","name":"tok","change":{"actions":["create"],"before":null,"after":{},"after_unknown":"not-a-bool"}}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			_, err := s.ScrubStream(ctx, strings.NewReader(tc.input), &out)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			errMsg := err.Error()
+			if strings.Contains(errMsg, tokAddr) || strings.Contains(errMsg, tokMod) {
+				t.Errorf("error message leaked secret address key: %v", err)
+			}
+			if !strings.Contains(errMsg, scrubber.RedactedPlaceholder) {
+				t.Errorf("expected redacted placeholder in error message, got: %v", err)
+			}
+		})
+	}
+}
