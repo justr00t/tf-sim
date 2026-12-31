@@ -812,16 +812,17 @@ func TestServer_PassCompliantExcludedFromCorpus(t *testing.T) {
 	}
 }
 
-// TestServer_StateReset_FromEnforceReadyToViolationsDetected tests state query transitions and backtest reset.
+// TestServer_StateReset_FromEnforceReadyToViolationsDetected tests state transitions via POST /api/workspace/configure and backtest reset.
 func TestServer_StateReset_FromEnforceReadyToViolationsDetected(t *testing.T) {
 	srv := newTestServer(t)
 
-	// Transition to enforce-ready via query param.
-	reqReady := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?state=enforce-ready", nil)
+	// Transition to enforce-ready via POST /api/workspace/configure.
+	readyBody, _ := json.Marshal(WorkspaceConfigureRequest{State: StateEnforceReady})
+	reqReady := newJSONRequest(http.MethodPost, "/api/workspace/configure", bytes.NewReader(readyBody))
 	recReady := httptest.NewRecorder()
 	srv.ServeHTTP(recReady, reqReady)
 	if recReady.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK for ?state=enforce-ready, got %d", recReady.Code)
+		t.Fatalf("expected 200 OK for state=enforce-ready, got %d: %s", recReady.Code, recReady.Body.String())
 	}
 
 	// Reset via POST /api/backtest {"reset": true}.
@@ -840,12 +841,13 @@ func TestServer_StateReset_FromEnforceReadyToViolationsDetected(t *testing.T) {
 			StateViolationsDetected, btResp.State, btResp.BlockedPlansCount)
 	}
 
-	// Invalid state query parameter returns 400 Bad Request.
-	reqBad := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?state=unknown-state", nil)
+	// Invalid state in POST /api/workspace/configure returns 400 Bad Request.
+	badBody, _ := json.Marshal(WorkspaceConfigureRequest{State: "unknown-state"})
+	reqBad := newJSONRequest(http.MethodPost, "/api/workspace/configure", bytes.NewReader(badBody))
 	recBad := httptest.NewRecorder()
 	srv.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 Bad Request for unsupported state param, got %d", recBad.Code)
+		t.Errorf("expected 400 Bad Request for unsupported state, got %d", recBad.Code)
 	}
 }
 
@@ -861,9 +863,10 @@ func TestServer_Security_PathTraversalBlocked(t *testing.T) {
 		body   any
 	}{
 		{
-			name:   "GetWorkspace_ParentTraversal",
-			method: http.MethodGet,
-			path:   "/api/workspace?policy=../../go.mod",
+			name:   "PostWorkspaceConfigure_ParentTraversal",
+			method: http.MethodPost,
+			path:   "/api/workspace/configure",
+			body:   WorkspaceConfigureRequest{State: StateViolationsDetected, PolicyPath: "../../go.mod"},
 		},
 		{
 			name:   "PostVerify_ParentGoMod",
@@ -1208,17 +1211,131 @@ func TestServer_EmptyWorkspaceAndCustomUpload(t *testing.T) {
 			t.Errorf("expected 1 surgical HCL patch for azurerm_storage_account.custom_upload_acct, got %+v", ws.Patches)
 		}
 
-		// Switching to state=empty should clear the workspace to 0 / 0
-		emptyReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?state=empty", nil)
+		// Switching to state=empty via POST /api/workspace/configure should clear the workspace to 0 / 0
+		emptyBody, _ := json.Marshal(WorkspaceConfigureRequest{State: StateEmpty})
+		emptyReq := newJSONRequest(http.MethodPost, "/api/workspace/configure", bytes.NewReader(emptyBody))
 		emptyRec := httptest.NewRecorder()
 		srv.ServeHTTP(emptyRec, emptyReq)
 		if emptyRec.Code != http.StatusOK {
-			t.Fatalf("expected 200 OK for state=empty, got %d", emptyRec.Code)
+			t.Fatalf("expected 200 OK for state=empty, got %d: %s", emptyRec.Code, emptyRec.Body.String())
 		}
 		var emptyWS WorkspaceResponse
 		_ = json.Unmarshal(emptyRec.Body.Bytes(), &emptyWS)
 		if !emptyWS.EmptyWorkspace || emptyWS.Backtest.TotalReposAnalyzed != 0 {
 			t.Errorf("expected state=empty to reset repos to 0, got %+v", emptyWS.Backtest)
+		}
+	})
+
+	t.Run("GetWorkspaceReadOnly_ProtectsUploadSandboxFromCrossOriginGET", func(t *testing.T) {
+		emptyDir := t.TempDir()
+		srv, err := NewServer(Config{WorkspaceDir: emptyDir})
+		if err != nil {
+			t.Fatalf("NewServer(emptyDir) failed: %v", err)
+		}
+
+		customPlan := `{
+  "format_version": "1.2",
+  "planned_values": { "root_module": { "resources": [] } },
+  "resource_changes": [
+    {
+      "address": "azurerm_storage_account.sandbox_acct",
+      "type": "azurerm_storage_account",
+      "name": "sandbox_acct",
+      "change": {
+        "actions": ["create"],
+        "after": {
+          "name": "sandboxacct",
+          "https_traffic_only_enabled": false
+        }
+      }
+    }
+  ]
+}`
+		uploadPayload := WorkspaceUploadRequest{
+			UseBuiltinSchema: true,
+			PlanFiles: []UploadedFile{
+				{Name: "sandbox_azure/plan.json", Content: customPlan},
+			},
+		}
+		body, _ := json.Marshal(uploadPayload)
+		uploadReq := newJSONRequest(http.MethodPost, "/api/workspace/upload", bytes.NewReader(body))
+		uploadReq.Header.Set("Origin", "http://127.0.0.1:8080")
+		uploadRec := httptest.NewRecorder()
+		srv.ServeHTTP(uploadRec, uploadReq)
+		if uploadRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK from /api/workspace/upload, got %d: %s", uploadRec.Code, uploadRec.Body.String())
+		}
+
+		srv.mu.RLock()
+		sandboxDir := srv.uploadDirAbs
+		srv.mu.RUnlock()
+		if sandboxDir == "" {
+			t.Fatalf("expected active upload sandbox directory to be set")
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sandboxDir) })
+
+		// 1. Cross-origin GET /api/workspace?state=empty must be rejected with no side effects.
+		getStateReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?state=empty", nil)
+		getStateReq.Header.Set("Origin", "https://untrusted.example")
+		getStateRec := httptest.NewRecorder()
+		srv.ServeHTTP(getStateRec, getStateReq)
+		if getStateRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for GET /api/workspace?state=empty, got %d: %s", getStateRec.Code, getStateRec.Body.String())
+		}
+
+		// 2. Cross-origin GET /api/workspace?policy=... must also be rejected with no side effects.
+		getPolicyReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace?policy=../../go.mod", nil)
+		getPolicyReq.Header.Set("Origin", "https://untrusted.example")
+		getPolicyRec := httptest.NewRecorder()
+		srv.ServeHTTP(getPolicyRec, getPolicyReq)
+		if getPolicyRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for GET /api/workspace?policy=..., got %d: %s", getPolicyRec.Code, getPolicyRec.Body.String())
+		}
+
+		// 3. Cross-origin POST /api/workspace/configure must be blocked with 403 Forbidden.
+		emptyBody, _ := json.Marshal(WorkspaceConfigureRequest{State: StateEmpty})
+		crossPostReq := newJSONRequest(http.MethodPost, "/api/workspace/configure", bytes.NewReader(emptyBody))
+		crossPostReq.Header.Set("Origin", "https://untrusted.example")
+		crossPostRec := httptest.NewRecorder()
+		srv.ServeHTTP(crossPostRec, crossPostReq)
+		if crossPostRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for cross-origin POST /api/workspace/configure, got %d: %s", crossPostRec.Code, crossPostRec.Body.String())
+		}
+
+		// 4. Verify the upload sandbox directory still exists on disk and GET /api/workspace still reports the uploaded state.
+		if _, err := os.Stat(sandboxDir); err != nil {
+			t.Fatalf("expected upload sandbox directory %q to still exist on disk, got stat error: %v", sandboxDir, err)
+		}
+		checkReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/workspace", nil)
+		checkRec := httptest.NewRecorder()
+		srv.ServeHTTP(checkRec, checkReq)
+		if checkRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK from read-only GET /api/workspace, got %d: %s", checkRec.Code, checkRec.Body.String())
+		}
+		var checkWS WorkspaceResponse
+		if err := json.Unmarshal(checkRec.Body.Bytes(), &checkWS); err != nil {
+			t.Fatalf("unmarshaling WorkspaceResponse: %v", err)
+		}
+		if !checkWS.CustomUploaded || checkWS.EmptyWorkspace || checkWS.State == StateEmpty {
+			t.Fatalf("expected uploaded workspace state to remain intact, got state=%q customUploaded=%v empty=%v",
+				checkWS.State, checkWS.CustomUploaded, checkWS.EmptyWorkspace)
+		}
+
+		// 5. Same-origin POST /api/workspace/configure with state=empty succeeds and clears the sandbox.
+		validPostReq := newJSONRequest(http.MethodPost, "/api/workspace/configure", bytes.NewReader(emptyBody))
+		validPostReq.Header.Set("Origin", "http://127.0.0.1:8080")
+		validPostRec := httptest.NewRecorder()
+		srv.ServeHTTP(validPostRec, validPostReq)
+		if validPostRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for loopback POST /api/workspace/configure, got %d: %s", validPostRec.Code, validPostRec.Body.String())
+		}
+		var clearedWS WorkspaceResponse
+		if err := json.Unmarshal(validPostRec.Body.Bytes(), &clearedWS); err != nil {
+			t.Fatalf("unmarshaling cleared WorkspaceResponse: %v", err)
+		}
+		if !clearedWS.EmptyWorkspace || clearedWS.State != StateEmpty {
+			t.Fatalf("expected state=empty after loopback POST /api/workspace/configure, got state=%q empty=%v",
+				clearedWS.State, clearedWS.EmptyWorkspace)
 		}
 	})
 

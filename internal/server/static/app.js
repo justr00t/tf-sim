@@ -864,7 +864,11 @@
 
   async function syncFromServerState(stateName) {
     try {
-      const res = await fetch('/api/workspace?state=' + encodeURIComponent(stateName));
+      const res = await fetch('/api/workspace/configure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: stateName })
+      });
       if (res.ok) {
         const ws = await res.json();
         renderFullWorkspaceFromAPI(ws);
