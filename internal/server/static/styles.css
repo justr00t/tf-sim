@@ -737,6 +737,7 @@ span.code-inline {
   display: grid;
   grid-template-columns: 44px 1fr;
   border-bottom: 1px solid var(--border-subtle);
+  border-left: 4px solid transparent;
 }
 
 .code-ln {
@@ -756,12 +757,34 @@ span.code-inline {
 
 .code-line.line-error {
   background-color: var(--error-3);
+  border-left-color: var(--error-11);
 }
 
 .code-line.line-error .code-ln {
   background-color: var(--error-gutter-bg);
   color: var(--error-gutter-fg);
   font-weight: 600;
+}
+
+.line-error-badge {
+  display: inline-block;
+  margin-right: 0.5rem;
+  padding: 0 0.35rem;
+  border: 1px solid var(--error-11);
+  background-color: var(--background);
+  color: var(--error-11);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  line-height: 1.35;
+  text-decoration: none;
+  vertical-align: baseline;
+}
+
+.line-error-badge:hover,
+.line-error-badge:focus-visible {
+  background-color: var(--error-11);
+  color: var(--background);
 }
 
 .code-line.line-add {
@@ -781,10 +804,35 @@ span.code-inline {
 .diagnostic-banner {
   padding: 0.85rem 1.25rem;
   border-bottom: 1px solid var(--border);
+  border-left: 4px solid var(--error-11);
   background-color: var(--error-3);
   color: var(--error-11);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
+}
+
+.diagnostic-banner-heading {
+  font-weight: 700;
+  margin-bottom: 0.5rem;
+}
+
+.diagnostic-list {
+  list-style: disc;
+  margin: 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.diagnostic-item {
+  line-height: 1.5;
+}
+
+.diagnostic-item:target {
+  background-color: var(--accent-bg-subtle);
+  outline: 1px solid var(--error-11);
+  padding: 0.15rem 0.35rem;
 }
 
 .rego-editor-drawer {
