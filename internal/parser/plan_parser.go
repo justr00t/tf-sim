@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,9 +11,27 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/justr00t/tf-sim/internal/model"
 	tfjson "github.com/hashicorp/terraform-json"
+	"github.com/justr00t/tf-sim/internal/model"
 )
+
+const planFileBufferSize = 64 * 1024
+
+type rawResourceChange struct {
+	Address       string     `json:"address"`
+	ModuleAddress string     `json:"module_address"`
+	Type          string     `json:"type"`
+	Name          string     `json:"name"`
+	ProviderName  string     `json:"provider_name"`
+	Change        *rawChange `json:"change"`
+}
+
+type rawChange struct {
+	Actions      []string        `json:"actions"`
+	Before       json.RawMessage `json:"before"`
+	After        json.RawMessage `json:"after"`
+	AfterUnknown json.RawMessage `json:"after_unknown"`
+}
 
 // Ensure Parser strictly implements model.PlanParser
 var _ model.PlanParser = (*Parser)(nil)
@@ -69,7 +89,7 @@ func (p *Parser) ParsePlanFile(ctx context.Context, path string, repoName string
 	}
 	defer f.Close()
 
-	return p.ParsePlanReader(ctx, f, repoName, path)
+	return p.ParsePlanReader(ctx, bufio.NewReaderSize(f, planFileBufferSize), repoName, path)
 }
 
 // ParsePlanReader streams and parses a Terraform JSON plan from an io.Reader.
@@ -91,6 +111,7 @@ func (p *Parser) ParsePlanReader(ctx context.Context, r io.Reader, repoName, sou
 	}
 
 	var tfVer string
+	var skipBuf json.RawMessage
 	resourceChanges := make([]model.ResourceChange, 0)
 
 	for dec.More() {
@@ -131,25 +152,31 @@ func (p *Parser) ParsePlanReader(ctx context.Context, r io.Reader, repoName, sou
 				default:
 				}
 
-				var rc tfjson.ResourceChange
+				var rc rawResourceChange
 				if err := dec.Decode(&rc); err != nil {
 					return nil, fmt.Errorf("decode resource_change: %w", err)
 				}
 
-				if rc.Change == nil {
+				if rc.Change == nil || !p.shouldIncludeActions(rc.Change.Actions) {
 					continue
 				}
 
-				if len(rc.Change.Actions) == 1 && rc.Change.Actions[0] == tfjson.ActionNoop && !p.includeNoOp {
-					continue
-				}
-				if len(rc.Change.Actions) == 1 && rc.Change.Actions[0] == tfjson.ActionRead && !p.includeRead {
-					continue
+				actions := rc.Change.Actions
+				if actions == nil {
+					actions = []string{}
 				}
 
-				actions := make([]string, len(rc.Change.Actions))
-				for i, a := range rc.Change.Actions {
-					actions[i] = string(a)
+				before, err := decodeObjectMap(rc.Change.Before)
+				if err != nil {
+					return nil, fmt.Errorf("decode resource_change before: %w", err)
+				}
+				after, err := decodeObjectMap(rc.Change.After)
+				if err != nil {
+					return nil, fmt.Errorf("decode resource_change after: %w", err)
+				}
+				afterUnknown, err := decodeAfterUnknown(rc.Change.AfterUnknown)
+				if err != nil {
+					return nil, fmt.Errorf("decode resource_change after_unknown: %w", err)
 				}
 
 				change := model.ResourceChange{
@@ -159,9 +186,9 @@ func (p *Parser) ParsePlanReader(ctx context.Context, r io.Reader, repoName, sou
 					Name:          rc.Name,
 					ProviderName:  rc.ProviderName,
 					Actions:       actions,
-					Before:        toMapStringAny(rc.Change.Before),
-					After:         toMapStringAny(rc.Change.After),
-					AfterUnknown:  normalizeAfterUnknown(rc.Change.AfterUnknown),
+					Before:        before,
+					After:         after,
+					AfterUnknown:  afterUnknown,
 				}
 				resourceChanges = append(resourceChanges, change)
 			}
@@ -175,7 +202,7 @@ func (p *Parser) ParsePlanReader(ctx context.Context, r io.Reader, repoName, sou
 			}
 
 		default:
-			if err := skipValue(dec); err != nil {
+			if err := skipValue(dec, &skipBuf); err != nil {
 				return nil, fmt.Errorf("skip value for key %q: %w", key, err)
 			}
 		}
@@ -253,42 +280,51 @@ func walkNormalizeAfterUnknown(v any, depth int) (any, bool) {
 	}
 }
 
-func toMapStringAny(v any) map[string]any {
-	if v == nil {
-		return nil
+func (p *Parser) shouldIncludeActions(actions []string) bool {
+	if len(actions) == 1 {
+		switch actions[0] {
+		case string(tfjson.ActionNoop):
+			return p.includeNoOp
+		case string(tfjson.ActionRead):
+			return p.includeRead
+		}
 	}
-	if m, ok := v.(map[string]any); ok {
-		return m
-	}
-	return nil
+	return true
 }
 
-// skipValue discards the next complete JSON token or object/array tree from the stream
-// using O(1) memory without allocating memory buffers for large subtrees.
-func skipValue(dec *json.Decoder) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return err
+func decodeObjectMap(raw json.RawMessage) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, nil
 	}
-	_, isDelim := tok.(json.Delim)
-	if !isDelim {
-		// Primitive token (string, number, bool, null) consumed.
-		return nil
+	var m map[string]any
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return nil, err
 	}
-	// Opening delimiter '{' or '[': track balance until depth returns to 0.
-	depth := 1
-	for depth > 0 {
-		t, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if d, ok := t.(json.Delim); ok {
-			if d == '{' || d == '[' {
-				depth++
-			} else if d == '}' || d == ']' {
-				depth--
-			}
-		}
+	return m, nil
+}
+
+func decodeAfterUnknown(raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
 	}
-	return nil
+	if bytes.Equal(trimmed, []byte("true")) {
+		return true, nil
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		return false, nil
+	}
+	var v any
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return nil, err
+	}
+	return normalizeAfterUnknown(v), nil
+}
+
+// skipValue discards the next complete JSON value from the stream using a reusable
+// json.RawMessage buffer so JSON syntax is validated without boxing each primitive token.
+func skipValue(dec *json.Decoder, buf *json.RawMessage) error {
+	*buf = (*buf)[:0]
+	return dec.Decode(buf)
 }
