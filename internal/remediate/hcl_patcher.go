@@ -227,7 +227,7 @@ func checkRawTFDirWithinRepo(tfDir, repoRoot, rawTFAbs string, repoLstat os.File
 		inRepo = true
 	}
 
-	for _, seg := range strings.Split(filepath.ToSlash(rest), "/") {
+	for seg := range strings.SplitSeq(filepath.ToSlash(rest), "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -881,8 +881,8 @@ func splitAddressSegments(addr string) []string {
 // stripIndexSuffix removes any trailing count or for_each index suffix (e.g. [0], ["key"]) from an address segment.
 func stripIndexSuffix(segment string) string {
 	s := strings.TrimSpace(segment)
-	if idx := strings.IndexByte(s, '['); idx >= 0 {
-		return strings.TrimSpace(s[:idx])
+	if before, _, ok := strings.Cut(s, "["); ok {
+		return strings.TrimSpace(before)
 	}
 	return s
 }
@@ -1121,7 +1121,7 @@ func walkRelativeWithinRoot(absRoot, startRel, rawSlash string) (escaped bool, h
 	depth := 0
 	cleanStart := path.Clean(filepath.ToSlash(startRel))
 	if cleanStart != "" && cleanStart != "." {
-		for _, seg := range strings.Split(cleanStart, "/") {
+		for seg := range strings.SplitSeq(cleanStart, "/") {
 			if seg != "" && seg != "." {
 				depth++
 			}
@@ -1129,7 +1129,7 @@ func walkRelativeWithinRoot(absRoot, startRel, rawSlash string) (escaped bool, h
 	}
 	curr := filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(startRel)))
 
-	for _, seg := range strings.Split(rawSlash, "/") {
+	for seg := range strings.SplitSeq(rawSlash, "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -1159,7 +1159,7 @@ func hasSymlinkSegment(absRoot, rel string) bool {
 		return false
 	}
 	curr := absRoot
-	for _, seg := range strings.Split(relSlash, "/") {
+	for seg := range strings.SplitSeq(relSlash, "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -1511,10 +1511,7 @@ func computeUnifiedDiff(relPath, before, after string) string {
 		if e.kind == editEqual {
 			continue
 		}
-		s := i - contextLines
-		if s < 0 {
-			s = 0
-		}
+		s := max(i-contextLines, 0)
 		end := i + contextLines
 		if end >= len(edits) {
 			end = len(edits) - 1
@@ -1634,7 +1631,7 @@ func computeMyersEdits(oldLines, newLines []string) []diffEdit {
 	nm := len(newMid)
 
 	if mm == 0 {
-		for j := 0; j < nm; j++ {
+		for j := range nm {
 			edits = append(edits, diffEdit{
 				kind:    editInsert,
 				text:    newMid[j],
@@ -1642,7 +1639,7 @@ func computeMyersEdits(oldLines, newLines []string) []diffEdit {
 			})
 		}
 	} else if nm == 0 {
-		for i := 0; i < mm; i++ {
+		for i := range mm {
 			edits = append(edits, diffEdit{
 				kind:    editDelete,
 				text:    oldMid[i],

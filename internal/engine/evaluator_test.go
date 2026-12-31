@@ -629,10 +629,10 @@ func TestEvaluatePlan_QueryCachingAndConcurrentReuse(t *testing.T) {
 	const iterations = 5
 	errCh := make(chan error, workers*iterations)
 
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		workerID := w
 		go func() {
-			for i := 0; i < iterations; i++ {
+			for i := range iterations {
 				idx := (workerID + i) % len(snapshots)
 				snap := snapshots[idx]
 				wantRule := expectedRuleIDs[idx]
@@ -655,7 +655,7 @@ func TestEvaluatePlan_QueryCachingAndConcurrentReuse(t *testing.T) {
 		}()
 	}
 
-	for i := 0; i < workers*iterations; i++ {
+	for range workers * iterations {
 		if err := <-errCh; err != nil {
 			t.Fatalf("concurrent EvaluatePlan failed: %v", err)
 		}

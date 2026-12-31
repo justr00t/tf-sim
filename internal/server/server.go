@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -349,10 +350,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.ReposDir = DefaultReposDir
 	}
 	if cfg.Workers <= 0 {
-		cfg.Workers = runtime.NumCPU()
-		if cfg.Workers < 1 {
-			cfg.Workers = 1
-		}
+		cfg.Workers = max(runtime.NumCPU(), 1)
 	}
 
 	wsAbs, err := filepath.Abs(filepath.Clean(cfg.WorkspaceDir))
@@ -591,7 +589,7 @@ func (w *gzipResponseWriter) Close() {
 }
 
 func acceptsGzip(acceptEncoding string) bool {
-	for _, part := range strings.Split(acceptEncoding, ",") {
+	for part := range strings.SplitSeq(acceptEncoding, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -604,7 +602,7 @@ func acceptsGzip(acceptEncoding string) bool {
 			return true
 		}
 		rejected := false
-		for _, param := range strings.Split(params, ";") {
+		for param := range strings.SplitSeq(params, ";") {
 			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
 			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
 				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q == 0 {
@@ -2498,9 +2496,7 @@ func (s *Server) loadCorpusSnapshots(ctx context.Context, corpusAbs string, appl
 func (s *Server) cloneSnapshotsWithSandboxRemediations(rawSnapshots []*model.PlanSnapshot) []*model.PlanSnapshot {
 	s.mu.RLock()
 	remediatedMap := make(map[string]*model.RemediationSpec, len(s.remediatedResources))
-	for k, v := range s.remediatedResources {
-		remediatedMap[k] = v
-	}
+	maps.Copy(remediatedMap, s.remediatedResources)
 	forceAll := s.forcedState == StateEnforceReady
 	s.mu.RUnlock()
 
@@ -2580,9 +2576,7 @@ func cloneMap(src map[string]any) map[string]any {
 	raw, err := json.Marshal(src)
 	if err != nil {
 		dst := make(map[string]any, len(src))
-		for k, v := range src {
-			dst[k] = v
-		}
+		maps.Copy(dst, src)
 		return dst
 	}
 	var dst map[string]any
@@ -2835,10 +2829,7 @@ func (s *Server) buildSnapshotRows(
 
 		totalRes := len(snap.ResourceChanges)
 		failedRes := len(violations)
-		passedRes := totalRes - failedRes
-		if passedRes < 0 {
-			passedRes = 0
-		}
+		passedRes := max(totalRes-failedRes, 0)
 
 		patchKey := patchKeyByRepo[snap.RepoName]
 		if patchKey == "" {

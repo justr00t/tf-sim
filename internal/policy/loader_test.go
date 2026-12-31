@@ -455,7 +455,7 @@ func TestLoadPolicies_OversizedPolicyFile_ReturnsSizeLimitError(t *testing.T) {
 	defer f.Close()
 
 	chunk := make([]byte, 64*1024)
-	for i := 0; i < 33; i++ {
+	for range 33 {
 		if _, err := f.Write(chunk); err != nil {
 			t.Fatalf("failed to write chunk: %v", err)
 		}

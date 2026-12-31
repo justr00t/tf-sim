@@ -911,7 +911,7 @@ func TestScrubStream_LargePriorStateBoundedMemory(t *testing.T) {
 	buf.WriteString(`{"format_version":"1.2","terraform_version":"1.9.0","prior_state":{"blobs":[`)
 	chunk := `"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
 	// ~5 MB prior_state array
-	for i := 0; i < 50000; i++ {
+	for i := range 50000 {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
@@ -1003,11 +1003,11 @@ func TestScrubStream_MaxRecursionDepthExceeded(t *testing.T) {
 	ctx := context.Background()
 	var sb strings.Builder
 	sb.WriteString(`{"format_version":"1.2","resource_changes":[{"address":"a.b","mode":"managed","type":"a","name":"b","change":{"actions":["create"],"before":null,"after":`)
-	for i := 0; i < 600; i++ {
+	for range 600 {
 		sb.WriteString(`{"n":`)
 	}
 	sb.WriteString(`"leaf"`)
-	for i := 0; i < 600; i++ {
+	for range 600 {
 		sb.WriteByte('}')
 	}
 	sb.WriteString(`}}]}`)
@@ -1042,7 +1042,7 @@ func TestScrubStream_ContextCanceled(t *testing.T) {
 
 		var buf bytes.Buffer
 		buf.WriteString(`{"format_version":"1.2","prior_state":[`)
-		for i := 0; i < 5000; i++ {
+		for i := range 5000 {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
@@ -1488,11 +1488,11 @@ func TestScrubStream_AfterUnknown_MaxRecursionDepth(t *testing.T) {
 	const depth = 600
 	var b strings.Builder
 	b.WriteString(`{"format_version":"1.2","resource_changes":[{"address":"ex.deep","mode":"managed","type":"ex","name":"deep","change":{"actions":["create"],"before":null,"after":{},"after_unknown":`)
-	for i := 0; i < depth; i++ {
+	for range depth {
 		b.WriteString(`{"a":`)
 	}
 	b.WriteString(`true`)
-	for i := 0; i < depth; i++ {
+	for range depth {
 		b.WriteString(`}`)
 	}
 	b.WriteString(`}}]}`)
@@ -1740,18 +1740,18 @@ func BenchmarkScrubStream(b *testing.B) {
 	ctx := context.Background()
 	const numResources = 200
 	changes := make([]any, numResources)
-	for i := 0; i < numResources; i++ {
+	for i := range numResources {
 		after := map[string]any{
-			"id":                    "i-0123456789abcdef0",
-			"arn":                   "arn:aws:ec2:us-east-1:111122223333:instance/i-0123456789abcdef0",
-			"ami":                   "ami-0123456789abcdef0",
-			"instance_type":         "t3.medium",
-			"availability_zone":     "us-east-1a",
-			"subnet_id":             "subnet-0123456789abcdef0",
+			"id":                     "i-0123456789abcdef0",
+			"arn":                    "arn:aws:ec2:us-east-1:111122223333:instance/i-0123456789abcdef0",
+			"ami":                    "ami-0123456789abcdef0",
+			"instance_type":          "t3.medium",
+			"availability_zone":      "us-east-1a",
+			"subnet_id":              "subnet-0123456789abcdef0",
 			"vpc_security_group_ids": []any{"sg-0123456789abcdef0", "sg-abcdef0123456789a"},
-			"iam_instance_profile":  "arn:aws:iam::111122223333:instance-profile/app-role",
-			"kms_key_id":            "arn:aws:kms:us-east-1:111122223333:key/12345678-1234-1234-1234-123456789012",
-			"endpoint_url":          "https://service.example.com/v1/SomeLongPathWithMixedCase1234567890",
+			"iam_instance_profile":   "arn:aws:iam::111122223333:instance-profile/app-role",
+			"kms_key_id":             "arn:aws:kms:us-east-1:111122223333:key/12345678-1234-1234-1234-123456789012",
+			"endpoint_url":           "https://service.example.com/v1/SomeLongPathWithMixedCase1234567890",
 			"tags": map[string]any{
 				"Environment": "production",
 				"Service":     "payments-api",

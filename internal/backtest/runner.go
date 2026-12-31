@@ -89,10 +89,7 @@ func WithNowFunc(nowFn func() time.Time) Option {
 
 // NewRunner creates a new BacktestRunner instance with configured or default options.
 func NewRunner(opts ...Option) *Runner {
-	workers := runtime.NumCPU()
-	if workers < 1 {
-		workers = 1
-	}
+	workers := max(runtime.NumCPU(), 1)
 	r := &Runner{
 		concurrency: workers,
 		nowFn:       time.Now,
@@ -268,10 +265,7 @@ func (r *Runner) runBacktestWithEvalFn(
 
 	results := make([]*model.EvalResult, len(snapshots))
 	g, gctx := errgroup.WithContext(ctx)
-	concurrency := r.concurrency
-	if concurrency < 1 {
-		concurrency = 1
-	}
+	concurrency := max(r.concurrency, 1)
 	g.SetLimit(concurrency)
 
 	for i, snap := range snapshots {
@@ -460,10 +454,7 @@ func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*m
 
 	rawSnapshots := make([]*model.PlanSnapshot, len(jsonPaths))
 	g, gctx := errgroup.WithContext(ctx)
-	concurrency := r.concurrency
-	if concurrency < 1 {
-		concurrency = 1
-	}
+	concurrency := max(r.concurrency, 1)
 	g.SetLimit(concurrency)
 
 	for i, p := range jsonPaths {
