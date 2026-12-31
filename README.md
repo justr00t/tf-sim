@@ -246,6 +246,32 @@ tf-sim remediate --policy ./policies --plan plan.json --tf-dir . --exceptions .t
 - **Fail-Closed Validation & Expiration**: Unknown YAML/JSON keys (strict schema decoding), unrecognized/empty Rego severities (ranked as `CRITICAL`), and expired waivers (`todayUTC > expires`) fail closed—expired violations remain unwaived with an expiration note and stay eligible for `tf-sim remediate`.
 - **SARIF v2.1.0 Suppressions**: In `--format sarif`, active-waived violations are emitted with `suppressions: [{ "kind": "external", "status": "accepted", "justification": "..." }]` for GitHub Code Scanning auditability.
 
+### Configuration File (`.tf-sim.yaml`) & `TFSIM_*` Environment Variables
+
+Commit shared repository defaults in `.tf-sim.yaml` (or `.tf-sim.yml`) in the working directory so local runs and CI pipelines share identical policy, pack, severity, schema, and exception settings without repeating flags:
+
+```yaml
+pack:
+  - all
+policy:
+  - ./policies
+schema: ./schema.json
+exceptions: .tf-sim-exceptions.yaml
+fail-on-severity: HIGH
+format: markdown
+
+eval:
+  plan: plan.json
+
+remediate:
+  plan: plan.json
+  tf-dir: .
+```
+
+- **Auto-discovery & Overrides**: `tf-sim` automatically loads `.tf-sim.yaml` or `.tf-sim.yml` from the current working directory. Pass `--config path/to/config.yaml` (or `TFSIM_CONFIG`) to load an alternate file, or `--no-config` (or `TFSIM_NO_CONFIG=true`) to ignore config files. If both `.tf-sim.yaml` and `.tf-sim.yml` exist in the working directory, `tf-sim` exits with code `2` and instructs you to keep one or pass `--config`.
+- **Precedence (highest to lowest)**: Explicit CLI flags > `TFSIM_*` environment variables (e.g., `TFSIM_POLICY`, `TFSIM_PACK`, `TFSIM_FAIL_ON_SEVERITY`, `TFSIM_EXCEPTIONS`, `TFSIM_FORMAT`) > command-specific YAML blocks (`verify`, `eval`, `backtest`, `remediate`, `scrub`, `serve`) > top-level YAML defaults > built-in defaults. Unrelated `TFSIM_*` CI variables such as `TFSIM_VERSION` and `TFSIM_MODE` are ignored.
+- **Strict & Safe Parsing**: Config files must be regular non-symlink files <= 2 MiB and are decoded with strict unknown-field rejection and single-document YAML validation; invalid syntax or unknown keys fail fast with exit code `2`.
+
 ---
 
 ## Using `tf-sim` with Real Terraform / OpenTofu Projects
