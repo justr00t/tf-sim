@@ -168,6 +168,7 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 			`<code>rc.change.after.&lt;attr&gt;</code>`,
 			`<code>testdata/schemas/multicloud_schema.json</code>`,
 			`<code>hclwrite</code>`,
+			`<div class="kv-item" role="group" aria-label="Select Repository Patch">`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("expected index.html to contain %q", want)
@@ -183,6 +184,21 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		} {
 			if strings.Contains(body, forbidden) {
 				t.Errorf("expected index.html NOT to contain %q", forbidden)
+			}
+		}
+
+		for _, forbiddenClass := range []string{
+			"filter-btn",
+			"filter-label",
+			"sticky-repo-col",
+			"repo-name",
+			"repo-path",
+			"provider-sub",
+			"violation-addr",
+			"row-actions",
+		} {
+			if strings.Contains(body, forbiddenClass) {
+				t.Errorf("expected index.html not to reference undefined CSS class %q", forbiddenClass)
 			}
 		}
 	})
@@ -254,6 +270,34 @@ func TestServer_StaticAssetsAndBaselBrassDNA(t *testing.T) {
 		for _, endpoint := range []string{"/api/workspace", "/api/backtest", "/api/apply", "brand-rev", "formatBrandRev"} {
 			if !strings.Contains(js, endpoint) {
 				t.Errorf("expected app.js to reference %q", endpoint)
+			}
+		}
+		for _, want := range []string{
+			`[aria-label="Select Repository Patch"]`,
+			`class="kv-label"`,
+			`class="deep-link-btn"`,
+			`class="cell-stack"`,
+			`class="provider-meta"`,
+			`class="verdict-cell"`,
+			`class="mono-val"`,
+			`class="cell-actions"`,
+		} {
+			if !strings.Contains(js, want) {
+				t.Errorf("expected app.js to contain %q", want)
+			}
+		}
+		for _, forbiddenClass := range []string{
+			"filter-btn",
+			"filter-label",
+			"sticky-repo-col",
+			"repo-name",
+			"repo-path",
+			"provider-sub",
+			"violation-addr",
+			"row-actions",
+		} {
+			if strings.Contains(js, forbiddenClass) {
+				t.Errorf("expected app.js not to reference undefined CSS class %q", forbiddenClass)
 			}
 		}
 	})
@@ -3506,8 +3550,8 @@ func TestServer_StageATableAccessibilitySemantics(t *testing.T) {
 		if strings.Contains(renderBlock, `tabindex="0"`) {
 			t.Error("renderSnapshotRowsTable must not emit tabindex=\"0\" on tr elements")
 		}
-		if !strings.Contains(renderBlock, `<th scope="row" class="sticky-repo-col">`) {
-			t.Error("renderSnapshotRowsTable must render repository cells as <th scope=\"row\" class=\"sticky-repo-col\">")
+		if !strings.Contains(renderBlock, `<th scope="row">`) {
+			t.Error("renderSnapshotRowsTable must render repository cells as <th scope=\"row\">")
 		}
 		if !strings.Contains(renderBlock, `aria-label="Preview HCL Patch for ' + escapeHtml(r.repo_name) + '"`) {
 			t.Error("renderSnapshotRowsTable must set escaped contextual aria-label on Preview HCL Patch button")
