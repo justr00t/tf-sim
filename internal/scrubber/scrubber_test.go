@@ -1735,3 +1735,71 @@ func TestScrubStream_ErrorMessagesRedactSecretAddressKeys(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkScrubStream(b *testing.B) {
+	ctx := context.Background()
+	const numResources = 200
+	changes := make([]any, numResources)
+	for i := 0; i < numResources; i++ {
+		after := map[string]any{
+			"id":                    "i-0123456789abcdef0",
+			"arn":                   "arn:aws:ec2:us-east-1:111122223333:instance/i-0123456789abcdef0",
+			"ami":                   "ami-0123456789abcdef0",
+			"instance_type":         "t3.medium",
+			"availability_zone":     "us-east-1a",
+			"subnet_id":             "subnet-0123456789abcdef0",
+			"vpc_security_group_ids": []any{"sg-0123456789abcdef0", "sg-abcdef0123456789a"},
+			"iam_instance_profile":  "arn:aws:iam::111122223333:instance-profile/app-role",
+			"kms_key_id":            "arn:aws:kms:us-east-1:111122223333:key/12345678-1234-1234-1234-123456789012",
+			"endpoint_url":          "https://service.example.com/v1/SomeLongPathWithMixedCase1234567890",
+			"tags": map[string]any{
+				"Environment": "production",
+				"Service":     "payments-api",
+				"Owner":       "platform-team",
+				"CostCenter":  "cc-12345",
+			},
+			"metadata_options": map[string]any{
+				"http_endpoint":               "enabled",
+				"http_tokens":                 "required",
+				"http_put_response_hop_limit": 1,
+			},
+		}
+		if i%50 == 0 {
+			after["password"] = "super-secret-db-password"
+			after["api_note"] = "Bearer AbCdEf1234567890GhIjKlMnOpQrStUvWxYz"
+		}
+		changes[i] = map[string]any{
+			"address":       "aws_instance.worker",
+			"mode":          "managed",
+			"type":          "aws_instance",
+			"name":          "worker",
+			"index":         i,
+			"provider_name": "registry.terraform.io/hashicorp/aws",
+			"change": map[string]any{
+				"actions": []string{"update"},
+				"before":  after,
+				"after":   after,
+			},
+		}
+	}
+
+	plan := map[string]any{
+		"format_version":    "1.2",
+		"terraform_version": "1.9.0",
+		"resource_changes":  changes,
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		b.Fatalf("marshal benchmark plan failed: %v", err)
+	}
+
+	s := scrubber.NewScrubber()
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.ScrubStream(ctx, bytes.NewReader(raw), io.Discard); err != nil {
+			b.Fatalf("ScrubStream failed: %v", err)
+		}
+	}
+}
