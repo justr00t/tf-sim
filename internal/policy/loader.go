@@ -27,6 +27,15 @@ type PackInfo struct {
 	RuleCount   int    `json:"rule_count"`
 }
 
+// PackRuleInfo describes metadata for a single rule inside a bundled starter policy pack.
+type PackRuleInfo struct {
+	Pack         string `json:"pack"`
+	RuleID       string `json:"rule_id"`
+	Severity     string `json:"severity"`
+	ResourceType string `json:"resource_type"`
+	Description  string `json:"description"`
+}
+
 type packSpec struct {
 	name        string
 	provider    string
@@ -80,6 +89,75 @@ func ListPacks() []PackInfo {
 	})
 
 	return infos
+}
+
+// ListPacksFiltered returns deterministic metadata for the requested bundled starter policy packs.
+// If packs is empty, it returns the full ListPacks() result. Unknown or empty pack names return an error.
+func ListPacksFiltered(packs []string) ([]PackInfo, error) {
+	if len(packs) == 0 {
+		return ListPacks(), nil
+	}
+
+	expanded, err := resolvePackNamesStrict(packs)
+	if err != nil {
+		return nil, err
+	}
+
+	wantSet := make(map[string]bool, len(expanded)+1)
+	for _, name := range expanded {
+		wantSet[name] = true
+	}
+	for _, entry := range packs {
+		for part := range strings.SplitSeq(entry, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "all") {
+				wantSet["all"] = true
+			}
+		}
+	}
+
+	allPacks := ListPacks()
+	filtered := make([]PackInfo, 0, len(wantSet))
+	for _, info := range allPacks {
+		if wantSet[info.Name] {
+			filtered = append(filtered, info)
+		}
+	}
+	return filtered, nil
+}
+
+// ListPackRules returns deterministic rule metadata extracted from embedded starter policy pack ASTs.
+// If packs is empty, rules from all bundled cloud packs (aws, azure, gcp) are returned.
+// Results are sorted by Pack ASC, then RuleID ASC.
+func ListPackRules(packs []string) ([]PackRuleInfo, error) {
+	var targetPacks []string
+	if len(packs) == 0 {
+		targetPacks = make([]string, 0, len(bundledCloudPacks))
+		for _, spec := range bundledCloudPacks {
+			targetPacks = append(targetPacks, spec.name)
+		}
+		slices.Sort(targetPacks)
+	} else {
+		var err error
+		targetPacks, err = resolvePackNamesStrict(packs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	rules := make([]PackRuleInfo, 0)
+	for _, packName := range targetPacks {
+		_, packRules := inspectEmbeddedPackRules(packName)
+		rules = append(rules, packRules...)
+	}
+
+	slices.SortFunc(rules, func(a, b PackRuleInfo) int {
+		return cmp.Or(
+			cmp.Compare(a.Pack, b.Pack),
+			cmp.Compare(a.RuleID, b.RuleID),
+		)
+	})
+
+	return rules, nil
 }
 
 // LoadPolicies loads, deduplicates, and deterministically sorts Rego policies from
@@ -174,6 +252,24 @@ func resolvePackNames(rawPacks []string) ([]string, error) {
 	}
 	slices.Sort(out)
 	return out, nil
+}
+
+func resolvePackNamesStrict(rawPacks []string) ([]string, error) {
+	for _, entry := range rawPacks {
+		for part := range strings.SplitSeq(entry, ",") {
+			if strings.TrimSpace(part) == "" {
+				return nil, fmt.Errorf("pack name cannot be empty: valid packs are aws, azure, gcp, all")
+			}
+		}
+	}
+	resolved, err := resolvePackNames(rawPacks)
+	if err != nil {
+		return nil, err
+	}
+	if len(resolved) == 0 {
+		return nil, fmt.Errorf("pack name cannot be empty: valid packs are aws, azure, gcp, all")
+	}
+	return resolved, nil
 }
 
 func loadEmbeddedPack(packName string) ([]model.PolicyContent, error) {
@@ -296,9 +392,14 @@ func canonicalFileKey(p string) string {
 }
 
 func inspectEmbeddedPack(packName string) (fileCount int, ruleCount int) {
+	files, rules := inspectEmbeddedPackRules(packName)
+	return files, len(rules)
+}
+
+func inspectEmbeddedPackRules(packName string) (fileCount int, rules []PackRuleInfo) {
 	entries, err := fs.ReadDir(policies.PackFS, packName)
 	if err != nil {
-		return 0, 0
+		return 0, nil
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.EqualFold(path.Ext(e.Name()), ".rego") {
@@ -317,9 +418,192 @@ func inspectEmbeddedPack(packName string) (fileCount int, ruleCount int) {
 		for _, r := range mod.Rules {
 			head := r.Head.Name.String()
 			if head == "deny" || head == "violation" {
-				ruleCount++
+				rules = append(rules, extractRuleMetadata(packName, r))
 			}
 		}
 	}
-	return fileCount, ruleCount
+	return fileCount, rules
+}
+
+func extractRuleMetadata(packName string, r *ast.Rule) PackRuleInfo {
+	info := PackRuleInfo{
+		Pack: packName,
+	}
+
+	obj := findViolationObject(r)
+	if obj == nil {
+		return info
+	}
+
+	info.RuleID = lookupObjectString(obj, "rule_id")
+	info.Severity = lookupObjectString(obj, "severity")
+
+	if rt := lookupObjectString(obj, "resource_type"); rt != "" {
+		info.ResourceType = rt
+	} else {
+		var targetVar string
+		if term := obj.Get(ast.StringTerm("resource_type")); term != nil {
+			if ref, ok := term.Value.(ast.Ref); ok && len(ref) >= 2 {
+				if v, ok := ref[0].Value.(ast.Var); ok {
+					targetVar = string(v)
+				}
+			}
+		}
+		info.ResourceType = findResourceTypeInBody(r.Body, targetVar)
+	}
+
+	info.Description = extractRuleDescription(obj)
+	return info
+}
+
+func findViolationObject(r *ast.Rule) ast.Object {
+	if r == nil || r.Head == nil {
+		return nil
+	}
+
+	// Inline object in rule head (e.g. `deny contains { ... }` or `violation := { ... }`).
+	if r.Head.Key != nil {
+		if obj, ok := r.Head.Key.Value.(ast.Object); ok {
+			return obj
+		}
+	}
+	if r.Head.Value != nil {
+		if obj, ok := r.Head.Value.Value.(ast.Object); ok {
+			return obj
+		}
+	}
+
+	var targetVar ast.Var
+	if r.Head.Key != nil {
+		if v, ok := r.Head.Key.Value.(ast.Var); ok {
+			targetVar = v
+		}
+	}
+	if targetVar == "" && r.Head.Value != nil {
+		if v, ok := r.Head.Value.Value.(ast.Var); ok {
+			targetVar = v
+		}
+	}
+	if targetVar == "" {
+		return nil
+	}
+
+	for _, expr := range r.Body {
+		if !expr.IsCall() {
+			continue
+		}
+		op := expr.Operator()
+		if !op.Equal(ast.Assign.Ref()) && !op.Equal(ast.Equal.Ref()) && !op.Equal(ast.Equality.Ref()) {
+			continue
+		}
+		operands := expr.Operands()
+		if len(operands) != 2 {
+			continue
+		}
+		if v, ok := operands[0].Value.(ast.Var); ok && v == targetVar {
+			if obj, ok := operands[1].Value.(ast.Object); ok {
+				return obj
+			}
+		}
+		if v, ok := operands[1].Value.(ast.Var); ok && v == targetVar {
+			if obj, ok := operands[0].Value.(ast.Object); ok {
+				return obj
+			}
+		}
+	}
+
+	return nil
+}
+
+func lookupObjectString(obj ast.Object, key string) string {
+	if obj == nil {
+		return ""
+	}
+	term := obj.Get(ast.StringTerm(key))
+	if term == nil {
+		return ""
+	}
+	if s, ok := term.Value.(ast.String); ok {
+		return string(s)
+	}
+	return ""
+}
+
+func extractRuleDescription(obj ast.Object) string {
+	if obj == nil {
+		return ""
+	}
+	if remTerm := obj.Get(ast.StringTerm("remediation")); remTerm != nil {
+		if remObj, ok := remTerm.Value.(ast.Object); ok {
+			if desc := lookupObjectString(remObj, "description"); desc != "" {
+				return desc
+			}
+		}
+	}
+	if desc := lookupObjectString(obj, "description"); desc != "" {
+		return desc
+	}
+	if msgTerm := obj.Get(ast.StringTerm("message")); msgTerm != nil {
+		if s, ok := msgTerm.Value.(ast.String); ok {
+			return string(s)
+		}
+		if call, ok := msgTerm.Value.(ast.Call); ok && len(call) >= 2 {
+			if ref, ok := call[0].Value.(ast.Ref); ok && ref.Equal(ast.Sprintf.Ref()) {
+				if fmtStr, ok := call[1].Value.(ast.String); ok {
+					cleaned := strings.ReplaceAll(string(fmtStr), " %s", "")
+					return strings.TrimSpace(strings.ReplaceAll(cleaned, "%s", ""))
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func findResourceTypeInBody(body ast.Body, targetVar string) string {
+	var fallback string
+	for _, expr := range body {
+		if !expr.IsCall() {
+			continue
+		}
+		op := expr.Operator()
+		if !op.Equal(ast.Equality.Ref()) && !op.Equal(ast.Equal.Ref()) {
+			continue
+		}
+		operands := expr.Operands()
+		if len(operands) != 2 {
+			continue
+		}
+		if varName, rt, ok := matchTypeEquality(operands[0], operands[1]); ok {
+			if targetVar == "" || varName == targetVar {
+				return rt
+			}
+			if fallback == "" {
+				fallback = rt
+			}
+		} else if varName, rt, ok := matchTypeEquality(operands[1], operands[0]); ok {
+			if targetVar == "" || varName == targetVar {
+				return rt
+			}
+			if fallback == "" {
+				fallback = rt
+			}
+		}
+	}
+	return fallback
+}
+
+func matchTypeEquality(refTerm, valTerm *ast.Term) (varName string, resourceType string, ok bool) {
+	ref, isRef := refTerm.Value.(ast.Ref)
+	val, isStr := valTerm.Value.(ast.String)
+	if !isRef || !isStr || len(ref) < 2 {
+		return "", "", false
+	}
+	last, isLastStr := ref[len(ref)-1].Value.(ast.String)
+	if !isLastStr || string(last) != "type" {
+		return "", "", false
+	}
+	if v, isVar := ref[0].Value.(ast.Var); isVar {
+		return string(v), string(val), true
+	}
+	return "", string(val), true
 }
