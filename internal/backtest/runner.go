@@ -30,6 +30,7 @@ type Runner struct {
 	concurrency      int
 	failOnSeverity   string
 	exceptions       *policy.ExceptionSet
+	data             map[string]any
 	ruleFilter       *policy.RuleFilter
 	nowFn            func() time.Time
 }
@@ -96,6 +97,13 @@ func WithNowFunc(nowFn func() time.Time) Option {
 	}
 }
 
+// WithData configures an external OPA data document tree (data.*) forwarded to the default evaluator.
+func WithData(data map[string]any) Option {
+	return func(r *Runner) {
+		r.data = data
+	}
+}
+
 // NewRunner creates a new BacktestRunner instance with configured or default options.
 func NewRunner(opts ...Option) *Runner {
 	workers := max(runtime.NumCPU(), 1)
@@ -118,6 +126,7 @@ func NewRunner(opts ...Option) *Runner {
 		r.evaluator = engine.NewEvaluator(
 			engine.WithFailOnSeverity(r.failOnSeverity),
 			engine.WithExceptions(r.exceptions),
+			engine.WithData(r.data),
 			engine.WithRuleFilter(r.ruleFilter),
 			engine.WithNowFunc(r.nowFn),
 		)

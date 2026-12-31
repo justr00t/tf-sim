@@ -106,6 +106,13 @@ while IFS= read -r item; do
   fi
 done < <(printf '%s\n' "${INPUT_PACK:-}" | tr -d '\r' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 
+DATA_ARGS=()
+while IFS= read -r item; do
+  if [ -n "$item" ]; then
+    DATA_ARGS+=("--data" "$item")
+  fi
+done < <(printf '%s\n' "${INPUT_DATA:-}" | tr -d '\r' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
 PASS_FIXTURE_ARGS=()
 while IFS= read -r item; do
   if [ -n "$item" ]; then
@@ -186,6 +193,9 @@ if [ "${#POLICY_ARGS[@]}" -gt 0 ]; then
 fi
 if [ "${#PACK_ARGS[@]}" -gt 0 ]; then
   COMMON_POLICY_ARGS+=("${PACK_ARGS[@]}")
+fi
+if [ "${#DATA_ARGS[@]}" -gt 0 ]; then
+  COMMON_POLICY_ARGS+=("${DATA_ARGS[@]}")
 fi
 
 if [ "$RUN_VERIFY" = "true" ]; then

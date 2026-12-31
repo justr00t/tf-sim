@@ -114,6 +114,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths  []string
 		packNames    []string
+		dataPaths    []string
 		schemaPath   string
 		passFixtures []string
 		failFixtures []string
@@ -135,6 +136,10 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
 			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
+			}
 
 			var schemas model.ProviderSchemaMap
 			if strings.TrimSpace(schemaPath) != "" {
@@ -146,7 +151,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 				schemas = loaded
 			}
 
-			v := verifier.NewVerifier()
+			v := verifier.NewVerifier(verifier.WithData(extData))
 			res, err := v.VerifyPoliciesContentsWithFixtures(ctx, loadedPolicies, schemas, passFixtures, failFixtures)
 			if err != nil {
 				return fmt.Errorf("verifying policy: %w", err)
@@ -167,6 +172,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringVar(&schemaPath, "schema", "", "Path to the Terraform provider schema JSON file")
 	cmd.Flags().StringSliceVar(&passFixtures, "pass-fixtures", nil, "Path(s) to compliant Terraform plan JSON file(s) or directory that must pass policy evaluation (0 violations)")
 	cmd.Flags().StringSliceVar(&failFixtures, "fail-fixtures", nil, "Path(s) to non-compliant Terraform plan JSON file(s) or directory that must trigger policy violations (>= 1 violation)")
@@ -180,6 +186,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths      []string
 		packNames        []string
+		dataPaths        []string
 		rulePatterns     []string
 		skipRulePatterns []string
 		planPath         string
@@ -204,6 +211,10 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
+			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
 			}
 			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
 			if err != nil {
@@ -230,6 +241,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 			ev := engine.NewEvaluator(
 				engine.WithFailOnSeverity(threshold),
 				engine.WithExceptions(excSet),
+				engine.WithData(extData),
 				engine.WithRuleFilter(ruleFilter),
 			)
 			res, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
@@ -252,6 +264,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
 	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
@@ -270,6 +283,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths      []string
 		packNames        []string
+		dataPaths        []string
 		rulePatterns     []string
 		skipRulePatterns []string
 		plansDir         string
@@ -295,6 +309,10 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
 			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
+			}
 			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
 			if err != nil {
 				return err
@@ -315,6 +333,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(includeNoOp))),
 				backtest.WithFailOnSeverity(threshold),
 				backtest.WithExceptions(excSet),
+				backtest.WithData(extData),
 				backtest.WithRuleFilter(ruleFilter),
 			}
 			if concurrency > 0 {
@@ -347,6 +366,7 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
 	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&plansDir, "plans-dir", "", "Directory containing historical Terraform plan JSON files")
@@ -365,6 +385,7 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 	var (
 		policyPaths      []string
 		packNames        []string
+		dataPaths        []string
 		rulePatterns     []string
 		skipRulePatterns []string
 		planPath         string
@@ -393,6 +414,10 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("loading policies: %w", err)
 			}
+			extData, err := loadOptionalData(cmd, dataPaths)
+			if err != nil {
+				return err
+			}
 			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
 			if err != nil {
 				return err
@@ -416,6 +441,7 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 
 			ev := engine.NewEvaluator(
 				engine.WithExceptions(excSet),
+				engine.WithData(extData),
 				engine.WithRuleFilter(ruleFilter),
 			)
 			evalRes, err := ev.EvaluatePlanContents(ctx, loadedPolicies, snapshot)
@@ -448,6 +474,7 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 
 	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
 	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
 	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
 	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
@@ -707,6 +734,26 @@ func newServeCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&allowedHosts, "allowed-hosts", nil, "Additional allowed Host header values (host or host:port) for reverse-proxy or container access")
 
 	return cmd
+}
+
+func loadOptionalData(cmd *cobra.Command, dataPaths []string) (map[string]any, error) {
+	if !cmd.Flags().Changed("data") && len(dataPaths) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(dataPaths))
+	for _, p := range dataPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil, fmt.Errorf("--data path cannot be empty")
+	}
+	data, err := policy.LoadData(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("loading external data: %w", err)
+	}
+	return data, nil
 }
 
 func loadPlanSnapshot(ctx context.Context, cmd *cobra.Command, p *parser.Parser, planPath, repoName string) (*model.PlanSnapshot, error) {

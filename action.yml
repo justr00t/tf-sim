@@ -26,6 +26,10 @@ inputs:
     description: "Comma-separated bundled starter pack name(s) (aws, azure, gcp, all)"
     required: false
     default: ""
+  data:
+    description: "Optional comma- or newline-separated external JSON/YAML data file or directory path(s) for OPA data.*"
+    required: false
+    default: ""
   plan:
     description: "Path to Terraform/OpenTofu plan JSON file (plan.json)"
     required: false
@@ -147,6 +151,7 @@ runs:
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_POLICY: ${{ inputs.policy }}
         INPUT_PACK: ${{ inputs.pack }}
+        INPUT_DATA: ${{ inputs.data }}
         INPUT_PLAN: ${{ inputs.plan }}
         INPUT_INCLUDE_NO_OP: ${{ inputs.include-no-op }}
         INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
