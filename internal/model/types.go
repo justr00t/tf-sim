@@ -22,8 +22,6 @@ type ResourceChange struct {
 type PlanSnapshot struct {
 	SnapshotID      string           `json:"snapshot_id"`
 	RepoName        string           `json:"repo_name"`
-	CommitSHA       string           `json:"commit_sha,omitempty"`
-	Timestamp       string           `json:"timestamp,omitempty"`
 	TerraformVer    string           `json:"terraform_version,omitempty"`
 	SourcePath      string           `json:"source_path"`
 	ResourceChanges []ResourceChange `json:"resource_changes"`

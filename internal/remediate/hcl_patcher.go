@@ -1210,13 +1210,6 @@ func parseStaticStringAttr(attr *hclwrite.Attribute, filePath string) (string, b
 	}
 }
 
-// extractStaticStringAttr extracts the literal string value from an HCL attribute if and only if
-// the expression is a static quoted string literal without template interpolation.
-func extractStaticStringAttr(attr *hclwrite.Attribute) string {
-	val, _ := parseStaticStringAttr(attr, "")
-	return val
-}
-
 // validateBlockRemediationSafety inspects the target block read-only before any AST mutation,
 // rejecting dynamic blocks, ambiguous multiple nested blocks, block/attribute mismatches, and non-literal expressions.
 func validateBlockRemediationSafety(block *hclwrite.Block, filePath string, attrPath []string, displayAddr string) (detail string, guidance string, ok bool) {

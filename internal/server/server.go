@@ -139,7 +139,6 @@ type WorkspaceResponse struct {
 // UploadedFile represents a single file uploaded from the browser UI.
 type UploadedFile struct {
 	Name    string `json:"name"`
-	Repo    string `json:"repo,omitempty"`
 	Content string `json:"content"`
 }
 
@@ -301,12 +300,11 @@ type Server struct {
 	workspaceAbs string
 	boundAddr    string
 
-	parser    *parser.Parser
-	verifier  *verifier.Verifier
-	evaluator *engine.Evaluator
-	runner    backtestRunner
-	patcher   remediationPatcher
-	mux       *http.ServeMux
+	parser   *parser.Parser
+	verifier *verifier.Verifier
+	runner   backtestRunner
+	patcher  remediationPatcher
+	mux      *http.ServeMux
 
 	mu                  sync.RWMutex
 	activePolicyRel     string
@@ -381,7 +379,6 @@ func NewServer(cfg Config) (*Server, error) {
 		boundAddr:           cfg.Addr,
 		parser:              p,
 		verifier:            v,
-		evaluator:           eval,
 		runner:              runner,
 		patcher:             patcher,
 		mux:                 http.NewServeMux(),
@@ -731,13 +728,6 @@ func (s *Server) isCustomUploaded() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.uploadDirAbs != ""
-}
-
-// ResolveWorkspacePath resolves relOrAbs against the server's configured WorkspaceDir
-// and verifies that the resolved path (including any existing symlinks) stays strictly inside WorkspaceDir.
-func (s *Server) ResolveWorkspacePath(relOrAbs string) (string, error) {
-	absPath, _, err := s.ResolveWorkspaceRel(relOrAbs)
-	return absPath, err
 }
 
 // ResolveWorkspaceRel resolves userPath against the active workspace root, returning both the absolute path
