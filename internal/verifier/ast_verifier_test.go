@@ -4832,3 +4832,766 @@ deny contains msg if {
 		t.Fatalf("expected Valid == true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
 	}
 }
+
+const complexProbeSchemaJSON = `{
+	"format_version": "1.0",
+	"provider_schemas": {
+		"registry.terraform.io/example/test": {
+			"resource_schemas": {
+				"example_complex": {
+					"block": {
+						"attributes": {
+							"name": {
+								"type": "string",
+								"required": true
+							},
+							"tags": {
+								"type": ["map", "string"],
+								"optional": true
+							},
+							"dynamic_blob": {
+								"type": "dynamic",
+								"optional": true
+							},
+							"ingress_list": {
+								"type": ["list", ["object", {
+									"from_port": "number",
+									"to_port": "number",
+									"protocol": "string"
+								}]],
+								"optional": true
+							},
+							"ingress_set": {
+								"type": ["set", ["object", {
+									"from_port": "number",
+									"protocol": "string"
+								}]],
+								"optional": true
+							},
+							"config": {
+								"type": ["object", {
+									"enabled": "bool",
+									"tls": ["object", {
+										"min_version": "string"
+									}]
+								}],
+								"optional": true
+							},
+							"targets": {
+								"type": ["map", ["object", {
+									"port": "number",
+									"enabled": "bool"
+								}]],
+								"optional": true
+							},
+							"tag_maps": {
+								"type": ["list", ["map", "string"]],
+								"optional": true
+							},
+							"obj_maps": {
+								"type": ["list", ["map", ["object", {
+									"enabled": "bool"
+								}]]],
+								"optional": true
+							},
+							"nested_map_attr": {
+								"nested_type": {
+									"nesting_mode": "map",
+									"attributes": {
+										"enabled": {
+											"type": "bool",
+											"required": true
+										},
+										"priority": {
+											"type": "number",
+											"optional": true
+										}
+									}
+								},
+								"optional": true
+							}
+						},
+						"block_types": {
+							"map_block": {
+								"nesting_mode": "map",
+								"block": {
+									"attributes": {
+										"enabled": {
+											"type": "bool",
+											"required": true
+										},
+										"mode": {
+											"type": "string",
+											"optional": true
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}`
+
+func loadComplexProbeSchemas(t *testing.T) model.ProviderSchemaMap {
+	t.Helper()
+	p := parser.NewParser()
+	schemas, err := p.LoadProviderSchemasReader(context.Background(), strings.NewReader(complexProbeSchemaJSON))
+	if err != nil {
+		t.Fatalf("LoadProviderSchemasReader failed: %v", err)
+	}
+	return schemas
+}
+
+func TestVerifyPolicy_RecursiveTypesAndNestingModes_ValidProbes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := loadComplexProbeSchemas(t)
+	v := verifier.NewVerifier()
+
+	cases := []struct {
+		name   string
+		policy string
+	}{
+		{
+			name: "6a_list_of_object_iterated_indexed_and_assigned",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some rule in rc.change.after.ingress_list
+	rule.from_port == 80
+	rc.change.after.ingress_list[0].to_port == 443
+	rc.change.after.ingress_list[_].protocol == "tcp"
+	rules := rc.change.after.ingress_list
+	rules[0].from_port == 80
+	some r in rules
+	r.protocol == "tcp"
+	v := {"rule_id": "P6A", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+		{
+			name: "6b_set_of_object_iterated_and_wildcard",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some rule in rc.change.after.ingress_set
+	rule.from_port == 22
+	rc.change.after.ingress_set[_].protocol == "tcp"
+	v := {"rule_id": "P6B", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+		{
+			name: "6c_typed_object_direct_nested_and_assigned",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.config.enabled == true
+	rc.change.after.config.tls.min_version == "1.2"
+	cfg := rc.change.after.config
+	cfg.enabled == true
+	v := {"rule_id": "P6C", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+		{
+			name: "6d_map_of_object_keyed_iterated_and_assigned",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.targets["primary"].port == 443
+	rc.change.after.targets[_].enabled == true
+	some target in rc.change.after.targets
+	target.port == 443
+	some name, tgt in rc.change.after.targets
+	name != ""
+	tgt.enabled == true
+	targets := rc.change.after.targets
+	targets["secondary"].port == 8443
+	some t2 in targets
+	t2.enabled == true
+	v := {"rule_id": "P6D", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+		{
+			name: "6e_list_of_map_string_and_list_of_map_object",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some m in rc.change.after.tag_maps
+	m["env"] == "prod"
+	rc.change.after.tag_maps[0].owner == "sec"
+	some om in rc.change.after.obj_maps
+	om["primary"].enabled == true
+	v := {"rule_id": "P6E", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+		{
+			name: "6f_nested_block_map_nesting_mode",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.map_block["primary"].enabled == true
+	rc.change.after.map_block[_].mode == "strict"
+	some blk in rc.change.after.map_block
+	blk.enabled == true
+	some k, b in rc.change.after.map_block
+	k != ""
+	b.mode == "strict"
+	mb := rc.change.after.map_block
+	mb["secondary"].enabled == false
+	some b2 in mb
+	b2.enabled == true
+	v := {"rule_id": "P6F", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+		{
+			name: "6g_attribute_nested_type_map_nesting_mode",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.nested_map_attr["primary"].enabled == true
+	rc.change.after.nested_map_attr[_].priority == 10
+	some item in rc.change.after.nested_map_attr
+	item.enabled == true
+	nma := rc.change.after.nested_map_attr
+	nma["backup"].priority == 20
+	v := {"rule_id": "P6G", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+		{
+			name: "freeform_map_string_and_dynamic",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.tags["env"] == "prod"
+	rc.change.after.tags.cost_center == "eng"
+	rc.change.after.dynamic_blob.arbitrary.deep.path == "ok"
+	v := {"rule_id": "FREEFORM", "severity": "HIGH", "message": "ok", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+				Path:    tc.name + ".rego",
+				Content: []byte(tc.policy),
+			}, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+			}
+			if !res.Valid || len(res.Diagnostics) != 0 {
+				t.Errorf("expected Valid=true and 0 diagnostics for %s, got Valid=%v diagnostics=%+v", tc.name, res.Valid, res.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestVerifyPolicy_RecursiveTypesAndNestingModes_TypoAndInvalidProbes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := loadComplexProbeSchemas(t)
+	v := verifier.NewVerifier()
+
+	cases := []struct {
+		name           string
+		policy         string
+		wantLine       int
+		wantPath       string
+		wantSuggestion string
+	}{
+		{
+			name: "6a_typo_in_list_of_object",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some rule in rc.change.after.ingress_list
+	rule.from_prt == 80
+	v := {"rule_id": "E6A", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       8,
+			wantPath:       "from_prt",
+			wantSuggestion: "from_port",
+		},
+		{
+			name: "6a_direct_field_on_assigned_list_without_indexing",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rules := rc.change.after.ingress_list
+	rules.from_port == 80
+	v := {"rule_id": "E6A-NOIDX", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine: 8,
+			wantPath: "ingress_list",
+		},
+		{
+			name: "6b_typo_in_set_of_object",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some rule in rc.change.after.ingress_set
+	rule.protoclo == "tcp"
+	v := {"rule_id": "E6B", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       8,
+			wantPath:       "protoclo",
+			wantSuggestion: "protocol",
+		},
+		{
+			name: "6c_typo_in_typed_object",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.config.enabeld == true
+	v := {"rule_id": "E6C", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       7,
+			wantPath:       "enabeld",
+			wantSuggestion: "enabled",
+		},
+		{
+			name: "6c_typo_in_nested_typed_object",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.config.tls.min_vers == "1.2"
+	v := {"rule_id": "E6C-NEST", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       7,
+			wantPath:       "min_vers",
+			wantSuggestion: "min_version",
+		},
+		{
+			name: "6d_typo_in_map_of_object_keyed",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.targets["primary"].prt == 443
+	v := {"rule_id": "E6D-KEY", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       7,
+			wantPath:       "prt",
+			wantSuggestion: "port",
+		},
+		{
+			name: "6d_typo_in_map_of_object_iterated",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some target in rc.change.after.targets
+	target.enabeld == true
+	v := {"rule_id": "E6D-ITER", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       8,
+			wantPath:       "enabeld",
+			wantSuggestion: "enabled",
+		},
+		{
+			name: "6e_typo_in_list_of_map_of_object",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some om in rc.change.after.obj_maps
+	om["primary"].enabeld == true
+	v := {"rule_id": "E6E", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       8,
+			wantPath:       "enabeld",
+			wantSuggestion: "enabled",
+		},
+		{
+			name: "6f_typo_in_map_nested_block_keyed",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.map_block["primary"].enabeld == true
+	v := {"rule_id": "E6F-KEY", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       7,
+			wantPath:       "enabeld",
+			wantSuggestion: "enabled",
+		},
+		{
+			name: "6f_typo_in_map_nested_block_wildcard",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	rc.change.after.map_block[_].enabeld == true
+	v := {"rule_id": "E6F-WILD", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       7,
+			wantPath:       "enabeld",
+			wantSuggestion: "enabled",
+		},
+		{
+			name: "6g_typo_in_nested_attr_map",
+			policy: `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	some item in rc.change.after.nested_map_attr
+	item.enabeld == true
+	v := {"rule_id": "E6G", "severity": "HIGH", "message": "bad", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`,
+			wantLine:       8,
+			wantPath:       "enabeld",
+			wantSuggestion: "enabled",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+				Path:    tc.name + ".rego",
+				Content: []byte(tc.policy),
+			}, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+			}
+			if res.Valid {
+				t.Fatalf("expected Valid=false for %s, got Valid=true", tc.name)
+			}
+			var matched bool
+			for _, d := range res.Diagnostics {
+				if d.Severity == "ERROR" && d.ResourceType == "example_complex" && d.InvalidPath == tc.wantPath {
+					matched = true
+					if d.Line != tc.wantLine {
+						t.Errorf("expected Line == %d, got %d (diag: %+v)", tc.wantLine, d.Line, d)
+					}
+					if tc.wantSuggestion != "" && !strings.Contains(d.Message, tc.wantSuggestion) {
+						t.Errorf("expected diagnostic message to suggest %q, got %q", tc.wantSuggestion, d.Message)
+					}
+				}
+			}
+			if !matched {
+				t.Errorf("expected ERROR diagnostic for InvalidPath=%q, got: %+v", tc.wantPath, res.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestVerifyPolicy_RemediationPath_TypedObjectsMapsAndMapBlocks(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := loadComplexProbeSchemas(t)
+	v := verifier.NewVerifier()
+
+	validRem := `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	v := {
+		"rule_id": "REM-OK-1",
+		"severity": "HIGH",
+		"message": "valid typed object leaf",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["config", "enabled"],
+			"suggested_value": true,
+			"description": "enable config",
+		},
+	}
+}
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	v := {
+		"rule_id": "REM-OK-2",
+		"severity": "HIGH",
+		"message": "valid map(object) leaf",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["targets", "primary", "port"],
+			"suggested_value": 443,
+			"description": "set port",
+		},
+	}
+}
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	v := {
+		"rule_id": "REM-OK-3",
+		"severity": "HIGH",
+		"message": "valid map-nested block leaf attribute",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["map_block", "primary", "enabled"],
+			"suggested_value": true,
+			"description": "enable map block",
+		},
+	}
+}
+`
+	res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "rem_valid.rego", Content: []byte(validRem)}, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Errorf("expected Valid=true for valid remediation paths, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+	}
+
+	invalidRem := `package tfsim
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	v := {
+		"rule_id": "REM-BAD-BLOCK",
+		"severity": "HIGH",
+		"message": "map_block leaf must be rejected",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["map_block"],
+			"suggested_value": true,
+			"description": "bad block target",
+		},
+	}
+}
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	v := {
+		"rule_id": "REM-BAD-BLOCK-KEY",
+		"severity": "HIGH",
+		"message": "map_block key leaf must be rejected",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["map_block", "primary"],
+			"suggested_value": true,
+			"description": "bad block key target",
+		},
+	}
+}
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "example_complex"
+	v := {
+		"rule_id": "REM-BAD-OBJ-TYPO",
+		"severity": "HIGH",
+		"message": "typed object typo must be rejected",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["config", "enabeld"],
+			"suggested_value": true,
+			"description": "typo",
+		},
+	}
+}
+`
+	res, err = v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "rem_invalid.rego", Content: []byte(invalidRem)}, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid=false for invalid remediation paths")
+	}
+	if len(res.Diagnostics) != 3 {
+		t.Fatalf("expected 3 diagnostics, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+	}
+	var foundBlock, foundBlockKey, foundObjTypo bool
+	for _, d := range res.Diagnostics {
+		switch d.InvalidPath {
+		case "map_block":
+			if strings.Contains(d.Message, "is a nested block") {
+				foundBlock = true
+			}
+		case "primary":
+			if strings.Contains(d.Message, "is a nested block") {
+				foundBlockKey = true
+			}
+		case "enabeld":
+			if strings.Contains(d.Message, "enabled") {
+				foundObjTypo = true
+			}
+		}
+	}
+	if !foundBlock || !foundBlockKey || !foundObjTypo {
+		t.Errorf("missing expected remediation diagnostics (block=%v blockKey=%v objTypo=%v): %+v", foundBlock, foundBlockKey, foundObjTypo, res.Diagnostics)
+	}
+}
+
+func TestVerifyPolicy_RootIterationShortSuggestionAndNegatedBinding(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := model.ProviderSchemaMap{
+		"example_short": {
+			ResourceType: "example_short",
+			Attributes: map[string]model.AttributeDef{
+				"bc": {Name: "bc", Type: "string"},
+			},
+		},
+	}
+	v := verifier.NewVerifier()
+
+	t.Run("iterating rc.change.after does not bind element to root resource schema", func(t *testing.T) {
+		t.Parallel()
+		policy := `package tfsim
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "example_short"
+	some val in rc.change.after
+	val.nested_dynamic_key == true
+	msg := {"rule_id": "R1", "severity": "HIGH", "message": "x", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "root_iter.rego", Content: []byte(policy)}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Valid || len(res.Diagnostics) != 0 {
+			t.Fatalf("expected Valid=true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+	})
+
+	t.Run("short unrelated attribute does not suggest distant candidate", func(t *testing.T) {
+		t.Parallel()
+		policy := `package tfsim
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "example_short"
+	rc.change.after.a == "x"
+	msg := {"rule_id": "R2", "severity": "HIGH", "message": "x", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "short_suggest.rego", Content: []byte(policy)}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Valid || len(res.Diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic for 'a', got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+		if strings.Contains(res.Diagnostics[0].Message, "did you mean") {
+			t.Errorf("expected no suggestion for short unrelated name 'a' vs 'bc', got %q", res.Diagnostics[0].Message)
+		}
+	})
+
+	t.Run("negated equality does not bind variable", func(t *testing.T) {
+		t.Parallel()
+		policy := `package tfsim
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "example_short"
+	other := {"custom_field": true}
+	not other == rc.change.after
+	other.custom_field == true
+	msg := {"rule_id": "R3", "severity": "HIGH", "message": "x", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "neg_bind.rego", Content: []byte(policy)}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Valid || len(res.Diagnostics) != 0 {
+			t.Fatalf("expected Valid=true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+	})
+}
