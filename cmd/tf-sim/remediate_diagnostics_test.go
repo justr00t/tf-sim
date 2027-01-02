@@ -172,8 +172,13 @@ resource "google_kms_crypto_key" "bad" {
 }
 
 resource "google_compute_firewall" "bad" {
-  name    = "bad-firewall"
-  network = "default"
+  name          = "bad-firewall"
+  network       = "default"
+  source_ranges = ["0.0.0.0/0"]
+  allow {
+    protocol = "tcp"
+    ports    = ["22", "3389"]
+  }
   log_config {
     metadata = "EXCLUDE_ALL_METADATA"
   }
@@ -430,7 +435,9 @@ resource "google_compute_firewall" "bad" {
 				"change": map[string]any{
 					"actions": []string{"create"},
 					"after": map[string]any{
-						"log_config": []any{map[string]any{"metadata": "EXCLUDE_ALL_METADATA"}},
+						"source_ranges": []any{"0.0.0.0/0"},
+						"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"22", "3389"}}},
+						"log_config":    []any{map[string]any{"metadata": "EXCLUDE_ALL_METADATA"}},
 					},
 				},
 			},
@@ -481,7 +488,12 @@ resource "google_compute_firewall" "bad" {
 	}
 
 	// Verify 26 auto-patchable rules (12 AWS + 8 Azure + 6 GCP) were patched.
-	advisoryRules := map[string]bool{"gcp-sql-ssl": true, "gcp-sql-backup": true}
+	advisoryRules := map[string]bool{
+		"gcp-sql-ssl":      true,
+		"gcp-sql-backup":   true,
+		"gcp-firewall-ssh": true,
+		"gcp-firewall-rdp": true,
+	}
 	var expected26 []string
 	expected26 = append(expected26, allAWSRuleIDs...)
 	expected26 = append(expected26, allAzureRuleIDs...)
@@ -506,6 +518,12 @@ resource "google_compute_firewall" "bad" {
 	}
 	if d, ok := skippedByRuleAndAddr["gcp-sql-backup|google_sql_database_instance.advisory_sql"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
 		t.Errorf("expected missing_remediation_metadata for gcp-sql-backup, got %+v", d)
+	}
+	if d, ok := skippedByRuleAndAddr["gcp-firewall-ssh|module.gcp_app.module.shared_gcp.google_compute_firewall.bad"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+		t.Errorf("expected missing_remediation_metadata for gcp-firewall-ssh, got %+v", d)
+	}
+	if d, ok := skippedByRuleAndAddr["gcp-firewall-rdp|module.gcp_app.module.shared_gcp.google_compute_firewall.bad"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+		t.Errorf("expected missing_remediation_metadata for gcp-firewall-rdp, got %+v", d)
 	}
 	if d, ok := skippedByRuleAndAddr["aws-ebs-encrypt|module.ext_s3.aws_ebs_volume.ext_vol"]; !ok || d.Reason != model.SkipReasonExternalModuleSource {
 		t.Errorf("expected external_module_source for module.ext_s3, got %+v", d)

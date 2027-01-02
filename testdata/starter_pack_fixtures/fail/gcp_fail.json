@@ -180,6 +180,15 @@
         "after": {
           "name": "bad-firewall",
           "network": "default",
+          "direction": "INGRESS",
+          "disabled": false,
+          "source_ranges": ["0.0.0.0/0"],
+          "allow": [
+            {
+              "protocol": "tcp",
+              "ports": ["22", "3389"]
+            }
+          ],
           "log_config": [
             {
               "metadata": "EXCLUDE_ALL_METADATA"
@@ -200,7 +209,13 @@
         "before": null,
         "after": {
           "name": "missing-firewall",
-          "network": "default"
+          "network": "default",
+          "source_ranges": ["::/0"],
+          "allow": [
+            {
+              "protocol": "tcp"
+            }
+          ]
         },
         "after_unknown": {}
       }

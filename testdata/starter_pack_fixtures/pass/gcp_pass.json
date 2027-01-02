@@ -109,6 +109,15 @@
         "after": {
           "name": "compliant-firewall",
           "network": "default",
+          "direction": "INGRESS",
+          "disabled": false,
+          "source_ranges": ["35.235.240.0/20"],
+          "allow": [
+            {
+              "protocol": "tcp",
+              "ports": ["22", "3389"]
+            }
+          ],
           "log_config": [
             {
               "metadata": "INCLUDE_ALL_METADATA"
@@ -116,6 +125,157 @@
           ]
         },
         "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_compute_firewall.compliant_disabled",
+      "mode": "managed",
+      "type": "google_compute_firewall",
+      "name": "compliant_disabled",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "disabled-firewall",
+          "network": "default",
+          "direction": "INGRESS",
+          "disabled": true,
+          "source_ranges": ["0.0.0.0/0"],
+          "allow": [
+            {
+              "protocol": "tcp",
+              "ports": ["22", "3389"]
+            }
+          ],
+          "log_config": [
+            {
+              "metadata": "INCLUDE_ALL_METADATA"
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_compute_firewall.compliant_egress",
+      "mode": "managed",
+      "type": "google_compute_firewall",
+      "name": "compliant_egress",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "egress-firewall",
+          "network": "default",
+          "direction": "EGRESS",
+          "source_ranges": ["0.0.0.0/0"],
+          "allow": [
+            {
+              "protocol": "all"
+            }
+          ],
+          "log_config": [
+            {
+              "metadata": "INCLUDE_ALL_METADATA"
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_compute_firewall.compliant_web_and_udp",
+      "mode": "managed",
+      "type": "google_compute_firewall",
+      "name": "compliant_web_and_udp",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "web-and-udp-firewall",
+          "network": "default",
+          "direction": "INGRESS",
+          "source_ranges": ["0.0.0.0/0", "::/0"],
+          "allow": [
+            {
+              "protocol": "tcp",
+              "ports": ["80", "443", "8000-8080"]
+            },
+            {
+              "protocol": "udp",
+              "ports": ["22", "3389"]
+            }
+          ],
+          "log_config": [
+            {
+              "metadata": "INCLUDE_ALL_METADATA"
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_compute_firewall.compliant_after_unknown",
+      "mode": "managed",
+      "type": "google_compute_firewall",
+      "name": "compliant_after_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-firewall",
+          "network": "default",
+          "log_config": [
+            {
+              "metadata": "INCLUDE_ALL_METADATA"
+            }
+          ]
+        },
+        "after_unknown": {
+          "source_ranges": true,
+          "allow": true,
+          "direction": true,
+          "disabled": true
+        }
+      }
+    },
+    {
+      "address": "google_compute_firewall.compliant_unknown_allow_ports",
+      "mode": "managed",
+      "type": "google_compute_firewall",
+      "name": "compliant_unknown_allow_ports",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-allow-ports-firewall",
+          "network": "default",
+          "source_ranges": ["0.0.0.0/0"],
+          "allow": [
+            {
+              "protocol": "tcp",
+              "ports": null
+            }
+          ],
+          "log_config": [
+            {
+              "metadata": "INCLUDE_ALL_METADATA"
+            }
+          ]
+        },
+        "after_unknown": {
+          "allow": [
+            {
+              "ports": true
+            }
+          ]
+        }
       }
     },
     {
@@ -230,6 +390,13 @@
         "actions": ["delete"],
         "before": {
           "name": "legacy-fw",
+          "source_ranges": ["0.0.0.0/0"],
+          "allow": [
+            {
+              "protocol": "tcp",
+              "ports": ["22", "3389"]
+            }
+          ],
           "log_config": [
             {
               "metadata": "EXCLUDE_ALL_METADATA"
@@ -238,6 +405,13 @@
         },
         "after": {
           "name": "legacy-fw",
+          "source_ranges": ["0.0.0.0/0"],
+          "allow": [
+            {
+              "protocol": "tcp",
+              "ports": ["22", "3389"]
+            }
+          ],
           "log_config": [
             {
               "metadata": "EXCLUDE_ALL_METADATA"

@@ -62,8 +62,8 @@ func TestListPacks_MetadataAndDeterministicOrder(t *testing.T) {
 	}{
 		"aws":   {files: 5, rules: 12},
 		"azure": {files: 3, rules: 8},
-		"gcp":   {files: 5, rules: 8},
-		"all":   {files: 13, rules: 28},
+		"gcp":   {files: 5, rules: 10},
+		"all":   {files: 13, rules: 30},
 	}
 
 	if len(packs) != len(wantNames) {
@@ -490,8 +490,8 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPackRules(nil) unexpected error: %v", err)
 	}
-	if len(allRules) != 28 {
-		t.Fatalf("expected 28 total bundled rules, got %d", len(allRules))
+	if len(allRules) != 30 {
+		t.Fatalf("expected 30 total bundled rules, got %d", len(allRules))
 	}
 
 	// Verify deterministic sorting by Pack ASC, RuleID ASC and non-empty extracted metadata.
@@ -531,6 +531,22 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 		t.Errorf("unexpected description for gcp-sql-ssl: %q", gcpSQL.Description)
 	}
 
+	gcpSSH := byID["gcp-firewall-ssh"]
+	if gcpSSH.Pack != "gcp" || gcpSSH.Severity != "HIGH" || gcpSSH.ResourceType != "google_compute_firewall" {
+		t.Errorf("unexpected metadata for gcp-firewall-ssh: %+v", gcpSSH)
+	}
+	if !strings.Contains(gcpSSH.Description, "35.235.240.0/20") {
+		t.Errorf("unexpected description for gcp-firewall-ssh: %q", gcpSSH.Description)
+	}
+
+	gcpRDP := byID["gcp-firewall-rdp"]
+	if gcpRDP.Pack != "gcp" || gcpRDP.Severity != "HIGH" || gcpRDP.ResourceType != "google_compute_firewall" {
+		t.Errorf("unexpected metadata for gcp-firewall-rdp: %+v", gcpRDP)
+	}
+	if !strings.Contains(gcpRDP.Description, "35.235.240.0/20") {
+		t.Errorf("unexpected description for gcp-firewall-rdp: %q", gcpRDP.Description)
+	}
+
 	// Filter by single and multiple packs.
 	for _, tc := range []struct {
 		name      string
@@ -539,9 +555,9 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 	}{
 		{name: "AWS", packs: []string{"aws"}, wantCount: 12},
 		{name: "Azure", packs: []string{"azure"}, wantCount: 8},
-		{name: "GCP", packs: []string{"gcp"}, wantCount: 8},
-		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 20},
-		{name: "All", packs: []string{"all"}, wantCount: 28},
+		{name: "GCP", packs: []string{"gcp"}, wantCount: 10},
+		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 22},
+		{name: "All", packs: []string{"all"}, wantCount: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

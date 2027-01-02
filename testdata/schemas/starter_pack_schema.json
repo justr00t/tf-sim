@@ -980,6 +980,24 @@
               }
             },
             "block_types": {
+              "allow": {
+                "nesting_mode": "set",
+                "block": {
+                  "attributes": {
+                    "protocol": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "ports": {
+                      "type": [
+                        "list",
+                        "string"
+                      ],
+                      "optional": true
+                    }
+                  }
+                }
+              },
               "log_config": {
                 "nesting_mode": "list",
                 "max_items": 1,
