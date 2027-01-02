@@ -39,6 +39,7 @@ var (
 		"azure-kv-softdel",
 		"azure-kv-purge",
 		"azure-kv-rbac",
+		"azure-aks-rbac",
 	}
 	allGCPRuleIDs = []string{
 		"gcp-storage-ubla",
@@ -65,7 +66,7 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			t.Errorf("expected empty stderr, got: %s", stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "28"} {
+		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "9", "8", "29"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
 			}
@@ -110,9 +111,9 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			rules int
 		}{
 			{"aws", 5, 12},
-			{"azure", 3, 8},
+			{"azure", 4, 9},
 			{"gcp", 5, 8},
-			{"all", 13, 28},
+			{"all", 14, 29},
 		}
 		for i, w := range wantOrder {
 			if packs[i].Name != w.name {
@@ -374,12 +375,12 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 		})
 	}
 
-	// Confirm every single one of the 28 Rule IDs was detected under `--pack all`.
-	all28 := make([]string, 0, 28)
-	all28 = append(all28, allAWSRuleIDs...)
-	all28 = append(all28, allAzureRuleIDs...)
-	all28 = append(all28, allGCPRuleIDs...)
-	for _, ruleID := range all28 {
+	// Confirm every single one of the 29 Rule IDs was detected under `--pack all`.
+	all29 := make([]string, 0, 29)
+	all29 = append(all29, allAWSRuleIDs...)
+	all29 = append(all29, allAzureRuleIDs...)
+	all29 = append(all29, allGCPRuleIDs...)
+	for _, ruleID := range all29 {
 		if !seenAcrossAllPack[ruleID] {
 			t.Errorf("--pack all failed to detect rule %q across starter pack fail fixtures", ruleID)
 		}
@@ -484,11 +485,11 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("failed to unmarshal BlastRadiusReport JSON: %v\nOutput: %s", err, stdout.String())
 		}
-		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 56 {
+		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 58 {
 			t.Errorf("unexpected summary counts: repos=%d blocked=%d violations=%d",
 				rep.TotalReposAnalyzed, rep.BlockedPlansCount, rep.TotalViolations)
 		}
-		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 16} {
+		for prov, want := range map[string]int{"aws": 24, "azurerm": 18, "google": 16} {
 			if rep.BreakdownByProvider[prov] != want {
 				t.Errorf("BreakdownByProvider[%q] = %d, want %d", prov, rep.BreakdownByProvider[prov], want)
 			}
@@ -500,8 +501,8 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 				seen[v.RuleID] = true
 			}
 		}
-		all28 := append(append(append([]string{}, allAWSRuleIDs...), allAzureRuleIDs...), allGCPRuleIDs...)
-		for _, r := range all28 {
+		all29 := append(append(append([]string{}, allAWSRuleIDs...), allAzureRuleIDs...), allGCPRuleIDs...)
+		for _, r := range all29 {
 			if !seen[r] {
 				t.Errorf("backtest report missing rule %q", r)
 			}
@@ -566,10 +567,10 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 			},
 		},
 		{
-			name:           "Azure_All8PatchableRules",
+			name:           "Azure_All9PatchableRules",
 			cloud:          "azure",
 			planFile:       filepath.Join(failDir, "azure_fail.json"),
-			wantPatchCount: 16, // 8 rules x (explicit_bad + missing_attrs)
+			wantPatchCount: 18, // 9 rules x (explicit_bad + missing_attrs)
 			wantPatchedSubstrs: []string{
 				"https_traffic_only_enabled = true",
 				`min_tls_version            = "TLS1_2"`,
@@ -579,6 +580,7 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 				"soft_delete_retention_days = 90",
 				"purge_protection_enabled   = true",
 				"enable_rbac_authorization  = true",
+				"role_based_access_control_enabled = true",
 			},
 			wantPreserved: []string{
 				"# Starter Policy Pack - Azure Non-Compliant Infrastructure Fixture",
@@ -861,8 +863,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v\nOutput:\n%s", err, stdout.String())
 		}
-		if len(rules) != 28 {
-			t.Fatalf("expected 28 rules, got %d", len(rules))
+		if len(rules) != 29 {
+			t.Fatalf("expected 29 rules, got %d", len(rules))
 		}
 		for i, r := range rules {
 			if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {

@@ -51,7 +51,7 @@ var bundledCloudPacks = []packSpec{
 	{
 		name:        "azure",
 		provider:    "azurerm",
-		description: "AzureRM v4 security guardrails (Storage, SQL, PostgreSQL, Key Vault)",
+		description: "AzureRM v4 security guardrails (Storage, SQL, PostgreSQL, Key Vault, AKS)",
 	},
 	{
 		name:        "gcp",

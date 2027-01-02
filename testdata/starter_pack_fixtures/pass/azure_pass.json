@@ -149,6 +149,70 @@
         "after": null,
         "after_unknown": {}
       }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.compliant",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "compliant",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-aks-01",
+          "role_based_access_control_enabled": true
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.after_unknown_attr",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "after_unknown_attr",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "unknown-attr-aks-01"
+        },
+        "after_unknown": {
+          "role_based_access_control_enabled": true
+        }
+      }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.after_unknown_root",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "after_unknown_root",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "unknown-root-aks-01"
+        },
+        "after_unknown": true
+      }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.deleted_noncompliant",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "deleted_noncompliant",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "legacy-aks-01",
+          "role_based_access_control_enabled": false
+        },
+        "after": null,
+        "after_unknown": {}
+      }
     }
   ],
   "configuration": {

@@ -143,6 +143,11 @@ resource "azurerm_key_vault" "bad" {
   purge_protection_enabled   = false
   enable_rbac_authorization  = false
 }
+
+resource "azurerm_kubernetes_cluster" "bad" {
+  name                              = "bad-aks-01"
+  role_based_access_control_enabled = false
+}
 `
 	gcpAppTF := `module "shared_gcp" {
   source = "../shared_gcp"
@@ -372,6 +377,18 @@ resource "google_compute_firewall" "bad" {
 				},
 			},
 			{
+				"address": "module.azure_sec.azurerm_kubernetes_cluster.bad",
+				"mode":    "managed",
+				"type":    "azurerm_kubernetes_cluster",
+				"name":    "bad",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"role_based_access_control_enabled": false,
+					},
+				},
+			},
+			{
 				"address": "google_sql_database_instance.advisory_sql",
 				"mode":    "managed",
 				"type":    "google_sql_database_instance",
@@ -469,7 +486,7 @@ resource "google_compute_firewall" "bad" {
 		t.Errorf("summary invariant failed: %+v", rep.Summary)
 	}
 
-	// Verify all 26 auto-patchable starter rules produced patches and valid HCL.
+	// Verify all 27 auto-patchable starter rules produced patches and valid HCL.
 	patchedRules := map[string]bool{}
 	for i, p := range rep.Patches {
 		if p.RuleID != "" {
@@ -480,17 +497,17 @@ resource "google_compute_firewall" "bad" {
 		}
 	}
 
-	// Verify 26 auto-patchable rules (12 AWS + 8 Azure + 6 GCP) were patched.
+	// Verify 27 auto-patchable rules (12 AWS + 9 Azure + 6 GCP) were patched.
 	advisoryRules := map[string]bool{"gcp-sql-ssl": true, "gcp-sql-backup": true}
-	var expected26 []string
-	expected26 = append(expected26, allAWSRuleIDs...)
-	expected26 = append(expected26, allAzureRuleIDs...)
+	var expected27 []string
+	expected27 = append(expected27, allAWSRuleIDs...)
+	expected27 = append(expected27, allAzureRuleIDs...)
 	for _, r := range allGCPRuleIDs {
 		if !advisoryRules[r] {
-			expected26 = append(expected26, r)
+			expected27 = append(expected27, r)
 		}
 	}
-	for _, r := range expected26 {
+	for _, r := range expected27 {
 		if !patchedRules[r] {
 			t.Errorf("expected auto-patchable starter rule %q to produce a patch", r)
 		}

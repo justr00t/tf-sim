@@ -645,6 +645,68 @@
               }
             }
           }
+        },
+        "azurerm_kubernetes_cluster": {
+          "version": 2,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "resource_group_name": {
+                "type": "string",
+                "required": true
+              },
+              "location": {
+                "type": "string",
+                "required": true
+              },
+              "dns_prefix": {
+                "type": "string",
+                "optional": true
+              },
+              "role_based_access_control_enabled": {
+                "type": "bool",
+                "optional": true
+              },
+              "tags": {
+                "type": [
+                  "map",
+                  "string"
+                ],
+                "optional": true
+              }
+            },
+            "block_types": {
+              "default_node_pool": {
+                "nesting_mode": "list",
+                "min_items": 1,
+                "max_items": 1,
+                "block": {
+                  "attributes": {
+                    "name": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "vm_size": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "node_count": {
+                      "type": "number",
+                      "optional": true,
+                      "computed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
