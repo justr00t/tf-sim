@@ -1129,6 +1129,9 @@ func extractArraySegments(arr *ast.Array, localTerms map[string]*ast.Term, fallb
 
 // extractVarAlias discovers variable-to-variable assignments and equalities (e.g. r := rc, r = rc, r == rc).
 func extractVarAlias(expr *ast.Expr) (string, string) {
+	if expr == nil || expr.Negated {
+		return "", ""
+	}
 	terms, isTerms := expr.Terms.([]*ast.Term)
 	if !isTerms || len(terms) != 3 {
 		return "", ""
@@ -1139,7 +1142,7 @@ func extractVarAlias(expr *ast.Expr) (string, string) {
 	}
 	v1, ok1 := terms[1].Value.(ast.Var)
 	v2, ok2 := terms[2].Value.(ast.Var)
-	if ok1 && ok2 {
+	if ok1 && ok2 && !v1.IsWildcard() && !v2.IsWildcard() {
 		return string(v1), string(v2)
 	}
 	return "", ""
@@ -1200,19 +1203,25 @@ func propagateLocalVarAliases(body ast.Body, localVarTypes map[string]string) {
 
 // extractBinding discovers variable assignments from some ... in ... or := / =.
 func extractBinding(expr *ast.Expr) (string, ast.Ref) {
+	if expr == nil || expr.Negated {
+		return "", nil
+	}
 	if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
 		for _, sym := range someDecl.Symbols {
+			if sym == nil || sym.Value == nil {
+				continue
+			}
 			if call, isCall := sym.Value.(ast.Call); isCall {
 				if len(call) >= 3 {
 					fn := call[0].String()
 					if fn == "internal.member_2" {
-						if v, isVar := call[1].Value.(ast.Var); isVar {
+						if v, isVar := call[1].Value.(ast.Var); isVar && !v.IsWildcard() {
 							if ref, isRef := call[2].Value.(ast.Ref); isRef {
 								return string(v), ref
 							}
 						}
 					} else if fn == "internal.member_3" && len(call) >= 4 {
-						if v, isVar := call[2].Value.(ast.Var); isVar {
+						if v, isVar := call[2].Value.(ast.Var); isVar && !v.IsWildcard() {
 							if ref, isRef := call[3].Value.(ast.Ref); isRef {
 								return string(v), ref
 							}
@@ -1224,11 +1233,11 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	} else if terms, isTerms := expr.Terms.([]*ast.Term); isTerms && len(terms) == 3 {
 		op := expr.Operator().String()
 		if op == "assign" || op == "equal" || op == "eq" || op == "=" {
-			if v, isVar := terms[1].Value.(ast.Var); isVar {
+			if v, isVar := terms[1].Value.(ast.Var); isVar && !v.IsWildcard() {
 				if ref, isRef := terms[2].Value.(ast.Ref); isRef {
 					return string(v), ref
 				}
-			} else if v, isVar := terms[2].Value.(ast.Var); isVar {
+			} else if v, isVar := terms[2].Value.(ast.Var); isVar && !v.IsWildcard() {
 				if ref, isRef := terms[1].Value.(ast.Ref); isRef {
 					return string(v), ref
 				}

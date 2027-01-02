@@ -2552,3 +2552,51 @@ deny contains violation if {
 		}
 	}
 }
+
+func TestVerifyPolicy_NegatedAliasAndBindingSkipped(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "negated_alias.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_s3_bucket"
+	other := {"change": {"after": {"custom_field": true}}}
+	not other == rc
+	other.change.after.custom_field == true
+	sub := {"custom_sub": true}
+	not sub == rc.change.after
+	sub.custom_sub == true
+	msg := {
+		"rule_id": "AWS-NEG-ALIAS-001",
+		"severity": "HIGH",
+		"message": "negated equality must not alias or bind",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+	}
+}
