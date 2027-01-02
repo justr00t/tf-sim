@@ -320,3 +320,288 @@ func TestLoadProviderSchemas_MalformedJSON(t *testing.T) {
 		t.Fatal("expected error for malformed schema JSON, got nil")
 	}
 }
+
+func TestLoadProviderSchemasReader_DataSourceOnlyProviderAndNestedBlocks(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+	input := `{
+		"format_version": "1.0",
+		"provider_schemas": {
+			"registry.terraform.io/hashicorp/aws": {
+				"data_source_schemas": {
+					"aws_iam_policy_document": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"json": {
+									"type": "string",
+									"computed": true
+								},
+								"policy_id": {
+									"type": "string",
+									"optional": true
+								}
+							},
+							"block_types": {
+								"statement": {
+									"nesting_mode": "list",
+									"block": {
+										"attributes": {
+											"effect": {
+												"type": "string",
+												"optional": true
+											},
+											"actions": {
+												"type": ["set", "string"],
+												"optional": true
+											}
+										},
+										"block_types": {
+											"condition": {
+												"nesting_mode": "set",
+												"block": {
+													"attributes": {
+														"test": {
+															"type": "string",
+															"required": true
+														},
+														"variable": {
+															"type": "string",
+															"required": true
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					},
+					"aws_ami": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"most_recent": {
+									"type": "bool",
+									"optional": true
+								},
+								"owners": {
+									"type": ["list", "string"],
+									"required": true
+								}
+							},
+							"block_types": {
+								"filter": {
+									"nesting_mode": "set",
+									"block": {
+										"attributes": {
+											"name": {
+												"type": "string",
+												"required": true
+											},
+											"values": {
+												"type": ["set", "string"],
+												"required": true
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}`
+
+	schemas, err := p.LoadProviderSchemasReader(ctx, strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error loading data-source-only provider schema: %v", err)
+	}
+
+	if len(schemas) != 2 {
+		t.Fatalf("expected 2 data source schemas, got %d", len(schemas))
+	}
+
+	policyDoc, ok := schemas["aws_iam_policy_document"]
+	if !ok {
+		t.Fatal("expected 'aws_iam_policy_document' schema to be present")
+	}
+	jsonAttr, ok := policyDoc.Attributes["json"]
+	if !ok || jsonAttr.Type != "string" || !jsonAttr.Computed {
+		t.Errorf("unexpected 'json' attribute on aws_iam_policy_document: %+v (present=%v)", jsonAttr, ok)
+	}
+	stmtBlock, ok := policyDoc.NestedBlocks["statement"]
+	if !ok {
+		t.Fatal("expected 'statement' nested block in aws_iam_policy_document")
+	}
+	effectAttr, ok := stmtBlock.Attributes["effect"]
+	if !ok || effectAttr.Type != "string" || !effectAttr.Optional {
+		t.Errorf("unexpected 'effect' attribute in statement block: %+v (present=%v)", effectAttr, ok)
+	}
+	condBlock, ok := stmtBlock.NestedBlocks["condition"]
+	if !ok {
+		t.Fatal("expected 'condition' nested block under statement")
+	}
+	testAttr, ok := condBlock.Attributes["test"]
+	if !ok || testAttr.Type != "string" || !testAttr.Required {
+		t.Errorf("unexpected 'test' attribute in condition block: %+v (present=%v)", testAttr, ok)
+	}
+
+	amiSchema, ok := schemas["aws_ami"]
+	if !ok {
+		t.Fatal("expected 'aws_ami' schema to be present")
+	}
+	mostRecent, ok := amiSchema.Attributes["most_recent"]
+	if !ok || mostRecent.Type != "bool" {
+		t.Errorf("unexpected 'most_recent' attribute on aws_ami: %+v (present=%v)", mostRecent, ok)
+	}
+	filterBlock, ok := amiSchema.NestedBlocks["filter"]
+	if !ok {
+		t.Fatal("expected 'filter' nested block in aws_ami")
+	}
+	if _, ok := filterBlock.Attributes["name"]; !ok {
+		t.Error("expected 'name' attribute in filter nested block")
+	}
+}
+
+func TestLoadProviderSchemasReader_NilDataSourceSchemasAndBlocks(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+	input := `{
+		"format_version": "1.0",
+		"provider_schemas": {
+			"registry.terraform.io/hashicorp/null_provider": null,
+			"registry.terraform.io/hashicorp/nil_ds": {
+				"resource_schemas": {
+					"example_resource": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"id": {"type": "string", "computed": true}
+							}
+						}
+					}
+				},
+				"data_source_schemas": null
+			},
+			"registry.terraform.io/hashicorp/nil_entries": {
+				"data_source_schemas": {
+					"nil_schema_entry": null,
+					"nil_block_entry": {
+						"version": 0,
+						"block": null
+					},
+					"valid_ds": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"value": {"type": "string", "computed": true}
+							}
+						}
+					}
+				}
+			}
+		}
+	}`
+
+	schemas, err := p.LoadProviderSchemasReader(ctx, strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error loading schemas with nil data source entries: %v", err)
+	}
+
+	if len(schemas) != 2 {
+		t.Fatalf("expected 2 valid schemas, got %d: %+v", len(schemas), schemas)
+	}
+	if _, ok := schemas["example_resource"]; !ok {
+		t.Error("expected 'example_resource' to be loaded")
+	}
+	if _, ok := schemas["valid_ds"]; !ok {
+		t.Error("expected 'valid_ds' to be loaded")
+	}
+	if _, ok := schemas["nil_schema_entry"]; ok {
+		t.Error("expected 'nil_schema_entry' to be skipped")
+	}
+	if _, ok := schemas["nil_block_entry"]; ok {
+		t.Error("expected 'nil_block_entry' to be skipped")
+	}
+}
+
+func TestLoadProviderSchemasReader_ManagedResourceTakesPrecedenceOverDataSource(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+	input := `{
+		"format_version": "1.0",
+		"provider_schemas": {
+			"registry.terraform.io/hashicorp/aws_ds_only": {
+				"data_source_schemas": {
+					"aws_s3_bucket": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"data_source_only_attr": {"type": "string", "computed": true}
+							}
+						}
+					}
+				}
+			},
+			"registry.terraform.io/hashicorp/aws": {
+				"resource_schemas": {
+					"aws_s3_bucket": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"bucket": {"type": "string", "optional": true},
+								"force_destroy": {"type": "bool", "optional": true}
+							}
+						}
+					}
+				},
+				"data_source_schemas": {
+					"aws_s3_bucket": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"hosted_zone_id": {"type": "string", "computed": true}
+							}
+						}
+					},
+					"aws_ami": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"most_recent": {"type": "bool", "optional": true}
+							}
+						}
+					}
+				}
+			}
+		}
+	}`
+
+	// Run multiple iterations to verify determinism regardless of Go map iteration order.
+	for i := 0; i < 20; i++ {
+		schemas, err := p.LoadProviderSchemasReader(ctx, strings.NewReader(input))
+		if err != nil {
+			t.Fatalf("iteration %d: unexpected error: %v", i, err)
+		}
+
+		bucketSchema, ok := schemas["aws_s3_bucket"]
+		if !ok {
+			t.Fatalf("iteration %d: expected 'aws_s3_bucket' schema", i)
+		}
+		if _, ok := bucketSchema.Attributes["force_destroy"]; !ok {
+			t.Fatalf("iteration %d: expected managed resource attribute 'force_destroy' on aws_s3_bucket, got attrs: %+v", i, bucketSchema.Attributes)
+		}
+		if _, ok := bucketSchema.Attributes["hosted_zone_id"]; ok {
+			t.Fatalf("iteration %d: data source schema overwrote managed resource schema for aws_s3_bucket", i)
+		}
+		if _, ok := bucketSchema.Attributes["data_source_only_attr"]; ok {
+			t.Fatalf("iteration %d: cross-provider data source schema overwrote managed resource schema for aws_s3_bucket", i)
+		}
+		if _, ok := schemas["aws_ami"]; !ok {
+			t.Fatalf("iteration %d: expected non-colliding data source 'aws_ami' to be loaded", i)
+		}
+	}
+}

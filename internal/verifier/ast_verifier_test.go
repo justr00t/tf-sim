@@ -2217,6 +2217,189 @@ warn contains msg if {
 	}
 }
 
+func TestVerifyPolicyContents_DataSourceSchemas(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaJSON := `{
+		"format_version": "1.0",
+		"provider_schemas": {
+			"registry.terraform.io/hashicorp/aws": {
+				"data_source_schemas": {
+					"aws_iam_policy_document": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"json": {"type": "string", "computed": true},
+								"policy_id": {"type": "string", "optional": true}
+							},
+							"block_types": {
+								"statement": {
+									"nesting_mode": "list",
+									"block": {
+										"attributes": {
+											"effect": {"type": "string", "optional": true},
+											"actions": {"type": ["set", "string"], "optional": true},
+											"resources": {"type": ["set", "string"], "optional": true}
+										}
+									}
+								}
+							}
+						}
+					},
+					"aws_ami": {
+						"version": 0,
+						"block": {
+							"attributes": {
+								"most_recent": {"type": "bool", "optional": true},
+								"owners": {"type": ["list", "string"], "required": true},
+								"image_id": {"type": "string", "computed": true}
+							},
+							"block_types": {
+								"filter": {
+									"nesting_mode": "set",
+									"block": {
+										"attributes": {
+											"name": {"type": "string", "required": true},
+											"values": {"type": ["set", "string"], "required": true}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}`
+
+	schemas, err := p.LoadProviderSchemasReader(ctx, strings.NewReader(schemaJSON))
+	if err != nil {
+		t.Fatalf("LoadProviderSchemasReader failed: %v", err)
+	}
+
+	v := verifier.NewVerifier()
+
+	t.Run("ValidAwsIamPolicyDocument", func(t *testing.T) {
+		policy := model.PolicyContent{
+			Path: "iam_policy_doc.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_iam_policy_document"
+	some stmt in rc.change.after.statement
+	stmt.effect == "Allow"
+	"*" in stmt.actions
+	"*" in stmt.resources
+	violation := {
+		"rule_id": "AWS-IAM-DOC-001",
+		"severity": "HIGH",
+		"message": "IAM policy document grants wildcard actions on wildcard resources",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents failed: %v", err)
+		}
+		if !res.Valid {
+			t.Errorf("expected Valid == true for aws_iam_policy_document policy, got false with diagnostics: %+v", res.Diagnostics)
+		}
+		if len(res.Diagnostics) != 0 {
+			t.Errorf("expected 0 diagnostics, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+		}
+	})
+
+	t.Run("ValidAwsAmi", func(t *testing.T) {
+		policy := model.PolicyContent{
+			Path: "aws_ami_check.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_ami"
+	rc.change.after.most_recent == true
+	"amazon" in rc.change.after.owners
+	some f in rc.change.after.filter
+	f.name == "name"
+	violation := {
+		"rule_id": "AWS-AMI-001",
+		"severity": "MEDIUM",
+		"message": "AMI lookup must pin an approved owner and filter",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents failed: %v", err)
+		}
+		if !res.Valid {
+			t.Errorf("expected Valid == true for aws_ami policy, got false with diagnostics: %+v", res.Diagnostics)
+		}
+		if len(res.Diagnostics) != 0 {
+			t.Errorf("expected 0 diagnostics, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+		}
+	})
+
+	t.Run("InvalidAttributeOnDataSource", func(t *testing.T) {
+		policy := model.PolicyContent{
+			Path: "aws_ami_invalid_attr.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_ami"
+	rc.change.after.nonexistent_ami_attr == true
+	violation := {
+		"rule_id": "AWS-AMI-002",
+		"severity": "HIGH",
+		"message": "invalid attribute on aws_ami data source",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents failed: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for invalid attribute on aws_ami data source, got true")
+		}
+
+		var foundAttrErr bool
+		for _, diag := range res.Diagnostics {
+			if diag.ResourceType == "aws_ami" && diag.InvalidPath == "nonexistent_ami_attr" && diag.Severity == "ERROR" {
+				foundAttrErr = true
+			}
+		}
+		if !foundAttrErr {
+			t.Errorf("expected ERROR diagnostic for aws_ami.nonexistent_ami_attr, got: %+v", res.Diagnostics)
+		}
+	})
+}
+
 func TestVerifyPolicy_ObjectGetValidationAndBindings(t *testing.T) {
 	t.Parallel()
 
