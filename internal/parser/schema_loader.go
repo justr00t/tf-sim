@@ -53,6 +53,8 @@ func (p *Parser) LoadProviderSchemasReader(ctx context.Context, r io.Reader) (mo
 		return result, nil
 	}
 
+	// Pass 1: ingest managed resource schemas across all providers so they
+	// always take precedence over identically named data source schemas.
 	for _, provSchema := range ps.Schemas {
 		if provSchema == nil || provSchema.ResourceSchemas == nil {
 			continue
@@ -62,6 +64,23 @@ func (p *Parser) LoadProviderSchemasReader(ctx context.Context, r io.Reader) (mo
 				continue
 			}
 			result[resType] = convertBlockToResourceSchema(resType, resSchema.Block)
+		}
+	}
+
+	// Pass 2: ingest data source schemas when no managed resource schema
+	// with the same type name is already present.
+	for _, provSchema := range ps.Schemas {
+		if provSchema == nil || provSchema.DataSourceSchemas == nil {
+			continue
+		}
+		for dsType, dsSchema := range provSchema.DataSourceSchemas {
+			if dsSchema == nil || dsSchema.Block == nil {
+				continue
+			}
+			if _, exists := result[dsType]; exists {
+				continue
+			}
+			result[dsType] = convertBlockToResourceSchema(dsType, dsSchema.Block)
 		}
 	}
 
