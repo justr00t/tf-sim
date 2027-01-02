@@ -54,3 +54,67 @@ has_sql_backup_enabled(rc) if {
 	some b in s.backup_configuration
 	b.enabled == true
 }
+
+# Rule 25: Disallow public IPv4 addresses on Cloud SQL database instances.
+# Advisory-only (no remediation block): disabling public IPv4 via ipv4_enabled = false
+# requires provisioning settings.ip_configuration.private_network and VPC peering first,
+# so auto-patching ipv4_enabled alone can break connectivity or fail terraform apply.
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "google_sql_database_instance"
+	not is_delete(rc)
+	not is_sql_private_ip_only(rc)
+	not is_sql_public_ip_unknown(rc)
+	violation := {
+		"rule_id": "gcp-sql-public-ip",
+		"severity": "CRITICAL",
+		"message": sprintf("Cloud SQL instance %s must disable public IPv4 via settings.ip_configuration.ipv4_enabled = false", [rc.address]),
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+is_sql_private_ip_only(rc) if {
+	some s in rc.change.after.settings
+	some ip in s.ip_configuration
+	ip.ipv4_enabled == false
+}
+
+is_sql_public_ip_unknown(rc) if {
+	rc.change.after_unknown == true
+}
+
+is_sql_public_ip_unknown(rc) if {
+	rc.change.after_unknown.settings == true
+}
+
+is_sql_public_ip_unknown(rc) if {
+	some s in rc.change.after_unknown.settings
+	s.ip_configuration == true
+}
+
+is_sql_public_ip_unknown(rc) if {
+	some s in rc.change.after_unknown.settings
+	some ip in s.ip_configuration
+	ip.ipv4_enabled == true
+}
+
+is_sql_public_ip_unknown(rc) if {
+	rc.after_unknown == true
+}
+
+is_sql_public_ip_unknown(rc) if {
+	rc.after_unknown.settings == true
+}
+
+is_sql_public_ip_unknown(rc) if {
+	some s in rc.after_unknown.settings
+	s.ip_configuration == true
+}
+
+is_sql_public_ip_unknown(rc) if {
+	some s in rc.after_unknown.settings
+	some ip in s.ip_configuration
+	ip.ipv4_enabled == true
+}

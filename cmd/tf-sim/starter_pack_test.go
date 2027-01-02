@@ -45,6 +45,7 @@ var (
 		"gcp-storage-public",
 		"gcp-sql-ssl",
 		"gcp-sql-backup",
+		"gcp-sql-public-ip",
 		"gcp-compute-shielded",
 		"gcp-compute-ip-fwd",
 		"gcp-kms-rotation",
@@ -65,7 +66,7 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			t.Errorf("expected empty stderr, got: %s", stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "28"} {
+		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "9", "29"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
 			}
@@ -111,8 +112,8 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 		}{
 			{"aws", 5, 12},
 			{"azure", 3, 8},
-			{"gcp", 5, 8},
-			{"all", 13, 28},
+			{"gcp", 5, 9},
+			{"all", 13, 29},
 		}
 		for i, w := range wantOrder {
 			if packs[i].Name != w.name {
@@ -484,11 +485,11 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("failed to unmarshal BlastRadiusReport JSON: %v\nOutput: %s", err, stdout.String())
 		}
-		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 56 {
+		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 58 {
 			t.Errorf("unexpected summary counts: repos=%d blocked=%d violations=%d",
 				rep.TotalReposAnalyzed, rep.BlockedPlansCount, rep.TotalViolations)
 		}
-		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 16} {
+		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 18} {
 			if rep.BreakdownByProvider[prov] != want {
 				t.Errorf("BreakdownByProvider[%q] = %d, want %d", prov, rep.BreakdownByProvider[prov], want)
 			}
@@ -585,10 +586,10 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 			},
 		},
 		{
-			name:           "GCP_6PatchableRulesAnd2NonPatchableSkipped",
+			name:           "GCP_6PatchableRulesAnd3NonPatchableSkipped",
 			cloud:          "gcp",
 			planFile:       filepath.Join(failDir, "gcp_fail.json"),
-			wantPatchCount: 12, // 6 patchable rules x (explicit_bad + missing_attrs); 2 SQL rules cleanly skipped
+			wantPatchCount: 12, // 6 patchable rules x (explicit_bad + missing_attrs); 3 SQL rules cleanly skipped
 			wantPatchedSubstrs: []string{
 				"uniform_bucket_level_access = true",
 				`public_access_prevention    = "enforced"`,
@@ -599,7 +600,8 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 			},
 			wantPreserved: []string{
 				"# Starter Policy Pack - GCP Non-Compliant Infrastructure Fixture",
-				`ssl_mode = "ALLOW_UNENCRYPTED_AND_ENCRYPTED"`,
+				"ipv4_enabled = true",
+				`ssl_mode     = "ALLOW_UNENCRYPTED_AND_ENCRYPTED"`,
 				"enabled = false",
 			},
 		},
@@ -861,8 +863,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v\nOutput:\n%s", err, stdout.String())
 		}
-		if len(rules) != 28 {
-			t.Fatalf("expected 28 rules, got %d", len(rules))
+		if len(rules) != 29 {
+			t.Fatalf("expected 29 rules, got %d", len(rules))
 		}
 		for i, r := range rules {
 			if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {
