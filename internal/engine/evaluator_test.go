@@ -1114,6 +1114,178 @@ deny contains violation if {
 	}
 }
 
+func TestEvaluatePlan_WarnEntrypointAndFailOnWarn(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	policyContent := []byte(`package tfsim
+
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.name == "blocked_bucket"
+	v := {
+		"rule_id": "TEST-DENY-001",
+		"severity": "HIGH",
+		"message": "Blocking deny rule",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+warn contains w if {
+	some rc in input.resource_changes
+	rc.name == "warn_bucket"
+	w := {
+		"rule_id": "TEST-WARN-001",
+		"severity": "LOW",
+		"message": "Advisory warning rule",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+warn contains w if {
+	some rc in input.resource_changes
+	rc.name == "warn_no_sev"
+	w := {
+		"rule_id": "TEST-WARN-002",
+		"message": "Advisory warning without explicit severity",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`)
+	policies := []model.PolicyContent{{Path: "mixed.rego", Content: policyContent}}
+
+	makeBucket := func(name string) model.ResourceChange {
+		return model.ResourceChange{
+			Address:      "aws_s3_bucket." + name,
+			Type:         "aws_s3_bucket",
+			Name:         name,
+			ProviderName: "registry.terraform.io/hashicorp/aws",
+			Actions:      []string{"create"},
+			After:        map[string]any{"bucket": name},
+		}
+	}
+
+	warnOnlySnap := &model.PlanSnapshot{
+		SnapshotID:      "snap-warn-only",
+		RepoName:        "platform-aws",
+		TerraformVer:    "1.9.0",
+		ResourceChanges: []model.ResourceChange{makeBucket("warn_bucket"), makeBucket("warn_no_sev")},
+	}
+
+	// 1. Default evaluator passes on warnings and populates Warnings separately from Violations.
+	evDefault := engine.NewEvaluator()
+	resDefault, err := evDefault.EvaluatePlanContents(ctx, policies, warnOnlySnap)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents(default) failed: %v", err)
+	}
+	if !resDefault.Passed {
+		t.Errorf("expected Passed=true when only warnings fire by default, got false")
+	}
+	if resDefault.FailOnWarn {
+		t.Errorf("expected FailOnWarn=false by default, got true")
+	}
+	if len(resDefault.Violations) != 0 {
+		t.Errorf("expected 0 violations, got %d", len(resDefault.Violations))
+	}
+	if len(resDefault.Warnings) != 2 {
+		t.Fatalf("expected 2 warnings, got %d: %+v", len(resDefault.Warnings), resDefault.Warnings)
+	}
+	if resDefault.Warnings[1].Severity != "WARNING" {
+		t.Errorf("expected default severity 'WARNING' when omitted on warn rule, got %q", resDefault.Warnings[1].Severity)
+	}
+
+	// 2. WithFailOnWarn(true) fails when unwaived warnings fire.
+	evFailWarn := engine.NewEvaluator(engine.WithFailOnWarn(true))
+	resFailWarn, err := evFailWarn.EvaluatePlanContents(ctx, policies, warnOnlySnap)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents(failOnWarn) failed: %v", err)
+	}
+	if resFailWarn.Passed {
+		t.Errorf("expected Passed=false with WithFailOnWarn(true), got true")
+	}
+	if !resFailWarn.FailOnWarn {
+		t.Errorf("expected FailOnWarn=true, got false")
+	}
+
+	// 3. Active waivers suppress warnings and allow WithFailOnWarn(true) to pass.
+	excYAML := `
+exceptions:
+  - rule_id: "TEST-WARN-001"
+    resource_address: "aws_s3_bucket.warn_*"
+    reason: "Known advisory migration"
+    expires: "2027-06-01"
+  - rule_id: "TEST-WARN-002"
+    resource_address: "aws_s3_bucket.warn_*"
+    reason: "Known advisory migration"
+    expires: "2027-06-01"
+`
+	excSet, err := policy.ParseExceptionsBytes([]byte(excYAML), "waivers.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptions failed: %v", err)
+	}
+	evWaived := engine.NewEvaluator(
+		engine.WithFailOnWarn(true),
+		engine.WithExceptions(excSet),
+		engine.WithNowFunc(func() time.Time { return time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) }),
+	)
+	resWaived, err := evWaived.EvaluatePlanContents(ctx, policies, warnOnlySnap)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents(waived) failed: %v", err)
+	}
+	if !resWaived.Passed {
+		t.Errorf("expected Passed=true when all warnings are actively waived under --fail-on-warn, got false")
+	}
+	if len(resWaived.Warnings) != 0 || len(resWaived.WaivedWarnings) != 2 {
+		t.Errorf("expected 0 unwaived warnings and 2 waived warnings, got %d / %d", len(resWaived.Warnings), len(resWaived.WaivedWarnings))
+	}
+
+	// 4. Expired waiver keeps warning active and fails under WithFailOnWarn(true).
+	evExpired := engine.NewEvaluator(
+		engine.WithFailOnWarn(true),
+		engine.WithExceptions(excSet),
+		engine.WithNowFunc(func() time.Time { return time.Date(2027, 7, 1, 0, 0, 0, 0, time.UTC) }),
+	)
+	resExpired, err := evExpired.EvaluatePlanContents(ctx, policies, warnOnlySnap)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents(expired) failed: %v", err)
+	}
+	if resExpired.Passed {
+		t.Errorf("expected Passed=false when warning waiver is expired under --fail-on-warn, got true")
+	}
+	if len(resExpired.Warnings) != 2 || resExpired.Warnings[0].Waiver == nil || resExpired.Warnings[0].Waiver.Status != model.WaiverStatusExpired {
+		t.Errorf("expected expired waiver annotation on warnings, got %+v", resExpired.Warnings)
+	}
+
+	// 5. Mixed deny + warn populates both Violations and Warnings cleanly.
+	mixedSnap := &model.PlanSnapshot{
+		SnapshotID:      "snap-mixed",
+		RepoName:        "platform-aws",
+		TerraformVer:    "1.9.0",
+		ResourceChanges: []model.ResourceChange{makeBucket("blocked_bucket"), makeBucket("warn_bucket")},
+	}
+	resMixed, err := evDefault.EvaluatePlanContents(ctx, policies, mixedSnap)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents(mixed) failed: %v", err)
+	}
+	if resMixed.Passed {
+		t.Errorf("expected Passed=false for mixed plan with deny violation, got true")
+	}
+	if len(resMixed.Violations) != 1 || resMixed.Violations[0].RuleID != "TEST-DENY-001" {
+		t.Errorf("expected 1 deny violation, got %+v", resMixed.Violations)
+	}
+	if len(resMixed.Warnings) != 1 || resMixed.Warnings[0].RuleID != "TEST-WARN-001" {
+		t.Errorf("expected 1 warning, got %+v", resMixed.Warnings)
+	}
+}
+
 func TestEvaluator_WithRuleFilter_BeforeGovernanceAndCachePreserved(t *testing.T) {
 	t.Parallel()
 
@@ -1192,4 +1364,3 @@ func TestEvaluator_WithRuleFilter_BeforeGovernanceAndCachePreserved(t *testing.T
 		t.Error("expected remaining LOW/MEDIUM violations to still be reported")
 	}
 }
-

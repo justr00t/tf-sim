@@ -683,3 +683,88 @@ func BenchmarkApplyEvalGovernance(b *testing.B) {
 		})
 	}
 }
+
+func TestApplyEvalGovernance_WarningsAndFailOnWarn(t *testing.T) {
+	t.Parallel()
+
+	excYAML := `
+exceptions:
+  - rule_id: "WARN-001"
+    resource_address: "aws_s3_bucket.waived_warn"
+    reason: "Approved advisory exception"
+    expires: "2027-01-01"
+  - rule_id: "WARN-002"
+    resource_address: "aws_s3_bucket.expired_warn"
+    reason: "Old advisory exception"
+    expires: "2026-01-01"
+`
+	excSet, err := policy.ParseExceptionsBytes([]byte(excYAML), "waivers.yaml")
+	if err != nil {
+		t.Fatalf("ParseExceptions failed: %v", err)
+	}
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+
+	baseRes := &model.EvalResult{
+		SnapshotID:     "snap-1",
+		RepoName:       "platform-aws",
+		TotalResources: 2,
+		Violations:     []model.PolicyViolation{},
+		Warnings: []model.PolicyViolation{
+			{
+				RuleID:          "WARN-001",
+				Severity:        model.SeverityLow,
+				Message:         "Waived warning",
+				ResourceAddress: "aws_s3_bucket.waived_warn",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "waived_warn",
+			},
+			{
+				RuleID:          "WARN-002",
+				Severity:        model.SeverityMedium,
+				Message:         "Expired warning",
+				ResourceAddress: "aws_s3_bucket.expired_warn",
+				ResourceType:    "aws_s3_bucket",
+				ResourceName:    "expired_warn",
+			},
+		},
+	}
+
+	// Default ApplyEvalGovernance keeps Passed=true when only warnings fire.
+	outDefault, err := policy.ApplyEvalGovernance(baseRes, "", excSet, now)
+	if err != nil {
+		t.Fatalf("ApplyEvalGovernance failed: %v", err)
+	}
+	if !outDefault.Passed {
+		t.Errorf("expected Passed=true by default on warnings, got false")
+	}
+	if len(outDefault.WaivedWarnings) != 1 || outDefault.WaivedWarnings[0].RuleID != "WARN-001" {
+		t.Errorf("expected 1 waived warning (WARN-001), got %+v", outDefault.WaivedWarnings)
+	}
+	if len(outDefault.Warnings) != 1 || outDefault.Warnings[0].RuleID != "WARN-002" {
+		t.Errorf("expected 1 unwaived warning (WARN-002), got %+v", outDefault.Warnings)
+	}
+	if outDefault.Warnings[0].Waiver == nil || outDefault.Warnings[0].Waiver.Status != model.WaiverStatusExpired {
+		t.Errorf("expected expired waiver metadata on WARN-002, got %+v", outDefault.Warnings[0].Waiver)
+	}
+
+	// ApplyEvalGovernanceWithOptions with failOnWarn=true fails on unwaived warning.
+	outFailWarn, err := policy.ApplyEvalGovernanceWithOptions(baseRes, model.SeverityCritical, true, excSet, now)
+	if err != nil {
+		t.Fatalf("ApplyEvalGovernanceWithOptions(failOnWarn=true) failed: %v", err)
+	}
+	if outFailWarn.Passed {
+		t.Errorf("expected Passed=false when failOnWarn=true and unwaived warning exists")
+	}
+	if !outFailWarn.FailOnWarn {
+		t.Errorf("expected FailOnWarn=true")
+	}
+
+	// Idempotency: re-applying governance preserves state and does not duplicate WaivedWarnings.
+	outIdempotent, err := policy.ApplyEvalGovernance(outFailWarn, model.SeverityCritical, excSet, now)
+	if err != nil {
+		t.Fatalf("re-applying ApplyEvalGovernance failed: %v", err)
+	}
+	if outIdempotent.Passed || !outIdempotent.FailOnWarn || len(outIdempotent.Warnings) != 1 || len(outIdempotent.WaivedWarnings) != 1 {
+		t.Errorf("expected idempotent result, got %+v", outIdempotent)
+	}
+}

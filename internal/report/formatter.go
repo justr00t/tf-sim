@@ -343,9 +343,18 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 		if res.FailOnSeverity != "" && res.FailOnSeverity != model.SeverityLow {
 			b.WriteString(fmt.Sprintf("Fail-On:         %s\n", res.FailOnSeverity))
 		}
+		if res.FailOnWarn {
+			b.WriteString("Fail-On-Warn:    enabled\n")
+		}
 		b.WriteString(fmt.Sprintf("Violations:      %d\n", len(res.Violations)))
+		if len(res.Warnings) > 0 {
+			b.WriteString(fmt.Sprintf("Warnings:        %d\n", len(res.Warnings)))
+		}
 		if len(res.WaivedViolations) > 0 {
 			b.WriteString(fmt.Sprintf("Waived:          %d\n", len(res.WaivedViolations)))
+		}
+		if len(res.WaivedWarnings) > 0 {
+			b.WriteString(fmt.Sprintf("Waived Warnings: %d\n", len(res.WaivedWarnings)))
 		}
 
 		if len(res.Violations) > 0 {
@@ -353,9 +362,19 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 			writeViolationsTextTable(&b, res.Violations, "")
 		}
 
+		if len(res.Warnings) > 0 {
+			b.WriteString("\nWarnings:\n")
+			writeViolationsTextTable(&b, res.Warnings, "")
+		}
+
 		if len(res.WaivedViolations) > 0 {
 			b.WriteString("\nWaived Violations:\n")
 			writeWaivedViolationsTextTable(&b, res.WaivedViolations, "")
+		}
+
+		if len(res.WaivedWarnings) > 0 {
+			b.WriteString("\nWaived Warnings:\n")
+			writeWaivedViolationsTextTable(&b, res.WaivedWarnings, "")
 		}
 		return b.String(), nil
 
@@ -371,43 +390,51 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 		if res.FailOnSeverity != "" && res.FailOnSeverity != model.SeverityLow {
 			b.WriteString(fmt.Sprintf("- **Fail-On Severity:** `%s`\n", res.FailOnSeverity))
 		}
-		b.WriteString(fmt.Sprintf("- **Total Resources:** %d\n", res.TotalResources))
-		if len(res.WaivedViolations) > 0 {
-			b.WriteString(fmt.Sprintf("- **Total Violations:** %d\n", len(res.Violations)))
-			b.WriteString(fmt.Sprintf("- **Waived Violations:** %d\n\n", len(res.WaivedViolations)))
-		} else {
-			b.WriteString(fmt.Sprintf("- **Total Violations:** %d\n\n", len(res.Violations)))
+		if res.FailOnWarn {
+			b.WriteString("- **Fail-On Warn:** `enabled`\n")
 		}
+		b.WriteString(fmt.Sprintf("- **Total Resources:** %d\n", res.TotalResources))
+		b.WriteString(fmt.Sprintf("- **Total Violations:** %d\n", len(res.Violations)))
+		if len(res.Warnings) > 0 {
+			b.WriteString(fmt.Sprintf("- **Total Warnings:** %d\n", len(res.Warnings)))
+		}
+		if len(res.WaivedViolations) > 0 {
+			b.WriteString(fmt.Sprintf("- **Waived Violations:** %d\n", len(res.WaivedViolations)))
+		}
+		if len(res.WaivedWarnings) > 0 {
+			b.WriteString(fmt.Sprintf("- **Waived Warnings:** %d\n", len(res.WaivedWarnings)))
+		}
+		b.WriteString("\n")
 
 		if len(res.Violations) == 0 {
-			if len(res.WaivedViolations) > 0 {
+			switch {
+			case !res.Passed && len(res.Warnings) > 0:
+				b.WriteString("No blocking policy violations found, but evaluation failed due to warnings (`--fail-on-warn`).\n")
+			case len(res.Warnings) > 0:
+				b.WriteString("No blocking policy violations found. Plan passed evaluation with advisory warnings.\n")
+			case len(res.WaivedViolations) > 0 || len(res.WaivedWarnings) > 0:
 				b.WriteString("No unwaived policy violations found. Plan passed evaluation.\n")
-			} else {
+			default:
 				b.WriteString("No policy violations found. Plan passed evaluation.\n")
 			}
 		} else {
 			b.WriteString("### Violations\n\n")
-			b.WriteString("| Rule ID | Severity | Resource Address | Message | Remediation |\n")
-			b.WriteString("| --- | --- | --- | --- | --- |\n")
-			for _, v := range res.Violations {
-				remDesc := "None"
-				if v.Remediation != nil && v.Remediation.Description != "" {
-					remDesc = v.Remediation.Description
-				}
-				addr := fmt.Sprintf("`%s`", v.ResourceAddress)
-				msg := formatViolationDisplayMessage(v)
-				if v.Waiver != nil {
-					addr = escapeMarkdownTableCell(v.ResourceAddress)
-					msg = escapeMarkdownTableCell(msg)
-					remDesc = escapeMarkdownTableCell(remDesc)
-				}
-				b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", v.RuleID, v.Severity, addr, msg, remDesc))
-			}
+			writeEvalFindingsMarkdownTable(&b, res.Violations)
+		}
+
+		if len(res.Warnings) > 0 {
+			b.WriteString("\n### Warnings\n\n")
+			writeEvalFindingsMarkdownTable(&b, res.Warnings)
 		}
 
 		if len(res.WaivedViolations) > 0 {
 			b.WriteString("\n### Waived Violations\n\n")
 			writeWaivedViolationsMarkdownTable(&b, res.WaivedViolations)
+		}
+
+		if len(res.WaivedWarnings) > 0 {
+			b.WriteString("\n### Waived Warnings\n\n")
+			writeWaivedViolationsMarkdownTable(&b, res.WaivedWarnings)
 		}
 		return b.String(), nil
 
@@ -419,7 +446,7 @@ func FormatEvalResult(res *model.EvalResult, format string) (string, error) {
 func formatEvalSARIF(res *model.EvalResult) (string, error) {
 	rules := make([]sarifReportingDescriptor, 0)
 	seenRules := make(map[string]bool)
-	results := make([]sarifResult, 0, len(res.Violations)+len(res.WaivedViolations))
+	results := make([]sarifResult, 0, len(res.Violations)+len(res.Warnings)+len(res.WaivedViolations)+len(res.WaivedWarnings))
 
 	uri := normalizeSARIFURI(res.RepoName)
 	if uri == "" {
@@ -430,10 +457,16 @@ func formatEvalSARIF(res *model.EvalResult) (string, error) {
 	}
 
 	for _, v := range res.Violations {
-		results = append(results, buildPolicyViolationSARIFResult(uri, v, false, true, &rules, seenRules))
+		results = append(results, buildPolicyViolationSARIFResult(uri, v, false, false, true, &rules, seenRules))
+	}
+	for _, w := range res.Warnings {
+		results = append(results, buildPolicyViolationSARIFResult(uri, w, true, false, true, &rules, seenRules))
 	}
 	for _, v := range res.WaivedViolations {
-		results = append(results, buildPolicyViolationSARIFResult(uri, v, true, true, &rules, seenRules))
+		results = append(results, buildPolicyViolationSARIFResult(uri, v, false, true, true, &rules, seenRules))
+	}
+	for _, w := range res.WaivedWarnings {
+		results = append(results, buildPolicyViolationSARIFResult(uri, w, true, true, true, &rules, seenRules))
 	}
 
 	return newSARIFLog(rules, results)
@@ -472,15 +505,26 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 		if rep.FailOnSeverity != "" && rep.FailOnSeverity != model.SeverityLow {
 			b.WriteString(fmt.Sprintf("Fail-On Severity:   %s\n", rep.FailOnSeverity))
 		}
+		if rep.FailOnWarn {
+			b.WriteString("Fail-On-Warn:       enabled\n")
+		}
 		b.WriteString(fmt.Sprintf("Repos Analyzed:     %d (Impacted: %d)\n", rep.TotalReposAnalyzed, rep.ImpactedReposCount))
 		b.WriteString(fmt.Sprintf("Plans Analyzed:     %d (Blocked: %d)\n", rep.TotalPlansAnalyzed, rep.BlockedPlansCount))
-		b.WriteString(fmt.Sprintf("Total Resources:    %d\n", rep.TotalResources))
-		if rep.WaivedViolationsCount > 0 {
-			b.WriteString(fmt.Sprintf("Total Violations:   %d\n", rep.TotalViolations))
-			b.WriteString(fmt.Sprintf("Waived Violations:  %d\n\n", rep.WaivedViolationsCount))
-		} else {
-			b.WriteString(fmt.Sprintf("Total Violations:   %d\n\n", rep.TotalViolations))
+		if rep.WarnedPlansCount > 0 {
+			b.WriteString(fmt.Sprintf("Warned Plans:       %d\n", rep.WarnedPlansCount))
 		}
+		b.WriteString(fmt.Sprintf("Total Resources:    %d\n", rep.TotalResources))
+		b.WriteString(fmt.Sprintf("Total Violations:   %d\n", rep.TotalViolations))
+		if rep.TotalWarnings > 0 {
+			b.WriteString(fmt.Sprintf("Total Warnings:     %d\n", rep.TotalWarnings))
+		}
+		if rep.WaivedViolationsCount > 0 {
+			b.WriteString(fmt.Sprintf("Waived Violations:  %d\n", rep.WaivedViolationsCount))
+		}
+		if rep.WaivedWarningsCount > 0 {
+			b.WriteString(fmt.Sprintf("Waived Warnings:    %d\n", rep.WaivedWarningsCount))
+		}
+		b.WriteString("\n")
 
 		// Deterministic provider breakdown
 		providerKeys := sortedProviderKeys(rep.BreakdownByProvider)
@@ -498,19 +542,30 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 			b.WriteString("\n")
 		}
 
+		showWarnings := rep.TotalWarnings > 0 || hasRepoWarnings(rep)
+
 		b.WriteString("--- Repository Impact Summary ---\n")
 		if len(rep.RepoImpacts) == 0 {
 			b.WriteString("No repositories evaluated.\n")
 		} else {
 			w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "REPOSITORY\tPLANS TESTED\tBLOCKED PLANS\tVIOLATIONS\tSTATUS")
+			if showWarnings {
+				fmt.Fprintln(w, "REPOSITORY\tPLANS TESTED\tBLOCKED PLANS\tVIOLATIONS\tWARNINGS\tSTATUS")
+			} else {
+				fmt.Fprintln(w, "REPOSITORY\tPLANS TESTED\tBLOCKED PLANS\tVIOLATIONS\tSTATUS")
+			}
 			for _, imp := range rep.RepoImpacts {
 				status := "PASSED"
 				if imp.BlockedPlansCount > 0 {
 					status = "IMPACTED"
 				}
-				fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%s\n",
-					imp.RepoName, imp.TotalPlansTested, imp.BlockedPlansCount, len(imp.Violations), status)
+				if showWarnings {
+					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%s\n",
+						imp.RepoName, imp.TotalPlansTested, imp.BlockedPlansCount, len(imp.Violations), len(imp.Warnings), status)
+				} else {
+					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%s\n",
+						imp.RepoName, imp.TotalPlansTested, imp.BlockedPlansCount, len(imp.Violations), status)
+				}
 			}
 			w.Flush()
 		}
@@ -526,6 +581,17 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 			}
 		}
 
+		if showWarnings {
+			b.WriteString("\n--- Detailed Warnings by Repository ---\n")
+			for _, imp := range rep.RepoImpacts {
+				if len(imp.Warnings) == 0 {
+					continue
+				}
+				b.WriteString(fmt.Sprintf("\nRepository: %s (%d warnings)\n", imp.RepoName, len(imp.Warnings)))
+				writeViolationsTextTable(&b, imp.Warnings, "  ")
+			}
+		}
+
 		if rep.WaivedViolationsCount > 0 || hasWaivedRepoViolations(rep) {
 			b.WriteString("\n--- Waived Violations by Repository ---\n")
 			for _, imp := range rep.RepoImpacts {
@@ -534,6 +600,17 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 				}
 				b.WriteString(fmt.Sprintf("\nRepository: %s (%d waived)\n", imp.RepoName, len(imp.WaivedViolations)))
 				writeWaivedViolationsTextTable(&b, imp.WaivedViolations, "  ")
+			}
+		}
+
+		if rep.WaivedWarningsCount > 0 || hasWaivedRepoWarnings(rep) {
+			b.WriteString("\n--- Waived Warnings by Repository ---\n")
+			for _, imp := range rep.RepoImpacts {
+				if len(imp.WaivedWarnings) == 0 {
+					continue
+				}
+				b.WriteString(fmt.Sprintf("\nRepository: %s (%d waived warnings)\n", imp.RepoName, len(imp.WaivedWarnings)))
+				writeWaivedViolationsTextTable(&b, imp.WaivedWarnings, "  ")
 			}
 		}
 
@@ -551,13 +628,25 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 		b.WriteString(fmt.Sprintf("| Impacted Repositories | %d |\n", rep.ImpactedReposCount))
 		b.WriteString(fmt.Sprintf("| Total Plans Analyzed | %d |\n", rep.TotalPlansAnalyzed))
 		b.WriteString(fmt.Sprintf("| Blocked Plans | %d |\n", rep.BlockedPlansCount))
+		if rep.WarnedPlansCount > 0 {
+			b.WriteString(fmt.Sprintf("| Warned Plans | %d |\n", rep.WarnedPlansCount))
+		}
 		b.WriteString(fmt.Sprintf("| Total Resources Evaluated | %d |\n", rep.TotalResources))
 		b.WriteString(fmt.Sprintf("| Total Policy Violations | %d |\n", rep.TotalViolations))
+		if rep.TotalWarnings > 0 {
+			b.WriteString(fmt.Sprintf("| Total Policy Warnings | %d |\n", rep.TotalWarnings))
+		}
 		if rep.FailOnSeverity != "" && rep.FailOnSeverity != model.SeverityLow {
 			b.WriteString(fmt.Sprintf("| Fail-On Severity | `%s` |\n", rep.FailOnSeverity))
 		}
+		if rep.FailOnWarn {
+			b.WriteString("| Fail-On Warn | `enabled` |\n")
+		}
 		if rep.WaivedViolationsCount > 0 {
 			b.WriteString(fmt.Sprintf("| Waived Policy Violations | %d |\n", rep.WaivedViolationsCount))
+		}
+		if rep.WaivedWarningsCount > 0 {
+			b.WriteString(fmt.Sprintf("| Waived Policy Warnings | %d |\n", rep.WaivedWarningsCount))
 		}
 		b.WriteString("\n")
 
@@ -576,19 +665,31 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 			b.WriteString("\n")
 		}
 
+		showWarnings := rep.TotalWarnings > 0 || hasRepoWarnings(rep)
+
 		b.WriteString("## Repository Impact\n\n")
 		if len(rep.RepoImpacts) == 0 {
 			b.WriteString("No repositories evaluated.\n\n")
 		} else {
-			b.WriteString("| Repository | Plans Tested | Blocked Plans | Violations | Status |\n")
-			b.WriteString("| --- | --- | --- | --- | --- |\n")
+			if showWarnings {
+				b.WriteString("| Repository | Plans Tested | Blocked Plans | Violations | Warnings | Status |\n")
+				b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+			} else {
+				b.WriteString("| Repository | Plans Tested | Blocked Plans | Violations | Status |\n")
+				b.WriteString("| --- | --- | --- | --- | --- |\n")
+			}
 			for _, imp := range rep.RepoImpacts {
 				statusBadge := "✅ PASSED"
 				if imp.BlockedPlansCount > 0 {
 					statusBadge = "❌ IMPACTED"
 				}
-				b.WriteString(fmt.Sprintf("| `%s` | %d | %d | %d | %s |\n",
-					imp.RepoName, imp.TotalPlansTested, imp.BlockedPlansCount, len(imp.Violations), statusBadge))
+				if showWarnings {
+					b.WriteString(fmt.Sprintf("| `%s` | %d | %d | %d | %d | %s |\n",
+						imp.RepoName, imp.TotalPlansTested, imp.BlockedPlansCount, len(imp.Violations), len(imp.Warnings), statusBadge))
+				} else {
+					b.WriteString(fmt.Sprintf("| `%s` | %d | %d | %d | %s |\n",
+						imp.RepoName, imp.TotalPlansTested, imp.BlockedPlansCount, len(imp.Violations), statusBadge))
+				}
 			}
 			b.WriteString("\n")
 		}
@@ -609,17 +710,19 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 					continue
 				}
 				b.WriteString(fmt.Sprintf("<details>\n<summary><b>%s</b> — %d violation(s)</summary>\n\n", imp.RepoName, len(imp.Violations)))
-				b.WriteString("| Rule ID | Severity | Resource Address | Message |\n")
-				b.WriteString("| --- | --- | --- | --- | --- |\n")
-				for _, v := range imp.Violations {
-					addr := fmt.Sprintf("`%s`", v.ResourceAddress)
-					msg := formatViolationDisplayMessage(v)
-					if v.Waiver != nil {
-						addr = escapeMarkdownTableCell(v.ResourceAddress)
-						msg = escapeMarkdownTableCell(msg)
-					}
-					b.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n", v.RuleID, v.Severity, addr, msg))
+				writeBacktestFindingsMarkdownTable(&b, imp.Violations)
+				b.WriteString("\n</details>\n\n")
+			}
+		}
+
+		if showWarnings {
+			b.WriteString("## Advisory Warnings\n\n")
+			for _, imp := range rep.RepoImpacts {
+				if len(imp.Warnings) == 0 {
+					continue
 				}
+				b.WriteString(fmt.Sprintf("<details>\n<summary><b>%s</b> — %d warning(s)</summary>\n\n", imp.RepoName, len(imp.Warnings)))
+				writeBacktestFindingsMarkdownTable(&b, imp.Warnings)
 				b.WriteString("\n</details>\n\n")
 			}
 		}
@@ -636,6 +739,18 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 			}
 		}
 
+		if rep.WaivedWarningsCount > 0 || hasWaivedRepoWarnings(rep) {
+			b.WriteString("## Waived Warnings\n\n")
+			for _, imp := range rep.RepoImpacts {
+				if len(imp.WaivedWarnings) == 0 {
+					continue
+				}
+				b.WriteString(fmt.Sprintf("<details>\n<summary><b>%s</b> — %d waived warning(s)</summary>\n\n", escapeMarkdownTableCell(imp.RepoName), len(imp.WaivedWarnings)))
+				writeWaivedViolationsMarkdownTable(&b, imp.WaivedWarnings)
+				b.WriteString("\n</details>\n\n")
+			}
+		}
+
 		return b.String(), nil
 
 	default:
@@ -646,7 +761,7 @@ func FormatBlastRadiusReport(rep *model.BlastRadiusReport, format string) (strin
 func formatBlastRadiusSARIF(rep *model.BlastRadiusReport) (string, error) {
 	rules := make([]sarifReportingDescriptor, 0)
 	seenRules := make(map[string]bool)
-	results := make([]sarifResult, 0, rep.TotalViolations+rep.WaivedViolationsCount)
+	results := make([]sarifResult, 0, rep.TotalViolations+rep.TotalWarnings+rep.WaivedViolationsCount+rep.WaivedWarningsCount)
 
 	for _, imp := range rep.RepoImpacts {
 		uri := normalizeSARIFURI(imp.RepoName)
@@ -654,10 +769,16 @@ func formatBlastRadiusSARIF(rep *model.BlastRadiusReport) (string, error) {
 			uri = "plan.json"
 		}
 		for _, v := range imp.Violations {
-			results = append(results, buildPolicyViolationSARIFResult(uri, v, false, false, &rules, seenRules))
+			results = append(results, buildPolicyViolationSARIFResult(uri, v, false, false, false, &rules, seenRules))
+		}
+		for _, w := range imp.Warnings {
+			results = append(results, buildPolicyViolationSARIFResult(uri, w, true, false, false, &rules, seenRules))
 		}
 		for _, v := range imp.WaivedViolations {
-			results = append(results, buildPolicyViolationSARIFResult(uri, v, true, false, &rules, seenRules))
+			results = append(results, buildPolicyViolationSARIFResult(uri, v, false, true, false, &rules, seenRules))
+		}
+		for _, w := range imp.WaivedWarnings {
+			results = append(results, buildPolicyViolationSARIFResult(uri, w, true, true, false, &rules, seenRules))
 		}
 	}
 
@@ -667,6 +788,7 @@ func formatBlastRadiusSARIF(rep *model.BlastRadiusReport) (string, error) {
 func buildPolicyViolationSARIFResult(
 	uri string,
 	v model.PolicyViolation,
+	isWarning bool,
 	waived bool,
 	includeRemediation bool,
 	rules *[]sarifReportingDescriptor,
@@ -713,9 +835,14 @@ func buildPolicyViolationSARIFResult(
 		suppressions = buildSARIFWaiverSuppression(v.Waiver)
 	}
 
+	levelSeverity := v.Severity
+	if isWarning {
+		levelSeverity = "WARNING"
+	}
+
 	return sarifResult{
 		RuleID:       ruleID,
-		Level:        mapSARIFLevel(v.Severity),
+		Level:        mapSARIFLevel(levelSeverity),
 		Message:      sarifMessage{Text: msgText},
 		Locations:    []sarifLocation{loc},
 		Suppressions: suppressions,
@@ -774,6 +901,63 @@ func hasWaivedRepoViolations(rep *model.BlastRadiusReport) bool {
 		}
 	}
 	return false
+}
+
+func hasRepoWarnings(rep *model.BlastRadiusReport) bool {
+	if rep == nil {
+		return false
+	}
+	for _, imp := range rep.RepoImpacts {
+		if len(imp.Warnings) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWaivedRepoWarnings(rep *model.BlastRadiusReport) bool {
+	if rep == nil {
+		return false
+	}
+	for _, imp := range rep.RepoImpacts {
+		if len(imp.WaivedWarnings) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func writeEvalFindingsMarkdownTable(b *strings.Builder, findings []model.PolicyViolation) {
+	b.WriteString("| Rule ID | Severity | Resource Address | Message | Remediation |\n")
+	b.WriteString("| --- | --- | --- | --- | --- |\n")
+	for _, v := range findings {
+		remDesc := "None"
+		if v.Remediation != nil && v.Remediation.Description != "" {
+			remDesc = v.Remediation.Description
+		}
+		addr := fmt.Sprintf("`%s`", v.ResourceAddress)
+		msg := formatViolationDisplayMessage(v)
+		if v.Waiver != nil {
+			addr = escapeMarkdownTableCell(v.ResourceAddress)
+			msg = escapeMarkdownTableCell(msg)
+			remDesc = escapeMarkdownTableCell(remDesc)
+		}
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", v.RuleID, v.Severity, addr, msg, remDesc))
+	}
+}
+
+func writeBacktestFindingsMarkdownTable(b *strings.Builder, findings []model.PolicyViolation) {
+	b.WriteString("| Rule ID | Severity | Resource Address | Message |\n")
+	b.WriteString("| --- | --- | --- | --- |\n")
+	for _, v := range findings {
+		addr := fmt.Sprintf("`%s`", v.ResourceAddress)
+		msg := formatViolationDisplayMessage(v)
+		if v.Waiver != nil {
+			addr = escapeMarkdownTableCell(v.ResourceAddress)
+			msg = escapeMarkdownTableCell(msg)
+		}
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s |\n", v.RuleID, v.Severity, addr, msg))
+	}
 }
 
 func buildSARIFWaiverSuppression(w *model.WaiverInfo) []sarifSuppression {

@@ -2027,3 +2027,192 @@ deny contains violation if {
 		t.Fatalf("expected diagnostics for both bad_qualified and bad_unqualified, got: %+v", res.Diagnostics)
 	}
 }
+
+func TestVerifyPolicy_WarnOnlyEntrypointAndSchemaValidation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	v := verifier.NewVerifier()
+
+	// 1. Valid warn-only policy passes verification.
+	validWarnPolicy := model.PolicyContent{
+		Path: "warn_only.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+warn contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not rc.change.after.tags
+	msg := {
+		"rule_id": "AWS-S3-TAG-WARN-001",
+		"severity": "LOW",
+		"message": "S3 bucket should define tags",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+	resValid, err := v.VerifyPolicyContents(ctx, validWarnPolicy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents(validWarnPolicy) failed: %v", err)
+	}
+	if !resValid.Valid || len(resValid.Diagnostics) != 0 {
+		t.Errorf("expected Valid=true and 0 diagnostics for valid warn-only policy, got Valid=%v, diags=%+v", resValid.Valid, resValid.Diagnostics)
+	}
+
+	// 2. Invalid schema paths inside warn rule body and helper called by warn are detected.
+	invalidWarnPolicy := model.PolicyContent{
+		Path: "warn_invalid_schema.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+bad_helper(rc) if {
+	rc.change.after.nonexistent_helper_attr == true
+}
+
+warn contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.change.after.nonexistent_warn_attr == true
+	bad_helper(rc)
+	msg := {
+		"rule_id": "AWS-S3-BAD-WARN-001",
+		"severity": "MEDIUM",
+		"message": "Invalid schema test",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+	resInvalid, err := v.VerifyPolicyContents(ctx, invalidWarnPolicy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents(invalidWarnPolicy) failed: %v", err)
+	}
+	if resInvalid.Valid {
+		t.Fatal("expected Valid=false for invalid schema paths inside warn rule and helper")
+	}
+	var foundBody, foundHelper bool
+	for _, d := range resInvalid.Diagnostics {
+		if d.ResourceType == "aws_s3_bucket" && d.InvalidPath == "nonexistent_warn_attr" {
+			foundBody = true
+		}
+		if d.ResourceType == "aws_s3_bucket" && d.InvalidPath == "nonexistent_helper_attr" {
+			foundHelper = true
+		}
+	}
+	if !foundBody || !foundHelper {
+		t.Errorf("expected diagnostics for nonexistent_warn_attr and nonexistent_helper_attr, got: %+v", resInvalid.Diagnostics)
+	}
+}
+
+func TestVerifyPoliciesContentsWithFixtures_WarnOnlyPolicy(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	passPlan := filepath.Join(tmpDir, "pass.json")
+	failPlan := filepath.Join(tmpDir, "fail.json")
+	if err := os.WriteFile(passPlan, []byte(`{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [{
+    "address": "aws_s3_bucket.tagged",
+    "mode": "managed",
+    "type": "aws_s3_bucket",
+    "name": "tagged",
+    "provider_name": "registry.terraform.io/hashicorp/aws",
+    "change": {"actions": ["create"], "before": null, "after": {"bucket": "tagged", "tags": {"env": "prod"}}}
+  }]
+}`), 0o600); err != nil {
+		t.Fatalf("write pass.json: %v", err)
+	}
+	if err := os.WriteFile(failPlan, []byte(`{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [{
+    "address": "aws_s3_bucket.untagged",
+    "mode": "managed",
+    "type": "aws_s3_bucket",
+    "name": "untagged",
+    "provider_name": "registry.terraform.io/hashicorp/aws",
+    "change": {"actions": ["create"], "before": null, "after": {"bucket": "untagged"}}
+  }]
+}`), 0o600); err != nil {
+		t.Fatalf("write fail.json: %v", err)
+	}
+
+	warnPolicy := []model.PolicyContent{{
+		Path: "warn_tags.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+warn contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not rc.change.after.tags
+	msg := {
+		"rule_id": "AWS-S3-TAG-WARN-001",
+		"severity": "LOW",
+		"message": "S3 bucket should define tags",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}}
+
+	v := verifier.NewVerifier()
+
+	// 1. Matching pass and fail fixtures succeed for warn-only policy.
+	resOK, err := v.VerifyPoliciesContentsWithFixtures(ctx, warnPolicy, schemas, []string{passPlan}, []string{failPlan})
+	if err != nil {
+		t.Fatalf("VerifyPoliciesContentsWithFixtures(valid) failed: %v", err)
+	}
+	if !resOK.Valid || len(resOK.Diagnostics) != 0 {
+		t.Errorf("expected Valid=true for warn-only policy with matching fixtures, got Valid=%v, diags=%+v", resOK.Valid, resOK.Diagnostics)
+	}
+
+	// 2. Swapped fixtures fail both pass-fixture and fail-fixture assertions.
+	resSwap, err := v.VerifyPoliciesContentsWithFixtures(ctx, warnPolicy, schemas, []string{failPlan}, []string{passPlan})
+	if err != nil {
+		t.Fatalf("VerifyPoliciesContentsWithFixtures(swapped) failed: %v", err)
+	}
+	if resSwap.Valid {
+		t.Fatal("expected Valid=false when warn-only policy fixtures are swapped")
+	}
+	var foundPassErr, foundFailErr bool
+	for _, d := range resSwap.Diagnostics {
+		if d.ResourceType == "fixture:pass" && strings.Contains(d.Message, "AWS-S3-TAG-WARN-001") {
+			foundPassErr = true
+		}
+		if d.ResourceType == "fixture:fail" {
+			foundFailErr = true
+		}
+	}
+	if !foundPassErr || !foundFailErr {
+		t.Errorf("expected both fixture:pass and fixture:fail diagnostics, got: %+v", resSwap.Diagnostics)
+	}
+}

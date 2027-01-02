@@ -107,6 +107,77 @@
       .replace(/"/g, '&quot;');
   }
 
+  function renderCodeLine(options) {
+    const opts = options || {};
+    const idAttr = opts.id !== undefined && opts.id !== null && opts.id !== ''
+      ? ' id="' + escapeHtml(opts.id) + '"'
+      : '';
+    const dataLineAttr = opts.dataLine !== undefined && opts.dataLine !== null && opts.dataLine !== ''
+      ? ' data-line="' + escapeHtml(opts.dataLine) + '"'
+      : '';
+    const extraClass = opts.extraClass ? (' ' + escapeHtml(opts.extraClass)) : '';
+    const lineNum = opts.lineNumber !== undefined && opts.lineNumber !== null ? escapeHtml(opts.lineNumber) : '';
+    const prefixHtml = opts.prefixHtml || '';
+    const text = opts.text !== undefined && opts.text !== null ? escapeHtml(opts.text) : '';
+    return (
+      '<div' + idAttr + dataLineAttr + ' class="code-line' + extraClass + '">' +
+        '<span class="code-ln">' + lineNum + '</span>' +
+        '<span class="code-src">' + prefixHtml + text + '</span>' +
+      '</div>'
+    );
+  }
+
+  function renderLineErrorBadge(targetId, srText) {
+    return (
+      '<a class="line-error-badge" href="#' + escapeHtml(targetId) + '">' +
+        '<span aria-hidden="true">[ERR]</span>' +
+        '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
+      '</a>'
+    );
+  }
+
+  function renderDiagnosticBanner(banner, policyFile, diagnostics) {
+    if (!banner) return;
+    const items = Array.isArray(diagnostics) ? diagnostics : [];
+    banner.hidden = false;
+    const countLabel = items.length + ' schema error' + (items.length === 1 ? '' : 's');
+    const listItems = items.map(function (d, idx) {
+      const diagId = 'diag-item-' + (idx + 1);
+      const hasLine = Boolean(d && d.line);
+      const lineLabel = hasLine ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
+      const itemAttrPath = (d && (d.invalid_path || d.attribute_path)) || '';
+      const itemResType = (d && d.resource_type) || '';
+      const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
+      let detailHtml = hasLine
+        ? '<button type="button" class="diagnostic-jump-btn" data-jump-line="' + escapeHtml(d.line) + '">' + lineLabel + '</button>'
+        : '<strong>' + lineLabel + '</strong>';
+      if (itemAttrPath) {
+        detailHtml += ': <code>' + escapeHtml(itemAttrPath) + '</code>';
+      }
+      if (itemResType) {
+        detailHtml += ' on <code>' + escapeHtml(itemResType) + '</code>';
+      }
+      detailHtml += ' &mdash; ' + escapeHtml(msg);
+      return '<li id="' + diagId + '" class="diagnostic-item"' + (hasLine ? (' data-jump-line="' + escapeHtml(d.line) + '"') : '') + '>' + detailHtml + '</li>';
+    }).join('');
+    banner.innerHTML =
+      '<div class="diagnostic-banner-heading">' +
+        '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> ' +
+        escapeHtml(countLabel) +
+        ' in <code>' +
+        escapeHtml(policyFile) +
+        '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
+      '</div>' +
+      '<ul class="diagnostic-list">' + listItems + '</ul>';
+    bindDiagnosticJumpHandlers(banner);
+  }
+
+  function renderInvalidSchemaAttrItem(diag, fallbackPath) {
+    const invalidPath = (diag && (diag.invalid_path || diag.attribute_path)) || '';
+    const lineSuffix = (diag && diag.line) ? (' (Line ' + escapeHtml(diag.line) + ')') : '';
+    return '<li class="schema-attr-invalid">&#10007; <code>' + escapeHtml(invalidPath || fallbackPath || 'unknown') + '</code> : <strong>UNDEFINED' + lineSuffix + '</strong></li>';
+  }
+
   const announceTimers = {};
 
   function announceStatus(message, politeness) {
@@ -503,7 +574,7 @@
             }
           });
           container.innerHTML = lines.map(function (lineText, idx) {
-            return '<div class="code-line"><span class="code-ln">' + (idx + 1) + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
+            return renderCodeLine({ lineNumber: idx + 1, text: lineText });
           }).join('');
         }
       } else {
@@ -511,7 +582,10 @@
         if (addrEl) addrEl.innerHTML = '<code>None (0 violations or no matching .tf files)</code>';
         if (attrEl) attrEl.innerHTML = '<code>N/A</code>';
         if (container) {
-          container.innerHTML = '<div class="code-line"><span class="code-ln">1</span><span class="code-src"># No surgical HCL patches are currently staged. Upload .tf files alongside violating plan.json files to generate hclwrite diffs.</span></div>';
+          container.innerHTML = renderCodeLine({
+            lineNumber: 1,
+            text: '# No surgical HCL patches are currently staged. Upload .tf files alongside violating plan.json files to generate hclwrite diffs.'
+          });
         }
       }
       updateStageCApplyControls();
@@ -537,8 +611,12 @@
         } else if (l[2] === 'line-del') {
           srCue = '<span class="sr-only">Removed: </span>';
         }
-        const clsAttr = l[2] ? (' ' + l[2]) : '';
-        return '<div class="code-line' + clsAttr + '"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + srCue + escapeHtml(l[1]) + '</span></div>';
+        return renderCodeLine({
+          lineNumber: l[0],
+          text: l[1],
+          extraClass: l[2],
+          prefixHtml: srCue
+        });
       }).join('');
     }
     updateStageCApplyControls();
@@ -725,9 +803,7 @@
       }).join('');
 
       const invalidHtml = matchingDiags.map(function (d) {
-        const invalidPath = d.invalid_path || d.attribute_path || '';
-        const lineSuffix = d.line ? (' (Line ' + escapeHtml(d.line) + ')') : '';
-        return '<li class="schema-attr-invalid">&#10007; <code>' + escapeHtml(invalidPath || 'unknown') + '</code> : <strong>UNDEFINED' + lineSuffix + '</strong></li>';
+        return renderInvalidSchemaAttrItem(d, 'unknown');
       }).join('');
 
       const attrCountLabel = flatAttrs.length + ' attr' + (flatAttrs.length === 1 ? '' : 's');
@@ -742,9 +818,7 @@
     Object.keys(diagsByResource).sort().forEach(function (rt) {
       if (Object.prototype.hasOwnProperty.call(schemas, rt)) return;
       const unmatchedHtml = diagsByResource[rt].map(function (d) {
-        const invalidPath = d.invalid_path || d.attribute_path || '';
-        const lineSuffix = d.line ? (' (Line ' + escapeHtml(d.line) + ')') : '';
-        return '<li class="schema-attr-invalid">&#10007; <code>' + escapeHtml(invalidPath || rt) + '</code> : <strong>UNDEFINED' + lineSuffix + '</strong></li>';
+        return renderInvalidSchemaAttrItem(d, rt);
       }).join('');
       itemsHtml.push(
         '<li class="schema-item schema-item-error">' +
@@ -922,39 +996,7 @@
       const lineNum = (firstDiag && firstDiag.line) || 1;
       const attrPath = (firstDiag && (firstDiag.invalid_path || firstDiag.attribute_path)) || '';
       const resType = (firstDiag && firstDiag.resource_type) || '';
-      if (banner) {
-        banner.hidden = false;
-        const countLabel = diagnostics.length + ' schema error' + (diagnostics.length === 1 ? '' : 's');
-        const listItems = diagnostics.map(function (d, idx) {
-          const diagId = 'diag-item-' + (idx + 1);
-          const hasLine = Boolean(d && d.line);
-          const lineLabel = hasLine ? ('Line ' + escapeHtml(d.line)) : 'Line ?';
-          const itemAttrPath = (d && (d.invalid_path || d.attribute_path)) || '';
-          const itemResType = (d && d.resource_type) || '';
-          const msg = (d && d.message) || 'Attribute does not exist in provider schema.';
-          let detailHtml = hasLine
-            ? '<button type="button" class="diagnostic-jump-btn" data-jump-line="' + escapeHtml(d.line) + '">' + lineLabel + '</button>'
-            : '<strong>' + lineLabel + '</strong>';
-          if (itemAttrPath) {
-            detailHtml += ': <code>' + escapeHtml(itemAttrPath) + '</code>';
-          }
-          if (itemResType) {
-            detailHtml += ' on <code>' + escapeHtml(itemResType) + '</code>';
-          }
-          detailHtml += ' &mdash; ' + escapeHtml(msg);
-          return '<li id="' + diagId + '" class="diagnostic-item"' + (hasLine ? (' data-jump-line="' + escapeHtml(d.line) + '"') : '') + '>' + detailHtml + '</li>';
-        }).join('');
-        banner.innerHTML =
-          '<div class="diagnostic-banner-heading">' +
-            '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> ' +
-            escapeHtml(countLabel) +
-            ' in <code>' +
-            escapeHtml(policyFile) +
-            '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
-          '</div>' +
-          '<ul class="diagnostic-list">' + listItems + '</ul>';
-        bindDiagnosticJumpHandlers(banner);
-      }
+      renderDiagnosticBanner(banner, policyFile, diagnostics);
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
         badge.textContent = '[SCHEMA ERROR] ' + diagnostics.length + ' UNDEFINED ATTRIBUTE' + (diagnostics.length === 1 ? '' : 'S');
@@ -975,20 +1017,20 @@
         );
       }
     } else if (isBroken) {
-      if (banner) {
-        banner.hidden = false;
-        banner.innerHTML =
-          '<div class="diagnostic-banner-heading">' +
-            '<strong>[FAIL-OPEN SCHEMA ERROR]</strong> 2 schema errors in <code>' +
-            escapeHtml(policyFile) +
-            '</code>. Standard OPA silently evaluates undefined paths as <code>PASS</code>.' +
-          '</div>' +
-          '<ul class="diagnostic-list">' +
-            '<li id="diag-item-1" class="diagnostic-item" data-jump-line="14"><button type="button" class="diagnostic-jump-btn" data-jump-line="14">Line 14</button>: <code>https_only_enabled</code> on <code>azurerm_storage_account</code> &mdash; Attribute does not exist in provider schema.</li>' +
-            '<li id="diag-item-2" class="diagnostic-item" data-jump-line="30"><button type="button" class="diagnostic-jump-btn" data-jump-line="30">Line 30</button>: <code>invalid_encrypt</code> on <code>aws_s3_bucket</code> &mdash; Attribute does not exist in provider schema.</li>' +
-          '</ul>';
-        bindDiagnosticJumpHandlers(banner);
-      }
+      renderDiagnosticBanner(banner, policyFile, [
+        {
+          line: 14,
+          invalid_path: 'https_only_enabled',
+          resource_type: 'azurerm_storage_account',
+          message: 'Attribute does not exist in provider schema.'
+        },
+        {
+          line: 30,
+          invalid_path: 'invalid_encrypt',
+          resource_type: 'aws_s3_bucket',
+          message: 'Attribute does not exist in provider schema.'
+        }
+      ]);
       if (badge) {
         badge.className = 'badge-stamp stamp-blocked';
         badge.textContent = '[SCHEMA ERROR] 2 UNDEFINED ATTRIBUTES';
@@ -1037,21 +1079,32 @@
           });
           const srText = 'Error on line ' + ln + ': ' + summaryParts.join('; ') + ' ';
           const targetId = lineDiags[0].diagId;
-          const markerHtml =
-            '<a class="line-error-badge" href="#' + escapeHtml(targetId) + '">' +
-              '<span aria-hidden="true">[ERR]</span>' +
-              '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
-            '</a>';
-          return '<div id="rego-line-' + ln + '" data-line="' + ln + '" class="code-line line-error"><span class="code-ln">' + ln + '</span><span class="code-src">' + markerHtml + escapeHtml(lineText) + '</span></div>';
+          const markerHtml = renderLineErrorBadge(targetId, srText);
+          return renderCodeLine({
+            id: 'rego-line-' + ln,
+            dataLine: ln,
+            extraClass: 'line-error',
+            lineNumber: ln,
+            prefixHtml: markerHtml,
+            text: lineText
+          });
         }
-        return '<div id="rego-line-' + ln + '" data-line="' + ln + '" class="code-line"><span class="code-ln">' + ln + '</span><span class="code-src">' + escapeHtml(lineText) + '</span></div>';
+        return renderCodeLine({
+          id: 'rego-line-' + ln,
+          dataLine: ln,
+          lineNumber: ln,
+          text: lineText
+        });
       }).join('');
       return;
     }
 
     if (!code) return;
     if (policyFile === 'No policy loaded') {
-      code.innerHTML = '<div class="code-line"><span class="code-ln">1</span><span class="code-src"># No Rego policy loaded. Click "+ Load / Upload Files" in the top bar to upload a .rego policy.</span></div>';
+      code.innerHTML = renderCodeLine({
+        lineNumber: 1,
+        text: '# No Rego policy loaded. Click "+ Load / Upload Files" in the top bar to upload a .rego policy.'
+      });
       return;
     }
     if (isBroken) {
@@ -1071,14 +1124,22 @@
       ].map(function (l) {
         if (l[2] === 'line-error') {
           const srText = 'Error on line ' + l[0] + ': undefined schema attribute. ';
-          const markerHtml =
-            '<a class="line-error-badge" href="#' + escapeHtml(l[3] || 'diag-item-1') + '">' +
-              '<span aria-hidden="true">[ERR]</span>' +
-              '<span class="sr-only">' + escapeHtml(srText) + '</span>' +
-            '</a>';
-          return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line line-error"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + markerHtml + escapeHtml(l[1]) + '</span></div>';
+          const markerHtml = renderLineErrorBadge(l[3] || 'diag-item-1', srText);
+          return renderCodeLine({
+            id: 'rego-line-' + l[0],
+            dataLine: l[0],
+            extraClass: 'line-error',
+            lineNumber: l[0],
+            prefixHtml: markerHtml,
+            text: l[1]
+          });
         }
-        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line"><span class="code-ln">' + escapeHtml(l[0]) + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        return renderCodeLine({
+          id: 'rego-line-' + l[0],
+          dataLine: l[0],
+          lineNumber: l[0],
+          text: l[1]
+        });
       }).join('');
     } else {
       code.innerHTML = [
@@ -1092,7 +1153,12 @@
         ['48', '  violation := {"rule_id": "AZURE-STORAGE-HTTPS-001", "severity": "HIGH"}'],
         ['61', '}']
       ].map(function (l) {
-        return '<div id="rego-line-' + escapeHtml(l[0]) + '" data-line="' + escapeHtml(l[0]) + '" class="code-line"><span class="code-ln">' + l[0] + '</span><span class="code-src">' + escapeHtml(l[1]) + '</span></div>';
+        return renderCodeLine({
+          id: 'rego-line-' + l[0],
+          dataLine: l[0],
+          lineNumber: l[0],
+          text: l[1]
+        });
       }).join('');
     }
   }

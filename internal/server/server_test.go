@@ -22,8 +22,8 @@ import (
 )
 
 // resolveTestWorkspaceRoot locates the repository root directory containing testdata/.
-func resolveTestWorkspaceRoot(t *testing.T) string {
-	t.Helper()
+func resolveTestWorkspaceRoot(tb testing.TB) string {
+	tb.Helper()
 	candidates := []string{
 		filepath.Join("..", ".."),
 		".",
@@ -37,7 +37,7 @@ func resolveTestWorkspaceRoot(t *testing.T) string {
 			return abs
 		}
 	}
-	t.Fatal("unable to locate repository workspace root containing testdata/")
+	tb.Fatal("unable to locate repository workspace root containing testdata/")
 	return ""
 }
 
@@ -50,10 +50,9 @@ func newJSONRequest(method, target string, body io.Reader) *http.Request {
 	return req
 }
 
-// newTestServer creates a Server pointed at the repository root workspace with AllowWrite disabled.
-func newTestServer(t *testing.T) *Server {
-	t.Helper()
-	wsRoot := resolveTestWorkspaceRoot(t)
+// newTestServerForWorkspace creates a read-only Server pointed at the given workspace root.
+func newTestServerForWorkspace(tb testing.TB, wsRoot string) *Server {
+	tb.Helper()
 	srv, err := NewServer(Config{
 		Addr:         "127.0.0.1:0",
 		WorkspaceDir: wsRoot,
@@ -65,17 +64,23 @@ func newTestServer(t *testing.T) *Server {
 		AllowWrite:   false,
 	})
 	if err != nil {
-		t.Fatalf("NewServer failed: %v", err)
+		tb.Fatalf("NewServer failed: %v", err)
 	}
 	return srv
 }
 
-// copyWorkspaceToTemp copies testdata/{policies,schemas,plans,repos} into an isolated t.TempDir()
+// newTestServer creates a Server pointed at the repository root workspace with AllowWrite disabled.
+func newTestServer(tb testing.TB) *Server {
+	tb.Helper()
+	return newTestServerForWorkspace(tb, resolveTestWorkspaceRoot(tb))
+}
+
+// copyWorkspaceToTemp copies testdata/{policies,schemas,plans,repos} into an isolated tb.TempDir()
 // so disk-mutating tests never touch git-tracked files.
-func copyWorkspaceToTemp(t *testing.T) string {
-	t.Helper()
-	srcRoot := resolveTestWorkspaceRoot(t)
-	dstRoot := t.TempDir()
+func copyWorkspaceToTemp(tb testing.TB) string {
+	tb.Helper()
+	srcRoot := resolveTestWorkspaceRoot(tb)
+	dstRoot := tb.TempDir()
 
 	err := filepath.Walk(filepath.Join(srcRoot, "testdata"), func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
@@ -96,7 +101,7 @@ func copyWorkspaceToTemp(t *testing.T) string {
 		return os.WriteFile(target, data, 0o600)
 	})
 	if err != nil {
-		t.Fatalf("copying testdata to temp dir failed: %v", err)
+		tb.Fatalf("copying testdata to temp dir failed: %v", err)
 	}
 	return dstRoot
 }
@@ -396,7 +401,7 @@ func TestServer_CLIPreviewFlagsMatchCobraDefinitions(t *testing.T) {
 	// Verify Cobra flag definitions exist in cmd/tf-sim/main.go for all three stages.
 	for _, flagDef := range []string{
 		`StringVar(&plansDir, "plans-dir"`,
-		`StringSliceVar(&policyPaths, "policy"`,
+		`StringSliceVar(&o.policyPaths, "policy"`,
 		`StringVar(&schemaPath, "schema"`,
 		`StringVar(&planPath, "plan"`,
 		`StringVar(&tfDir, "tf-dir"`,
@@ -2820,43 +2825,7 @@ func TestServer_CompactJSONAndGzipCompression(t *testing.T) {
 func buildLargeSchemaTestServer(tb testing.TB) *Server {
 	tb.Helper()
 
-	srcRoot := ""
-	for _, cand := range []string{filepath.Join("..", ".."), "."} {
-		abs, err := filepath.Abs(cand)
-		if err != nil {
-			continue
-		}
-		if info, statErr := os.Stat(filepath.Join(abs, "testdata", "policies", "storage_encryption.rego")); statErr == nil && !info.IsDir() {
-			srcRoot = abs
-			break
-		}
-	}
-	if srcRoot == "" {
-		tb.Fatal("unable to locate repository workspace root containing testdata/")
-	}
-
-	dstRoot := tb.TempDir()
-	err := filepath.Walk(filepath.Join(srcRoot, "testdata"), func(p string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(srcRoot, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dstRoot, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o600)
-	})
-	if err != nil {
-		tb.Fatalf("copying testdata: %v", err)
-	}
+	dstRoot := copyWorkspaceToTemp(tb)
 
 	schemaPath := filepath.Join(dstRoot, "testdata", "schemas", "multicloud_schema.json")
 	rawSchema, err := os.ReadFile(schemaPath)
@@ -2894,20 +2863,7 @@ func buildLargeSchemaTestServer(tb testing.TB) *Server {
 		tb.Fatalf("writing augmented schema: %v", err)
 	}
 
-	srv, err := NewServer(Config{
-		Addr:         "127.0.0.1:0",
-		WorkspaceDir: dstRoot,
-		PolicyPath:   "testdata/policies/storage_encryption.rego",
-		SchemaPath:   "testdata/schemas/multicloud_schema.json",
-		CorpusDir:    "testdata/plans",
-		ReposDir:     "testdata/repos",
-		Workers:      2,
-		AllowWrite:   false,
-	})
-	if err != nil {
-		tb.Fatalf("NewServer failed: %v", err)
-	}
-	return srv
+	return newTestServerForWorkspace(tb, dstRoot)
 }
 
 // TestServer_PayloadSizeReduction_LargeSchema verifies measurable payload byte reduction from
@@ -3419,34 +3375,8 @@ func TestServer_CloneSnapshotsWithSandboxRemediations_PreservesRawImmutability(t
 
 func newBenchServer(b *testing.B) (*Server, string) {
 	b.Helper()
-	var wsRoot string
-	for _, cand := range []string{filepath.Join("..", ".."), "."} {
-		abs, err := filepath.Abs(cand)
-		if err != nil {
-			continue
-		}
-		if info, statErr := os.Stat(filepath.Join(abs, "testdata", "policies", "storage_encryption.rego")); statErr == nil && !info.IsDir() {
-			wsRoot = abs
-			break
-		}
-	}
-	if wsRoot == "" {
-		b.Fatal("unable to locate repository workspace root containing testdata/")
-	}
-	srv, err := NewServer(Config{
-		Addr:         "127.0.0.1:0",
-		WorkspaceDir: wsRoot,
-		PolicyPath:   "testdata/policies/storage_encryption.rego",
-		SchemaPath:   "testdata/schemas/multicloud_schema.json",
-		CorpusDir:    "testdata/plans",
-		ReposDir:     "testdata/repos",
-		Workers:      2,
-		AllowWrite:   false,
-	})
-	if err != nil {
-		b.Fatalf("NewServer failed: %v", err)
-	}
-	return srv, wsRoot
+	wsRoot := resolveTestWorkspaceRoot(b)
+	return newTestServerForWorkspace(b, wsRoot), wsRoot
 }
 
 func BenchmarkServer_PostBacktest_LivePolicy(b *testing.B) {
@@ -4166,6 +4096,106 @@ func TestEmbeddedAppJS_SharedVerdictAndTelemetryRenderer(t *testing.T) {
 	}
 	if strings.Contains(fallbackBlock, "100.0% corpus blast radius") {
 		t.Error("expected applyDomState not to hardcode '100.0% corpus blast radius'")
+	}
+}
+
+func TestEmbeddedAppJS_SharedStageBAndCHTMLHelpers(t *testing.T) {
+	raw, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+	src := string(raw)
+
+	extractBlock := func(startMarker, endMarker string) string {
+		t.Helper()
+		startIdx := strings.Index(src, startMarker)
+		if startIdx == -1 {
+			t.Fatalf("start marker %q not found in embedded static/app.js", startMarker)
+		}
+		rest := src[startIdx:]
+		endIdx := strings.Index(rest, endMarker)
+		if endIdx == -1 {
+			t.Fatalf("end marker %q not found after %q in embedded static/app.js", endMarker, startMarker)
+		}
+		return rest[:endIdx]
+	}
+
+	codeLineHelper := extractBlock("function renderCodeLine(", "function renderLineErrorBadge(")
+	lineErrorBadgeHelper := extractBlock("function renderLineErrorBadge(", "function renderDiagnosticBanner(")
+	diagBannerHelper := extractBlock("function renderDiagnosticBanner(", "function renderInvalidSchemaAttrItem(")
+	invalidAttrHelper := extractBlock("function renderInvalidSchemaAttrItem(", "const announceTimers = {};")
+
+	patchBlock := extractBlock("function renderPatch(", "function invalidateSchemaCache(")
+	schemaExplorerBlock := extractBlock("function renderSchemaExplorer(", "async function ensureSchemasLoadedForStageB(")
+	policySourceBlock := extractBlock("function renderPolicySourceLines(", "function applyProviderFilter(")
+
+	for _, want := range []string{`class="code-line`, `class="code-ln"`, `class="code-src"`, `escapeHtml(`} {
+		if !strings.Contains(codeLineHelper, want) {
+			t.Errorf("expected renderCodeLine to contain %q", want)
+		}
+	}
+	for _, want := range []string{`class="line-error-badge"`, `aria-hidden="true"`, `[ERR]`, `class="sr-only"`, `escapeHtml(`} {
+		if !strings.Contains(lineErrorBadgeHelper, want) {
+			t.Errorf("expected renderLineErrorBadge to contain %q", want)
+		}
+	}
+	for _, want := range []string{`class="diagnostic-banner-heading"`, `class="diagnostic-list"`, `class="diagnostic-item"`, `class="diagnostic-jump-btn"`, `data-jump-line=`, `bindDiagnosticJumpHandlers(banner)`} {
+		if !strings.Contains(diagBannerHelper, want) {
+			t.Errorf("expected renderDiagnosticBanner to contain %q", want)
+		}
+	}
+	for _, want := range []string{`class="schema-attr-invalid"`, `invalid_path`, `escapeHtml(`} {
+		if !strings.Contains(invalidAttrHelper, want) {
+			t.Errorf("expected renderInvalidSchemaAttrItem to contain %q", want)
+		}
+	}
+
+	// renderSchemaExplorer must delegate .schema-attr-invalid items to renderInvalidSchemaAttrItem.
+	if !strings.Contains(schemaExplorerBlock, "renderInvalidSchemaAttrItem(d, 'unknown')") {
+		t.Error("expected renderSchemaExplorer matched loop to delegate to renderInvalidSchemaAttrItem(d, 'unknown')")
+	}
+	if !strings.Contains(schemaExplorerBlock, "renderInvalidSchemaAttrItem(d, rt)") {
+		t.Error("expected renderSchemaExplorer unmatched loop to delegate to renderInvalidSchemaAttrItem(d, rt)")
+	}
+	if strings.Contains(schemaExplorerBlock, "schema-attr-invalid") {
+		t.Error("expected renderSchemaExplorer not to inline .schema-attr-invalid markup")
+	}
+
+	// renderPolicySourceLines must delegate banner, line error badges, and code lines to the shared helpers.
+	if strings.Count(policySourceBlock, "renderDiagnosticBanner(") < 2 {
+		t.Error("expected renderPolicySourceLines to call renderDiagnosticBanner in both live and fallback branches")
+	}
+	if strings.Count(policySourceBlock, "renderLineErrorBadge(") < 2 {
+		t.Error("expected renderPolicySourceLines to call renderLineErrorBadge in both live and fallback branches")
+	}
+	if strings.Count(policySourceBlock, "renderCodeLine(") < 5 {
+		t.Error("expected renderPolicySourceLines to delegate all code-line branches to renderCodeLine")
+	}
+	for _, forbid := range []string{
+		"diagnostic-banner-heading",
+		"diagnostic-list",
+		"diagnostic-jump-btn",
+		"bindDiagnosticJumpHandlers(",
+		"line-error-badge",
+		`class="code-line`,
+	} {
+		if strings.Contains(policySourceBlock, forbid) {
+			t.Errorf("expected renderPolicySourceLines not to inline %q", forbid)
+		}
+	}
+
+	// renderPatch must delegate all .code-line rows to renderCodeLine while preserving diff SR cues.
+	if strings.Count(patchBlock, "renderCodeLine(") < 3 {
+		t.Error("expected renderPatch to call renderCodeLine across skipped, empty, and diff branches")
+	}
+	if !strings.Contains(patchBlock, `<span class="sr-only">Added: </span>`) {
+		t.Error("expected renderPatch to preserve Added screen-reader diff cue")
+	}
+	if !strings.Contains(patchBlock, `<span class="sr-only">Removed: </span>`) {
+		t.Error("expected renderPatch to preserve Removed screen-reader diff cue")
+	}
+	if strings.Contains(patchBlock, `class="code-line`) {
+		t.Error("expected renderPatch not to inline .code-line markup")
 	}
 }
 

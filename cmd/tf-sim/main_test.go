@@ -1500,6 +1500,313 @@ func TestCLI_InvalidSeverityAndExceptionsFlags_ReturnExitError2(t *testing.T) {
 	}
 }
 
+func TestCLI_SeverityValidatedBeforeExceptions(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	planPath := filepath.Join("..", "..", "testdata", "plans", "aws_s3_unencrypted.json")
+	plansDir := filepath.Join("..", "..", "testdata", "plans")
+	missingYAML := filepath.Join(t.TempDir(), "nonexistent.yaml")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "Eval_InvalidSeverityBeforeMissingExceptions",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--fail-on-severity", "INVALID", "--exceptions", missingYAML},
+		},
+		{
+			name: "Backtest_InvalidSeverityBeforeMissingExceptions",
+			args: []string{"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--fail-on-severity", "INVALID", "--exceptions", missingYAML},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, tc.args, &stdout, &stderr)
+			if code != ExitError {
+				t.Fatalf("%s: expected ExitError (%d), got %d; stderr: %s", tc.name, ExitError, code, stderr.String())
+			}
+			errMsg := stderr.String()
+			if !strings.Contains(errMsg, "severity") {
+				t.Errorf("%s: expected severity threshold error first, got: %s", tc.name, errMsg)
+			}
+			if strings.Contains(errMsg, "loading exceptions") {
+				t.Errorf("%s: expected severity error before exceptions error, got: %s", tc.name, errMsg)
+			}
+		})
+	}
+}
+
+func TestCLI_WarnEntrypointAndFailOnWarn(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+
+	warnOnlyPolicy := filepath.Join(tmpDir, "warn_only.rego")
+	if err := os.WriteFile(warnOnlyPolicy, []byte(`package tfsim
+
+import rego.v1
+
+warn contains w if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not rc.change.after.tags
+	w := {
+		"rule_id": "AWS-S3-TAG-WARN-001",
+		"severity": "LOW",
+		"message": "S3 bucket should define tags",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["bucket"],
+			"suggested_value": "should-not-patch",
+			"description": "Advisory only"
+		}
+	}
+}
+`), 0o600); err != nil {
+		t.Fatalf("write warn_only.rego: %v", err)
+	}
+
+	mixedPolicy := filepath.Join(tmpDir, "mixed.rego")
+	if err := os.WriteFile(mixedPolicy, []byte(`package tfsim
+
+import rego.v1
+
+deny contains v if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.name == "blocked"
+	v := {
+		"rule_id": "AWS-S3-DENY-001",
+		"severity": "HIGH",
+		"message": "Blocking rule triggered",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+warn contains w if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not rc.change.after.tags
+	w := {
+		"rule_id": "AWS-S3-TAG-WARN-001",
+		"severity": "LOW",
+		"message": "S3 bucket should define tags",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`), 0o600); err != nil {
+		t.Fatalf("write mixed.rego: %v", err)
+	}
+
+	plansDir := filepath.Join(tmpDir, "plans")
+	if err := os.MkdirAll(plansDir, 0o755); err != nil {
+		t.Fatalf("mkdir plans: %v", err)
+	}
+	warnPlan := filepath.Join(plansDir, "warn_repo.json")
+	if err := os.WriteFile(warnPlan, []byte(`{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [{
+    "address": "aws_s3_bucket.untagged",
+    "mode": "managed",
+    "type": "aws_s3_bucket",
+    "name": "untagged",
+    "provider_name": "registry.terraform.io/hashicorp/aws",
+    "change": {"actions": ["create"], "before": null, "after": {"bucket": "untagged"}}
+  }]
+}`), 0o600); err != nil {
+		t.Fatalf("write warn_repo.json: %v", err)
+	}
+	passPlan := filepath.Join(tmpDir, "pass_plan.json")
+	if err := os.WriteFile(passPlan, []byte(`{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [{
+    "address": "aws_s3_bucket.tagged",
+    "mode": "managed",
+    "type": "aws_s3_bucket",
+    "name": "tagged",
+    "provider_name": "registry.terraform.io/hashicorp/aws",
+    "change": {"actions": ["create"], "before": null, "after": {"bucket": "tagged", "tags": {"env": "prod"}}}
+  }]
+}`), 0o600); err != nil {
+		t.Fatalf("write pass_plan.json: %v", err)
+	}
+	mixedPlan := filepath.Join(tmpDir, "mixed_plan.json")
+	if err := os.WriteFile(mixedPlan, []byte(`{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [{
+    "address": "aws_s3_bucket.blocked",
+    "mode": "managed",
+    "type": "aws_s3_bucket",
+    "name": "blocked",
+    "provider_name": "registry.terraform.io/hashicorp/aws",
+    "change": {"actions": ["create"], "before": null, "after": {"bucket": "blocked"}}
+  }]
+}`), 0o600); err != nil {
+		t.Fatalf("write mixed_plan.json: %v", err)
+	}
+
+	waiverFile := filepath.Join(tmpDir, "waivers.yaml")
+	if err := os.WriteFile(waiverFile, []byte(`exceptions:
+  - rule_id: "AWS-S3-TAG-WARN-001"
+    resource_address: "aws_s3_bucket.untagged"
+    reason: "Waived advisory tagging rule"
+    expires: "2099-01-01"
+`), 0o600); err != nil {
+		t.Fatalf("write waivers.yaml: %v", err)
+	}
+
+	tfDir := filepath.Join(tmpDir, "tf")
+	if err := os.MkdirAll(tfDir, 0o755); err != nil {
+		t.Fatalf("mkdir tf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(`resource "aws_s3_bucket" "untagged" {
+  bucket = "untagged"
+}
+`), 0o600); err != nil {
+		t.Fatalf("write main.tf: %v", err)
+	}
+
+	// 1. tf-sim verify on warn-only policy with schema + pass/fail fixtures exits 0.
+	t.Run("Verify_WarnOnlyWithFixtures_Exits0", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"verify", "--policy", warnOnlyPolicy, "--schema", schemaPath,
+			"--pass-fixtures", passPlan, "--fail-fixtures", warnPlan,
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (0), got %d; stdout: %s; stderr: %s", code, stdout.String(), stderr.String())
+		}
+	})
+
+	// 2. tf-sim eval on warn-only policy exits 0 by default and prints warnings.
+	t.Run("Eval_WarnOnly_DefaultExits0", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval", "--policy", warnOnlyPolicy, "--plan", warnPlan, "--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (0), got %d; stderr: %s", code, stderr.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal eval json: %v", err)
+		}
+		if !res.Passed || len(res.Violations) != 0 || len(res.Warnings) != 1 {
+			t.Errorf("unexpected eval result: %+v", res)
+		}
+	})
+
+	// 3. tf-sim eval --fail-on-warn on warn-only policy exits 1.
+	t.Run("Eval_WarnOnly_FailOnWarnExits1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval", "--policy", warnOnlyPolicy, "--plan", warnPlan, "--fail-on-warn", "--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (1), got %d; stderr: %s", code, stderr.String())
+		}
+	})
+
+	// 4. tf-sim eval --fail-on-warn --exceptions suppresses matching warning and exits 0.
+	t.Run("Eval_WarnOnly_FailOnWarnWithActiveWaiverExits0", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval", "--policy", warnOnlyPolicy, "--plan", warnPlan, "--fail-on-warn", "--exceptions", waiverFile, "--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (0), got %d; stderr: %s", code, stderr.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal eval json: %v", err)
+		}
+		if !res.Passed || len(res.Warnings) != 0 || len(res.WaivedWarnings) != 1 {
+			t.Errorf("unexpected waived eval result: %+v", res)
+		}
+	})
+
+	// 5. Mixed deny + warn across all 4 formats.
+	t.Run("Eval_MixedPolicy_AllFormats", func(t *testing.T) {
+		for _, format := range []string{"table", "json", "markdown", "sarif"} {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, []string{
+				"eval", "--policy", mixedPolicy, "--plan", mixedPlan, "--format", format,
+			}, &stdout, &stderr)
+			if code != ExitViolation {
+				t.Fatalf("format %s: expected ExitViolation (1), got %d; stderr: %s", format, code, stderr.String())
+			}
+			out := stdout.String()
+			if !strings.Contains(out, "AWS-S3-DENY-001") || !strings.Contains(out, "AWS-S3-TAG-WARN-001") {
+				t.Errorf("format %s: expected both deny and warn rule IDs in output, got:\n%s", format, out)
+			}
+		}
+	})
+
+	// 6. Backtest: warn-only exits 0 by default (BlockedPlansCount=0, TotalWarnings=1) and exits 1 with --fail-on-warn.
+	t.Run("Backtest_WarnOnly_DefaultVsFailOnWarn", func(t *testing.T) {
+		var outDefault, errDefault bytes.Buffer
+		code := Execute(ctx, []string{
+			"backtest", "--policy", warnOnlyPolicy, "--plans-dir", plansDir, "--format", "json",
+		}, &outDefault, &errDefault)
+		if code != ExitOK {
+			t.Fatalf("backtest default expected ExitOK (0), got %d; stderr: %s", code, errDefault.String())
+		}
+		var repDefault model.BlastRadiusReport
+		if err := json.Unmarshal(outDefault.Bytes(), &repDefault); err != nil {
+			t.Fatalf("unmarshal backtest default json: %v", err)
+		}
+		if repDefault.BlockedPlansCount != 0 || repDefault.TotalWarnings != 1 || repDefault.WarnedPlansCount != 1 {
+			t.Errorf("unexpected default backtest report: %+v", repDefault)
+		}
+
+		var outFail, errFail bytes.Buffer
+		code = Execute(ctx, []string{
+			"backtest", "--policy", warnOnlyPolicy, "--plans-dir", plansDir, "--fail-on-warn", "--format", "json",
+		}, &outFail, &errFail)
+		if code != ExitViolation {
+			t.Fatalf("backtest --fail-on-warn expected ExitViolation (1), got %d; stderr: %s", code, errFail.String())
+		}
+		var repFail model.BlastRadiusReport
+		if err := json.Unmarshal(outFail.Bytes(), &repFail); err != nil {
+			t.Fatalf("unmarshal backtest --fail-on-warn json: %v", err)
+		}
+		if repFail.BlockedPlansCount != 1 || !repFail.FailOnWarn {
+			t.Errorf("unexpected --fail-on-warn backtest report: %+v", repFail)
+		}
+	})
+
+	// 7. Remediate ignores advisory warnings and generates 0 patches.
+	t.Run("Remediate_WarnOnly_DoesNotPatch", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate", "--policy", warnOnlyPolicy, "--plan", warnPlan, "--tf-dir", tfDir, "--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("remediate expected ExitOK (0), got %d; stderr: %s", code, stderr.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(stdout.Bytes(), &patches); err != nil {
+			t.Fatalf("unmarshal remediate json: %v", err)
+		}
+		if len(patches) != 0 {
+			t.Errorf("expected 0 patches for advisory warn rules, got %d: %+v", len(patches), patches)
+		}
+	})
+}
+
 type cliJUnitTestSuites struct {
 	XMLName  xml.Name `xml:"testsuites"`
 	Tests    int      `xml:"tests,attr"`

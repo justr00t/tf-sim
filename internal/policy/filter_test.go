@@ -151,4 +151,21 @@ func TestRuleFilter_ValidationErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ExceedsMaxPatternCount", func(t *testing.T) {
+		t.Parallel()
+		include := make([]string, 5001)
+		exclude := make([]string, 5000)
+		for i := range include {
+			include[i] = "aws-s3-*"
+		}
+		for i := range exclude {
+			exclude[i] = "gcp-kms-*"
+		}
+		if _, err := policy.NewRuleFilter(include, exclude); err == nil {
+			t.Fatal("NewRuleFilter exceeding max pattern count expected error, got nil")
+		} else if !strings.Contains(err.Error(), "exceeding maximum of 10000") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
 }

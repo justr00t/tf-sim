@@ -1455,6 +1455,156 @@ func (s *Server) handlePostBacktest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+type remediationBaselineOptions struct {
+	policyPath           string
+	corpusDir            string
+	plansDir             string
+	reposDir             string
+	fallbackBrokenPolicy bool
+	includeOriginalHCL   bool
+}
+
+type remediationBaseline struct {
+	policyRel     string
+	corpusRel     string
+	reposRel      string
+	reposAbs      string
+	startTime     time.Time
+	rawSnapshots  []*model.PlanSnapshot
+	rawBacktest   *model.BlastRadiusReport
+	patchViews    []PatchView
+	rawPatches    []model.RemediationPatch
+	skipped       []model.RemediationDiagnostic
+	allViolations []model.PolicyViolation
+}
+
+func (b *remediationBaseline) precomputedInputs() *precomputedWorkspaceInputs {
+	return &precomputedWorkspaceInputs{
+		startTime:     b.startTime,
+		reposRel:      b.reposRel,
+		rawSnapshots:  b.rawSnapshots,
+		rawBacktest:   b.rawBacktest,
+		patchViews:    b.patchViews,
+		skipped:       b.skipped,
+		allViolations: b.allViolations,
+	}
+}
+
+func (s *Server) rejectForbiddenWrite(w http.ResponseWriter, requestWrite bool) bool {
+	if !requestWrite || s.cfg.AllowWrite {
+		return false
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{
+		"error": "disk writes are disabled; start server with --allow-write to permit mutating .tf files on disk",
+		"code":  "write_forbidden",
+	})
+	return true
+}
+
+func (s *Server) prepareRemediationBaseline(ctx context.Context, opts remediationBaselineOptions) (*remediationBaseline, error) {
+	policyRel := s.getActivePolicyRel()
+	if strings.TrimSpace(opts.policyPath) != "" {
+		_, rel, err := s.resolvePolicyFileRel(opts.policyPath)
+		if err != nil {
+			return nil, err
+		}
+		policyRel = rel
+	} else if opts.fallbackBrokenPolicy && strings.HasSuffix(policyRel, "broken_fail_open.rego") {
+		// Ensure we apply against the valid baseline policy if currently on broken_fail_open.rego.
+		if _, defRel, err := s.ResolveWorkspaceRel(s.defaultPolicyPath()); err == nil {
+			policyRel = defRel
+		}
+	}
+
+	corpusRel := s.defaultCorpusDir()
+	rawCorpus := strings.TrimSpace(opts.corpusDir)
+	if rawCorpus == "" {
+		rawCorpus = strings.TrimSpace(opts.plansDir)
+	}
+	if rawCorpus != "" {
+		_, rel, err := s.ResolveWorkspaceRel(rawCorpus)
+		if err != nil {
+			return nil, err
+		}
+		corpusRel = rel
+	}
+
+	reposRel := s.defaultReposDir()
+	if strings.TrimSpace(opts.reposDir) != "" {
+		_, rel, err := s.ResolveWorkspaceRel(opts.reposDir)
+		if err != nil {
+			return nil, err
+		}
+		reposRel = rel
+	}
+
+	policyAbs, _, err := s.resolvePolicyFileRel(policyRel)
+	if err != nil {
+		return nil, err
+	}
+	if _, statErr := os.Stat(policyAbs); statErr != nil {
+		return nil, statErr
+	}
+
+	corpusAbs, _, err := s.ResolveWorkspaceRel(corpusRel)
+	if err != nil {
+		return nil, err
+	}
+	reposAbs, _, err := s.ResolveWorkspaceRel(reposRel)
+	if err != nil {
+		return nil, err
+	}
+
+	startTime := time.Now()
+
+	// Load raw (unremediated) snapshots to generate patches for all underlying violations.
+	rawSnapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, false)
+	if err != nil {
+		return nil, err
+	}
+
+	rawBacktest, err := s.runner.RunBacktest(ctx, []string{policyAbs}, rawSnapshots)
+	if err != nil {
+		return nil, err
+	}
+
+	patchViews, rawPatches, skipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, rawBacktest, opts.includeOriginalHCL)
+	if err != nil {
+		return nil, err
+	}
+
+	return &remediationBaseline{
+		policyRel:     policyRel,
+		corpusRel:     corpusRel,
+		reposRel:      reposRel,
+		reposAbs:      reposAbs,
+		startTime:     startTime,
+		rawSnapshots:  rawSnapshots,
+		rawBacktest:   rawBacktest,
+		patchViews:    patchViews,
+		rawPatches:    rawPatches,
+		skipped:       skipped,
+		allViolations: allViolations,
+	}, nil
+}
+
+func filterPatches(patchViews []PatchView, rawPatches []model.RemediationPatch, filterAddr, filterKey string) ([]PatchView, []model.RemediationPatch) {
+	if filterAddr == "" && filterKey == "" {
+		return patchViews, rawPatches
+	}
+	var filteredViews []PatchView
+	var filteredRaw []model.RemediationPatch
+	for i, pv := range patchViews {
+		if (filterAddr != "" && pv.ResourceAddress == filterAddr) || (filterKey != "" && pv.Key == filterKey) {
+			filteredViews = append(filteredViews, pv)
+			if i < len(rawPatches) {
+				filteredRaw = append(filteredRaw, rawPatches[i])
+			}
+		}
+	}
+	return filteredViews, filteredRaw
+}
+
 // handlePostRemediate handles POST /api/remediate.
 func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -1464,102 +1614,24 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	policyRel := s.getActivePolicyRel()
-	if strings.TrimSpace(req.PolicyPath) != "" {
-		_, rel, err := s.resolvePolicyFileRel(req.PolicyPath)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		policyRel = rel
-	}
-
-	corpusRel := s.defaultCorpusDir()
-	rawCorpus := strings.TrimSpace(req.CorpusDir)
-	if rawCorpus == "" {
-		rawCorpus = strings.TrimSpace(req.PlansDir)
-	}
-	if rawCorpus != "" {
-		_, rel, err := s.ResolveWorkspaceRel(rawCorpus)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		corpusRel = rel
-	}
-
-	reposRel := s.defaultReposDir()
-	if strings.TrimSpace(req.ReposDir) != "" {
-		_, rel, err := s.ResolveWorkspaceRel(req.ReposDir)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		reposRel = rel
-	}
-
-	policyAbs, _, err := s.resolvePolicyFileRel(policyRel)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	if _, statErr := os.Stat(policyAbs); statErr != nil {
-		s.writeError(w, statErr)
-		return
-	}
-
-	corpusAbs, _, err := s.ResolveWorkspaceRel(corpusRel)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	reposAbs, _, err := s.ResolveWorkspaceRel(reposRel)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-
-	startTime := time.Now()
-
-	// Load raw (unremediated) snapshots to generate patches for all underlying violations.
-	snapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, false)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-
-	backtestRep, err := s.runner.RunBacktest(ctx, []string{policyAbs}, snapshots)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-
 	opts := parseWorkspaceResponseOptions(r)
-	allPatchViews, rawPatches, allSkipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, backtestRep, opts.includeOriginalHCL)
+	baseline, err := s.prepareRemediationBaseline(ctx, remediationBaselineOptions{
+		policyPath:         req.PolicyPath,
+		corpusDir:          req.CorpusDir,
+		plansDir:           req.PlansDir,
+		reposDir:           req.ReposDir,
+		includeOriginalHCL: opts.includeOriginalHCL,
+	})
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	patchViews := allPatchViews
-	skipped := allSkipped
 
 	// Filter if ResourceAddress or PatchKey was requested.
 	filterAddr := strings.TrimSpace(req.ResourceAddress)
 	filterKey := strings.TrimSpace(req.PatchKey)
-	if filterAddr != "" || filterKey != "" {
-		var filteredViews []PatchView
-		var filteredRaw []model.RemediationPatch
-		for i, pv := range patchViews {
-			if (filterAddr != "" && pv.ResourceAddress == filterAddr) || (filterKey != "" && pv.Key == filterKey) {
-				filteredViews = append(filteredViews, pv)
-				if i < len(rawPatches) {
-					filteredRaw = append(filteredRaw, rawPatches[i])
-				}
-			}
-		}
-		patchViews = filteredViews
-		rawPatches = filteredRaw
-	}
+	patchViews, rawPatches := filterPatches(baseline.patchViews, baseline.rawPatches, filterAddr, filterKey)
+	skipped := baseline.skipped
 	if filterAddr != "" {
 		filteredSkipped := make([]model.RemediationDiagnostic, 0)
 		for _, d := range skipped {
@@ -1573,11 +1645,7 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		skipped = []model.RemediationDiagnostic{}
 	}
 
-	if req.Write && !s.cfg.AllowWrite {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "disk writes are disabled; start server with --allow-write to permit mutating .tf files on disk",
-			"code":  "write_forbidden",
-		})
+	if s.rejectForbiddenWrite(w, req.Write) {
 		return
 	}
 
@@ -1585,7 +1653,7 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 	writtenToDisk := false
 	if req.Apply || req.Write {
 		applied = true
-		writtenToDisk, err = s.applyPatchesInternal(ctx, reposAbs, patchViews, rawPatches, allViolations, req.Write)
+		writtenToDisk, err = s.applyPatchesInternal(ctx, baseline.reposAbs, patchViews, rawPatches, baseline.allViolations, req.Write)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -1595,15 +1663,7 @@ func (s *Server) handlePostRemediate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, corpusRel, opts, &precomputedWorkspaceInputs{
-		startTime:     startTime,
-		reposRel:      reposRel,
-		rawSnapshots:  snapshots,
-		rawBacktest:   backtestRep,
-		patchViews:    allPatchViews,
-		skipped:       allSkipped,
-		allViolations: allViolations,
-	})
+	wsResp, err := s.assembleWorkspaceState(ctx, baseline.policyRel, baseline.corpusRel, opts, baseline.precomputedInputs())
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1632,11 +1692,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Write && !s.cfg.AllowWrite {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "disk writes are disabled; start server with --allow-write to permit mutating .tf files on disk",
-			"code":  "write_forbidden",
-		})
+	if s.rejectForbiddenWrite(w, req.Write) {
 		return
 	}
 
@@ -1657,68 +1713,12 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	policyRel := s.getActivePolicyRel()
-	if strings.TrimSpace(req.PolicyPath) != "" {
-		_, rel, err := s.resolvePolicyFileRel(req.PolicyPath)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		policyRel = rel
-	} else {
-		// Ensure we apply against the valid baseline policy if currently on broken_fail_open.rego.
-		if strings.HasSuffix(policyRel, "broken_fail_open.rego") {
-			if _, defRel, err := s.ResolveWorkspaceRel(s.defaultPolicyPath()); err == nil {
-				policyRel = defRel
-			}
-		}
-	}
-
-	reposRel := s.defaultReposDir()
-	if strings.TrimSpace(req.ReposDir) != "" {
-		_, rel, err := s.ResolveWorkspaceRel(req.ReposDir)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		reposRel = rel
-	}
-
-	policyAbs, _, err := s.resolvePolicyFileRel(policyRel)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	if _, statErr := os.Stat(policyAbs); statErr != nil {
-		s.writeError(w, statErr)
-		return
-	}
-
-	corpusAbs, _, err := s.ResolveWorkspaceRel(s.defaultCorpusDir())
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	reposAbs, _, err := s.ResolveWorkspaceRel(reposRel)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-
-	startTime := time.Now()
-
-	rawSnapshots, err := s.loadCorpusSnapshots(ctx, corpusAbs, false)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	rawBacktest, err := s.runner.RunBacktest(ctx, []string{policyAbs}, rawSnapshots)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-
-	patchViews, rawPatches, skipped, allViolations, err := s.generateCorpusPatches(ctx, reposAbs, rawBacktest, opts.includeOriginalHCL)
+	baseline, err := s.prepareRemediationBaseline(ctx, remediationBaselineOptions{
+		policyPath:           req.PolicyPath,
+		reposDir:             req.ReposDir,
+		fallbackBrokenPolicy: true,
+		includeOriginalHCL:   opts.includeOriginalHCL,
+	})
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -1729,30 +1729,19 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 	if filterKey == "" && strings.TrimSpace(req.Repo) != "" && strings.TrimSpace(req.Repo) != "all" {
 		filterKey = strings.TrimSpace(req.Repo)
 	}
-	targetViews := patchViews
-	targetRaw := rawPatches
-	targetViolations := allViolations
+	targetViews, targetRaw := filterPatches(baseline.patchViews, baseline.rawPatches, filterAddr, filterKey)
+	targetViolations := baseline.allViolations
 
 	if filterAddr != "" || filterKey != "" {
-		targetViews = nil
-		targetRaw = nil
 		targetViolations = nil
-		for i, pv := range patchViews {
-			if (filterAddr != "" && pv.ResourceAddress == filterAddr) || (filterKey != "" && pv.Key == filterKey) {
-				targetViews = append(targetViews, pv)
-				if i < len(rawPatches) {
-					targetRaw = append(targetRaw, rawPatches[i])
-				}
-			}
-		}
-		for _, v := range allViolations {
+		for _, v := range baseline.allViolations {
 			if filterAddr != "" && v.ResourceAddress == filterAddr {
 				targetViolations = append(targetViolations, v)
 			}
 		}
 		if len(targetViolations) == 0 && len(targetViews) > 0 {
 			for _, pv := range targetViews {
-				for _, v := range allViolations {
+				for _, v := range baseline.allViolations {
 					if v.ResourceAddress == pv.ResourceAddress {
 						targetViolations = append(targetViolations, v)
 					}
@@ -1761,14 +1750,14 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writtenToDisk, err := s.applyPatchesInternal(ctx, reposAbs, targetViews, targetRaw, targetViolations, req.Write)
+	writtenToDisk, err := s.applyPatchesInternal(ctx, baseline.reposAbs, targetViews, targetRaw, targetViolations, req.Write)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
 
 	s.mu.Lock()
-	s.activePolicyRel = policyRel
+	s.activePolicyRel = baseline.policyRel
 	if filterAddr == "" && filterKey == "" {
 		s.forcedState = StateEnforceReady
 	} else {
@@ -1776,15 +1765,7 @@ func (s *Server) handlePostApply(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	wsResp, err := s.assembleWorkspaceState(ctx, policyRel, s.defaultCorpusDir(), opts, &precomputedWorkspaceInputs{
-		startTime:     startTime,
-		reposRel:      reposRel,
-		rawSnapshots:  rawSnapshots,
-		rawBacktest:   rawBacktest,
-		patchViews:    patchViews,
-		skipped:       skipped,
-		allViolations: allViolations,
-	})
+	wsResp, err := s.assembleWorkspaceState(ctx, baseline.policyRel, baseline.corpusRel, opts, baseline.precomputedInputs())
 	if err != nil {
 		s.writeError(w, err)
 		return
