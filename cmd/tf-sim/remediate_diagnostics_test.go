@@ -124,6 +124,7 @@ resource "google_sql_database_instance" "advisory_sql" {
   name                       = "badstorage01"
   https_traffic_only_enabled = false
   min_tls_version            = "TLS1_0"
+  allow_nested_items_to_be_public = true
 }
 
 resource "azurerm_mssql_server" "bad" {
@@ -329,8 +330,9 @@ resource "google_compute_firewall" "bad" {
 				"change": map[string]any{
 					"actions": []string{"create"},
 					"after": map[string]any{
-						"https_traffic_only_enabled": false,
-						"min_tls_version":            "TLS1_0",
+						"https_traffic_only_enabled":      false,
+						"min_tls_version":                 "TLS1_0",
+						"allow_nested_items_to_be_public": true,
 					},
 				},
 			},

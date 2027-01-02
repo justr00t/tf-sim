@@ -1,10 +1,11 @@
 # Starter Policy Pack - Azure Non-Compliant Infrastructure Fixture
-# Covers all 8 Azure starter policy rules (explicit non-compliant + missing attributes)
+# Covers all 9 Azure starter policy rules (explicit non-compliant + missing attributes)
 
 resource "azurerm_storage_account" "explicit_bad" {
   name                       = "badstorage01"
   https_traffic_only_enabled = false
   min_tls_version            = "TLS1_0"
+  allow_nested_items_to_be_public = true
 }
 
 resource "azurerm_storage_account" "missing_attrs" {

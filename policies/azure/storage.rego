@@ -60,3 +60,37 @@ deny contains violation if {
 has_storage_min_tls(rc) if {
 	rc.change.after.min_tls_version == "TLS1_2"
 }
+
+# Rule 15: Disallow public access to nested items (blobs/containers) on Azure Storage Accounts
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	not is_delete(rc)
+	not is_storage_public_access_unknown(rc)
+	not has_storage_public_access_disabled(rc)
+	violation := {
+		"rule_id": "azure-storage-public-access",
+		"severity": "HIGH",
+		"message": sprintf("Azure Storage Account %s must set allow_nested_items_to_be_public = false", [rc.address]),
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["allow_nested_items_to_be_public"],
+			"suggested_value": false,
+			"description": "Set allow_nested_items_to_be_public = false on the azurerm_storage_account resource",
+		},
+	}
+}
+
+is_storage_public_access_unknown(rc) if {
+	rc.change.after_unknown.allow_nested_items_to_be_public == true
+}
+
+is_storage_public_access_unknown(rc) if {
+	rc.after_unknown.allow_nested_items_to_be_public == true
+}
+
+has_storage_public_access_disabled(rc) if {
+	rc.change.after.allow_nested_items_to_be_public == false
+}
