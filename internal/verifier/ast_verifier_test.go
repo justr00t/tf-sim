@@ -2991,3 +2991,400 @@ deny contains violation if {
 		})
 	}
 }
+
+func TestVerifyPolicy_TypeAttributeDoesNotTriggerUnknownResourceType(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := model.ProviderSchemaMap{
+		"aws_security_group_rule": {
+			ResourceType: "aws_security_group_rule",
+			Attributes: map[string]model.AttributeDef{
+				"type":        {Name: "type", Type: "string", Required: true},
+				"cidr_blocks": {Name: "cidr_blocks", Type: "list", Optional: true},
+			},
+		},
+		"kubernetes_service": {
+			ResourceType: "kubernetes_service",
+			NestedBlocks: map[string]model.ResourceSchema{
+				"spec": {
+					Attributes: map[string]model.AttributeDef{
+						"type": {Name: "type", Type: "string", Optional: true},
+					},
+					NestedBlocks: map[string]model.ResourceSchema{
+						"port": {
+							Attributes: map[string]model.AttributeDef{
+								"type": {Name: "type", Type: "string", Optional: true},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	content := `package tfsim
+
+import rego.v1
+
+# 1. Direct rc.change.after.type equality
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_security_group_rule"
+	rc.change.after.type == "ingress"
+	violation := {
+		"rule_id": "AWS-SG-TYPE-EQ",
+		"severity": "HIGH",
+		"message": "ingress rule check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+# 2. Direct rc.change.after.type membership (array and set)
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_security_group_rule"
+	rc.change.after.type in ["ingress", "egress"]
+	rc.change.after.type in {"ingress", "egress"}
+	violation := {
+		"rule_id": "AWS-SG-TYPE-IN",
+		"severity": "HIGH",
+		"message": "ingress/egress rule check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+# 3. Nested block alias spec.type equality and membership
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "kubernetes_service"
+	some spec in rc.change.after.spec
+	spec.type == "LoadBalancer"
+	spec.type in ["LoadBalancer", "NodePort"]
+	violation := {
+		"rule_id": "K8S-SVC-LB",
+		"severity": "HIGH",
+		"message": "LoadBalancer service check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+# 4. Out-of-order Rego unification and multi-hop aliases
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "kubernetes_service"
+	alias.type == "LoadBalancer"
+	p.type == "TCP"
+	p = s.port[_]
+	alias = s
+	s = rc.change.after.spec[_]
+	violation := {
+		"rule_id": "K8S-SVC-OUT-OF-ORDER",
+		"severity": "MEDIUM",
+		"message": "out-of-order unification check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+# 4b. Multi-hop some...in aliases
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "kubernetes_service"
+	some s in rc.change.after.spec
+	some p in s.port
+	alias := s
+	alias.type == "LoadBalancer"
+	p.type == "TCP"
+	violation := {
+		"rule_id": "K8S-SVC-MULTIHOP",
+		"severity": "MEDIUM",
+		"message": "multi-hop alias check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+# 5. Non-resource bindings: data ref, non-resource_changes input field, literal object, object.get
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_security_group_rule"
+	cfg := data.sg_config
+	cfg.type == "strict"
+	v := input.variables.rule_mode
+	v.type == "enforced"
+	obj := {"type": "ingress"}
+	obj.type == "ingress"
+	extracted := object.get(rc.change.after, "type", "ingress")
+	extracted == "ingress"
+	violation := {
+		"rule_id": "AWS-SG-NON-RESOURCE-VARS",
+		"severity": "LOW",
+		"message": "non-resource var bindings check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+# 6. Four-segment input.resource_changes[_].type and parameterized helper rule
+is_ingress_sg_rule(rc) if {
+	rc.type == "aws_security_group_rule"
+	rc.change.after.type == "ingress"
+}
+
+deny contains violation if {
+	input.resource_changes[_].type == "aws_security_group_rule"
+	some rc in input.resource_changes
+	is_ingress_sg_rule(rc)
+	violation := {
+		"rule_id": "AWS-SG-HELPER",
+		"severity": "MEDIUM",
+		"message": "helper and 4-segment ref check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+		Path:    "type_attributes_valid.rego",
+		Content: []byte(content),
+	}, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Errorf("expected Valid == true and 0 diagnostics for valid .type attribute checks, got Valid=%v, diags=%+v", res.Valid, res.Diagnostics)
+	}
+}
+
+func TestVerifyPolicy_TypeAttributeRegressions(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := model.ProviderSchemaMap{
+		"aws_s3_bucket": {
+			ResourceType: "aws_s3_bucket",
+			Attributes: map[string]model.AttributeDef{
+				"bucket": {Name: "bucket", Type: "string", Optional: true},
+			},
+		},
+		"aws_security_group_rule": {
+			ResourceType: "aws_security_group_rule",
+			Attributes: map[string]model.AttributeDef{
+				"type": {Name: "type", Type: "string", Required: true},
+			},
+		},
+		"kubernetes_service": {
+			ResourceType: "kubernetes_service",
+			NestedBlocks: map[string]model.ResourceSchema{
+				"metadata": {
+					Attributes: map[string]model.AttributeDef{
+						"name": {Name: "name", Type: "string", Optional: true},
+					},
+				},
+			},
+		},
+	}
+
+	v := verifier.NewVerifier()
+
+	t.Run("UnknownResourceTypeOnInvalidRcTypeAndMembershipAndFourSegment", func(t *testing.T) {
+		t.Parallel()
+
+		content := `package tfsim
+
+import rego.v1
+
+helper_unknown(rc) if {
+	rc.type == "aws_helper_unknown"
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_unknown_eq"
+	rc.type in ["aws_s3_bucket", "aws_unknown_in"]
+	input.resource_changes[_].type == "aws_unknown_four_seg"
+	violation := {
+		"rule_id": "UNKNOWN-TYPE-REGRESSION",
+		"severity": "HIGH",
+		"message": "unknown resource types",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	helper_unknown(rc)
+	violation := {
+		"rule_id": "UNKNOWN-HELPER-TYPE-REGRESSION",
+		"severity": "HIGH",
+		"message": "unknown helper resource type",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+			Path:    "unknown_types.rego",
+			Content: []byte(content),
+		}, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for unknown resource types, got true")
+		}
+
+		expected := map[string]int{
+			"aws_helper_unknown":   6,
+			"aws_unknown_eq":       11,
+			"aws_unknown_in":       12,
+			"aws_unknown_four_seg": 13,
+		}
+		found := make(map[string]int)
+		for _, d := range res.Diagnostics {
+			if strings.Contains(d.Message, "Unknown resource type") && d.Severity == "ERROR" {
+				found[d.ResourceType] = d.Line
+			}
+		}
+		for rt, wantLine := range expected {
+			gotLine, ok := found[rt]
+			if !ok {
+				t.Errorf("expected Unknown resource type diagnostic for %q, got diagnostics: %+v", rt, res.Diagnostics)
+				continue
+			}
+			if gotLine != wantLine {
+				t.Errorf("expected line %d for %q, got line %d", wantLine, rt, gotLine)
+			}
+		}
+	})
+
+	t.Run("InvalidTypeAttributeFlagsSchemaErrorNotUnknownResourceType", func(t *testing.T) {
+		t.Parallel()
+
+		content := `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.change.after.type == "standard"
+	violation := {
+		"rule_id": "INVALID-TYPE-ATTR-001",
+		"severity": "HIGH",
+		"message": "aws_s3_bucket has no type attribute",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "kubernetes_service"
+	some meta in rc.change.after.metadata
+	meta.type == "ClusterIP"
+	violation := {
+		"rule_id": "INVALID-NESTED-TYPE-ATTR-001",
+		"severity": "HIGH",
+		"message": "kubernetes_service.metadata has no type attribute",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+			Path:    "invalid_type_attr.rego",
+			Content: []byte(content),
+		}, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for invalid .type schema attributes, got true")
+		}
+
+		var foundS3TypeAttr, foundK8sMetaTypeAttr bool
+		for _, d := range res.Diagnostics {
+			if strings.Contains(d.Message, "Unknown resource type") {
+				t.Errorf("unexpected Unknown resource type diagnostic: %+v", d)
+			}
+			if d.ResourceType == "aws_s3_bucket" && d.InvalidPath == "type" && d.Severity == "ERROR" {
+				foundS3TypeAttr = true
+			}
+			if d.ResourceType == "kubernetes_service" && d.InvalidPath == "type" && d.Severity == "ERROR" {
+				foundK8sMetaTypeAttr = true
+			}
+		}
+		if !foundS3TypeAttr {
+			t.Errorf("expected schema ERROR diagnostic for aws_s3_bucket.type, got: %+v", res.Diagnostics)
+		}
+		if !foundK8sMetaTypeAttr {
+			t.Errorf("expected schema ERROR diagnostic for kubernetes_service.metadata.type, got: %+v", res.Diagnostics)
+		}
+	})
+}
+
+func TestVerifyPolicy_NestedCallArgTypeCheckNotResource(t *testing.T) {
+	t.Parallel()
+
+	schemas := model.ProviderSchemaMap{
+		"aws_security_group_rule": {
+			ResourceType: "aws_security_group_rule",
+			Attributes: map[string]model.AttributeDef{
+				"type": {Name: "type", Type: "string"},
+			},
+		},
+	}
+
+	policy := model.PolicyContent{
+		Path: "nested_call_type.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+pick_first(items) := items[0]
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_security_group_rule"
+	entry := pick_first([rc.change.after])
+	entry.type == "ingress"
+	msg := {
+		"rule_id": "AWS-NESTED-CALL-001",
+		"severity": "HIGH",
+		"message": "nested call arg must not be treated as resource type",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(context.Background(), policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+	}
+}
