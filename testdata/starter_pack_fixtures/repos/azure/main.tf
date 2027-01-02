@@ -1,5 +1,5 @@
 # Starter Policy Pack - Azure Non-Compliant Infrastructure Fixture
-# Covers all 8 Azure starter policy rules (explicit non-compliant + missing attributes)
+# Covers all 9 Azure starter policy rules (explicit non-compliant + missing attributes)
 
 resource "azurerm_storage_account" "explicit_bad" {
   name                       = "badstorage01"
@@ -39,4 +39,13 @@ resource "azurerm_key_vault" "explicit_bad" {
 
 resource "azurerm_key_vault" "missing_attrs" {
   name = "missing-kv-01"
+}
+
+resource "azurerm_kubernetes_cluster" "explicit_bad" {
+  name                              = "bad-aks-01"
+  role_based_access_control_enabled = false
+}
+
+resource "azurerm_kubernetes_cluster" "missing_attrs" {
+  name = "missing-aks-01"
 }

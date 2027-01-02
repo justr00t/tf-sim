@@ -315,6 +315,7 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 			{"azure-kv-softdel", "azurerm_key_vault", true, []string{"soft_delete_retention_days"}, 90},
 			{"azure-kv-purge", "azurerm_key_vault", true, []string{"purge_protection_enabled"}, true},
 			{"azure-kv-rbac", "azurerm_key_vault", true, []string{"enable_rbac_authorization"}, true},
+			{"azure-aks-rbac", "azurerm_kubernetes_cluster", true, []string{"role_based_access_control_enabled"}, true},
 		},
 		"gcp_fail.json": {
 			{"gcp-storage-ubla", "google_storage_bucket", true, []string{"uniform_bucket_level_access"}, true},

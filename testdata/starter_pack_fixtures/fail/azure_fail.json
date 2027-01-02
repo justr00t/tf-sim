@@ -155,6 +155,73 @@
         },
         "after_unknown": {}
       }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.explicit_bad",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "explicit_bad",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "bad-aks-01",
+          "role_based_access_control_enabled": false
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.missing_attrs",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "missing_attrs",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "missing-aks-01"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.deleted_bad",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "deleted_bad",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "deleted-aks-01",
+          "role_based_access_control_enabled": false
+        },
+        "after": {
+          "name": "deleted-aks-01",
+          "role_based_access_control_enabled": false
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_kubernetes_cluster.after_unknown",
+      "mode": "managed",
+      "type": "azurerm_kubernetes_cluster",
+      "name": "after_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "unknown-aks-01"
+        },
+        "after_unknown": {
+          "role_based_access_control_enabled": true
+        }
+      }
     }
   ],
   "configuration": {
