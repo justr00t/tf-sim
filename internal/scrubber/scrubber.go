@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -585,7 +586,7 @@ func validateOutPath(outPath string) error {
 		if !lfi.Mode().IsRegular() {
 			return fmt.Errorf("output path is not a regular file: %s", outPath)
 		}
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect output path %s: %w", outPath, err)
 	}
 

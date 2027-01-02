@@ -293,12 +293,10 @@ func (r *Runner) runBacktestWithEvalFn(
 	g.SetLimit(concurrency)
 
 	for i, snap := range snapshots {
-		idx := i
-		s := snap
 		g.Go(func() error {
-			res, err := evalFn(gctx, s)
+			res, err := evalFn(gctx, snap)
 			if err != nil {
-				return fmt.Errorf("evaluating plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
+				return fmt.Errorf("evaluating plan %s (repo %s): %w", snap.SnapshotID, snap.RepoName, err)
 			}
 			if !r.defaultEvaluator {
 				if r.ruleFilter != nil {
@@ -309,10 +307,10 @@ func (r *Runner) runBacktestWithEvalFn(
 				}
 				res, err = policy.ApplyEvalGovernanceWithOptions(res, canonicalThreshold, r.failOnWarn, r.exceptions, evalNow)
 				if err != nil {
-					return fmt.Errorf("applying governance to plan %s (repo %s): %w", s.SnapshotID, s.RepoName, err)
+					return fmt.Errorf("applying governance to plan %s (repo %s): %w", snap.SnapshotID, snap.RepoName, err)
 				}
 			}
-			results[idx] = res
+			results[i] = res
 			return nil
 		})
 	}
@@ -521,22 +519,20 @@ func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*m
 		if gctx.Err() != nil {
 			break
 		}
-		idx := i
-		path := p
 		g.Go(func() error {
 			if err := gctx.Err(); err != nil {
 				return err
 			}
-			lfi, err := os.Lstat(path)
+			lfi, err := os.Lstat(p)
 			if err != nil {
-				return fmt.Errorf("stat plan file %s: %w", path, err)
+				return fmt.Errorf("stat plan file %s: %w", p, err)
 			}
 			if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !lfi.Mode().IsRegular() {
 				return nil
 			}
-			rel, err := filepath.Rel(dirPath, path)
+			rel, err := filepath.Rel(dirPath, p)
 			if err != nil {
-				return fmt.Errorf("resolving relative path for %s: %w", path, err)
+				return fmt.Errorf("resolving relative path for %s: %w", p, err)
 			}
 			relDir := filepath.Dir(rel)
 			var repoName string
@@ -544,15 +540,15 @@ func (r *Runner) LoadSnapshotsFromDir(ctx context.Context, dirPath string) ([]*m
 				parts := strings.Split(filepath.ToSlash(relDir), "/")
 				repoName = parts[0]
 			} else {
-				base := filepath.Base(path)
+				base := filepath.Base(p)
 				repoName = strings.TrimSuffix(base, filepath.Ext(base))
 			}
 
-			snap, err := r.parser.ParsePlanFile(gctx, path, repoName)
+			snap, err := r.parser.ParsePlanFile(gctx, p, repoName)
 			if err != nil {
-				return fmt.Errorf("parsing plan file %s: %w", path, err)
+				return fmt.Errorf("parsing plan file %s: %w", p, err)
 			}
-			rawSnapshots[idx] = snap
+			rawSnapshots[i] = snap
 			return nil
 		})
 	}
