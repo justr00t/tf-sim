@@ -39,6 +39,8 @@ var (
 		"azure-kv-softdel",
 		"azure-kv-purge",
 		"azure-kv-rbac",
+		"azure-nsg-ssh",
+		"azure-nsg-rdp",
 	}
 	allGCPRuleIDs = []string{
 		"gcp-storage-ubla",
@@ -65,7 +67,7 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			t.Errorf("expected empty stderr, got: %s", stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "28"} {
+		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "10", "8", "30"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
 			}
@@ -110,9 +112,9 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			rules int
 		}{
 			{"aws", 5, 12},
-			{"azure", 3, 8},
+			{"azure", 4, 10},
 			{"gcp", 5, 8},
-			{"all", 13, 28},
+			{"all", 14, 30},
 		}
 		for i, w := range wantOrder {
 			if packs[i].Name != w.name {
@@ -328,6 +330,7 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 
 			explicitHit := make(map[string]bool)
 			missingHit := make(map[string]bool)
+			standaloneHit := make(map[string]bool)
 			for _, v := range res.Violations {
 				if strings.Contains(v.ResourceAddress, "deleted_") {
 					t.Errorf("delete-only resource %q triggered false violation %q", v.ResourceAddress, v.RuleID)
@@ -338,10 +341,19 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 				if strings.HasSuffix(v.ResourceAddress, ".missing_attrs") {
 					missingHit[v.RuleID] = true
 				}
+				if strings.HasPrefix(v.ResourceAddress, "azurerm_network_security_rule.explicit_bad_") {
+					standaloneHit[v.RuleID] = true
+				}
 			}
 			for _, ruleID := range tc.wantRuleIDs {
 				if !explicitHit[ruleID] {
 					t.Errorf("pack %q did not detect rule %q on explicit_bad resource", tc.pack, ruleID)
+				}
+				if ruleID == "azure-nsg-ssh" || ruleID == "azure-nsg-rdp" {
+					if !standaloneHit[ruleID] {
+						t.Errorf("pack %q did not detect rule %q on standalone azurerm_network_security_rule resource", tc.pack, ruleID)
+					}
+					continue
 				}
 				if !missingHit[ruleID] {
 					t.Errorf("pack %q did not detect rule %q on missing_attrs resource (fail-closed check)", tc.pack, ruleID)
@@ -374,12 +386,12 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 		})
 	}
 
-	// Confirm every single one of the 28 Rule IDs was detected under `--pack all`.
-	all28 := make([]string, 0, 28)
-	all28 = append(all28, allAWSRuleIDs...)
-	all28 = append(all28, allAzureRuleIDs...)
-	all28 = append(all28, allGCPRuleIDs...)
-	for _, ruleID := range all28 {
+	// Confirm every single one of the 30 Rule IDs was detected under `--pack all`.
+	all30 := make([]string, 0, 30)
+	all30 = append(all30, allAWSRuleIDs...)
+	all30 = append(all30, allAzureRuleIDs...)
+	all30 = append(all30, allGCPRuleIDs...)
+	for _, ruleID := range all30 {
 		if !seenAcrossAllPack[ruleID] {
 			t.Errorf("--pack all failed to detect rule %q across starter pack fail fixtures", ruleID)
 		}
@@ -484,11 +496,11 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("failed to unmarshal BlastRadiusReport JSON: %v\nOutput: %s", err, stdout.String())
 		}
-		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 56 {
+		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 60 {
 			t.Errorf("unexpected summary counts: repos=%d blocked=%d violations=%d",
 				rep.TotalReposAnalyzed, rep.BlockedPlansCount, rep.TotalViolations)
 		}
-		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 16} {
+		for prov, want := range map[string]int{"aws": 24, "azurerm": 20, "google": 16} {
 			if rep.BreakdownByProvider[prov] != want {
 				t.Errorf("BreakdownByProvider[%q] = %d, want %d", prov, rep.BreakdownByProvider[prov], want)
 			}
@@ -500,8 +512,8 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 				seen[v.RuleID] = true
 			}
 		}
-		all28 := append(append(append([]string{}, allAWSRuleIDs...), allAzureRuleIDs...), allGCPRuleIDs...)
-		for _, r := range all28 {
+		all30 := append(append(append([]string{}, allAWSRuleIDs...), allAzureRuleIDs...), allGCPRuleIDs...)
+		for _, r := range all30 {
 			if !seen[r] {
 				t.Errorf("backtest report missing rule %q", r)
 			}
@@ -566,10 +578,10 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 			},
 		},
 		{
-			name:           "Azure_All8PatchableRules",
+			name:           "Azure_8PatchableRulesAnd2AdvisorySkipped",
 			cloud:          "azure",
 			planFile:       filepath.Join(failDir, "azure_fail.json"),
-			wantPatchCount: 16, // 8 rules x (explicit_bad + missing_attrs)
+			wantPatchCount: 16, // 8 patchable rules x (explicit_bad + missing_attrs); 2 NSG rules cleanly skipped
 			wantPatchedSubstrs: []string{
 				"https_traffic_only_enabled = true",
 				`min_tls_version            = "TLS1_2"`,
@@ -582,6 +594,12 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 			},
 			wantPreserved: []string{
 				"# Starter Policy Pack - Azure Non-Compliant Infrastructure Fixture",
+				`source_address_prefix  = "*"`,
+				`destination_port_range = "22"`,
+				`source_address_prefix       = "Internet"`,
+				`destination_port_range      = "20-25"`,
+				`source_address_prefix       = "0.0.0.0/0"`,
+				`destination_port_range      = "3389"`,
 			},
 		},
 		{
@@ -653,7 +671,9 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 				if _, diags := hclwrite.ParseConfig([]byte(patch.PatchedHCL), "main.tf", hcl.Pos{Line: 1, Column: 1}); diags.HasErrors() {
 					t.Errorf("patch[%d] (%s) produced invalid HCL: %s", i, patch.ResourceAddress, diags.Error())
 				}
-				if strings.HasPrefix(patch.ResourceAddress, "google_sql_database_instance.") {
+				if strings.HasPrefix(patch.ResourceAddress, "google_sql_database_instance.") ||
+					strings.HasPrefix(patch.ResourceAddress, "azurerm_network_security_group.") ||
+					strings.HasPrefix(patch.ResourceAddress, "azurerm_network_security_rule.") {
 					t.Errorf("non-patchable resource %q should have been skipped, got patch: %+v", patch.ResourceAddress, patch)
 				}
 			}
@@ -844,7 +864,7 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"PACK", "RULE_ID", "SEVERITY", "RESOURCE_TYPE", "DESCRIPTION", "aws-s3-pab-acls", "azure-storage-https", "gcp-sql-ssl"} {
+		for _, want := range []string{"PACK", "RULE_ID", "SEVERITY", "RESOURCE_TYPE", "DESCRIPTION", "aws-s3-pab-acls", "azure-storage-https", "azure-nsg-ssh", "azure-nsg-rdp", "gcp-sql-ssl"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
 			}
@@ -861,8 +881,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v\nOutput:\n%s", err, stdout.String())
 		}
-		if len(rules) != 28 {
-			t.Fatalf("expected 28 rules, got %d", len(rules))
+		if len(rules) != 30 {
+			t.Fatalf("expected 30 rules, got %d", len(rules))
 		}
 		for i, r := range rules {
 			if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {
@@ -1063,3 +1083,195 @@ func TestCLI_RuleFilters_EvalBacktestRemediate(t *testing.T) {
 	})
 }
 
+func TestCLI_AzureNSG_EvalAndRemediateEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Eval_PrefixPortProtocolAndUnknownMatrix", func(t *testing.T) {
+		plan := map[string]any{
+			"format_version":    "1.2",
+			"terraform_version": "1.9.0",
+			"planned_values":    map[string]any{"root_module": map[string]any{"resources": []any{}}},
+			"resource_changes": []map[string]any{
+				{
+					"address": "azurerm_network_security_rule.ipv6_any_star_port",
+					"mode":    "managed",
+					"type":    "azurerm_network_security_rule",
+					"name":    "ipv6_any_star_port",
+					"change": map[string]any{
+						"actions": []string{"create"},
+						"after": map[string]any{
+							"direction":              "Inbound",
+							"access":                 "Allow",
+							"protocol":               "*",
+							"source_address_prefix":  "::/0",
+							"destination_port_range": "*",
+						},
+						"after_unknown": map[string]any{},
+					},
+				},
+				{
+					"address": "azurerm_network_security_rule.any_prefix_ssh_range",
+					"mode":    "managed",
+					"type":    "azurerm_network_security_rule",
+					"name":    "any_prefix_ssh_range",
+					"change": map[string]any{
+						"actions": []string{"create"},
+						"after": map[string]any{
+							"direction":               "Inbound",
+							"access":                  "Allow",
+							"protocol":                "Tcp",
+							"source_address_prefixes": []string{"10.0.0.0/8", "Any"},
+							"destination_port_ranges": []string{"80", "20-25"},
+						},
+						"after_unknown": map[string]any{},
+					},
+				},
+				{
+					"address": "azurerm_network_security_group.mixed_unknown_and_exposed",
+					"mode":    "managed",
+					"type":    "azurerm_network_security_group",
+					"name":    "mixed_unknown_and_exposed",
+					"change": map[string]any{
+						"actions": []string{"create"},
+						"after": map[string]any{
+							"name": "mixed-nsg",
+							"security_rule": []map[string]any{
+								{
+									"name":                   "unknown-ssh",
+									"priority":               100,
+									"direction":              "Inbound",
+									"access":                 "Allow",
+									"protocol":               "Tcp",
+									"source_address_prefix":  "*",
+									"destination_port_range": "22",
+								},
+								{
+									"name":                   "known-rdp",
+									"priority":               110,
+									"direction":              "Inbound",
+									"access":                 "Allow",
+									"protocol":               "Tcp",
+									"source_address_prefix":  "Internet",
+									"destination_port_range": "3380-3395",
+								},
+							},
+						},
+						"after_unknown": map[string]any{
+							"security_rule": []map[string]any{
+								{"source_address_prefix": true},
+								{},
+							},
+						},
+					},
+				},
+				{
+					"address": "azurerm_network_security_rule.compliant_udp_outbound_deny",
+					"mode":    "managed",
+					"type":    "azurerm_network_security_rule",
+					"name":    "compliant_udp_outbound_deny",
+					"change": map[string]any{
+						"actions": []string{"create"},
+						"after": map[string]any{
+							"direction":              "Inbound",
+							"access":                 "Allow",
+							"protocol":               "Udp",
+							"source_address_prefix":  "*",
+							"destination_port_range": "22",
+						},
+						"after_unknown": map[string]any{},
+					},
+				},
+			},
+		}
+
+		planPath := filepath.Join(t.TempDir(), "nsg_matrix.json")
+		raw, err := json.Marshal(plan)
+		if err != nil {
+			t.Fatalf("marshal plan: %v", err)
+		}
+		if err := os.WriteFile(planPath, raw, 0o600); err != nil {
+			t.Fatalf("write plan: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--pack", "azure", "--plan", planPath, "--format", "json"}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s; stdout: %s", ExitViolation, code, stderr.String(), stdout.String())
+		}
+
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal EvalResult: %v", err)
+		}
+
+		got := map[string]model.PolicyViolation{}
+		for _, v := range res.Violations {
+			got[v.RuleID+"|"+v.ResourceAddress] = v
+		}
+
+		wantKeys := []string{
+			"azure-nsg-ssh|azurerm_network_security_rule.ipv6_any_star_port",
+			"azure-nsg-rdp|azurerm_network_security_rule.ipv6_any_star_port",
+			"azure-nsg-ssh|azurerm_network_security_rule.any_prefix_ssh_range",
+			"azure-nsg-rdp|azurerm_network_security_group.mixed_unknown_and_exposed",
+		}
+		if len(res.Violations) != len(wantKeys) {
+			t.Fatalf("expected %d violations, got %d: %+v", len(wantKeys), len(res.Violations), res.Violations)
+		}
+		for _, k := range wantKeys {
+			v, ok := got[k]
+			if !ok {
+				t.Errorf("missing expected violation %q; got %+v", k, res.Violations)
+				continue
+			}
+			if v.Severity != "HIGH" {
+				t.Errorf("violation %q severity = %q, want HIGH", k, v.Severity)
+			}
+			if v.Remediation != nil {
+				t.Errorf("violation %q should omit remediation metadata, got %+v", k, v.Remediation)
+			}
+		}
+	})
+
+	t.Run("Remediate_IncludeSkipped_ReportsMissingMetadataForAzureNSGRules", func(t *testing.T) {
+		failPlan := filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "fail", "azure_fail.json")
+		repoDir := filepath.Join("..", "..", "testdata", "starter_pack_fixtures", "repos", "azure")
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"remediate",
+			"--pack", "all",
+			"--plan", failPlan,
+			"--tf-dir", repoDir,
+			"--include-skipped",
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, stderr.String())
+		}
+
+		var rep model.RemediationReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal RemediationReport: %v\nOutput:\n%s", err, stdout.String())
+		}
+		if rep.Summary.PatchedCount != 16 || rep.Summary.SkippedCount != 4 || rep.Summary.TotalViolations != 20 {
+			t.Errorf("unexpected summary: %+v", rep.Summary)
+		}
+
+		skipped := map[string]model.RemediationDiagnostic{}
+		for _, d := range rep.Skipped {
+			skipped[d.RuleID+"|"+d.ResourceAddress] = d
+		}
+		for _, key := range []string{
+			"azure-nsg-ssh|azurerm_network_security_group.explicit_bad",
+			"azure-nsg-rdp|azurerm_network_security_group.explicit_bad",
+			"azure-nsg-ssh|azurerm_network_security_rule.explicit_bad_ssh",
+			"azure-nsg-rdp|azurerm_network_security_rule.explicit_bad_rdp",
+		} {
+			d, ok := skipped[key]
+			if !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+				t.Errorf("expected missing_remediation_metadata for %s, got %+v", key, d)
+			}
+		}
+	})
+}

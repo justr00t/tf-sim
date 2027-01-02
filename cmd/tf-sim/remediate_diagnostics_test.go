@@ -143,6 +143,34 @@ resource "azurerm_key_vault" "bad" {
   purge_protection_enabled   = false
   enable_rbac_authorization  = false
 }
+
+resource "azurerm_network_security_group" "advisory_nsg" {
+  name                = "advisory-nsg"
+  location            = "eastus"
+  resource_group_name = "rg-app"
+
+  security_rule {
+    name                   = "allow-public-ssh"
+    priority               = 100
+    direction              = "Inbound"
+    access                 = "Allow"
+    protocol               = "Tcp"
+    source_address_prefix  = "*"
+    destination_port_range = "22"
+  }
+}
+
+resource "azurerm_network_security_rule" "advisory_rdp" {
+  name                        = "allow-public-rdp"
+  priority                    = 110
+  direction                   = "Inbound"
+  access                      = "Allow"
+  protocol                    = "Tcp"
+  source_address_prefix       = "0.0.0.0/0"
+  destination_port_range      = "3389"
+  resource_group_name         = "rg-app"
+  network_security_group_name = "advisory-nsg"
+}
 `
 	gcpAppTF := `module "shared_gcp" {
   source = "../shared_gcp"
@@ -372,6 +400,45 @@ resource "google_compute_firewall" "bad" {
 				},
 			},
 			{
+				"address": "module.azure_sec.azurerm_network_security_group.advisory_nsg",
+				"mode":    "managed",
+				"type":    "azurerm_network_security_group",
+				"name":    "advisory_nsg",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"name": "advisory-nsg",
+						"security_rule": []any{map[string]any{
+							"name":                   "allow-public-ssh",
+							"priority":               100,
+							"direction":              "Inbound",
+							"access":                 "Allow",
+							"protocol":               "Tcp",
+							"source_address_prefix":  "*",
+							"destination_port_range": "22",
+						}},
+					},
+				},
+			},
+			{
+				"address": "module.azure_sec.azurerm_network_security_rule.advisory_rdp",
+				"mode":    "managed",
+				"type":    "azurerm_network_security_rule",
+				"name":    "advisory_rdp",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"name":                   "allow-public-rdp",
+						"priority":               110,
+						"direction":              "Inbound",
+						"access":                 "Allow",
+						"protocol":               "Tcp",
+						"source_address_prefix":  "0.0.0.0/0",
+						"destination_port_range": "3389",
+					},
+				},
+			},
+			{
 				"address": "google_sql_database_instance.advisory_sql",
 				"mode":    "managed",
 				"type":    "google_sql_database_instance",
@@ -481,10 +548,19 @@ resource "google_compute_firewall" "bad" {
 	}
 
 	// Verify 26 auto-patchable rules (12 AWS + 8 Azure + 6 GCP) were patched.
-	advisoryRules := map[string]bool{"gcp-sql-ssl": true, "gcp-sql-backup": true}
+	advisoryRules := map[string]bool{
+		"azure-nsg-ssh":  true,
+		"azure-nsg-rdp":  true,
+		"gcp-sql-ssl":    true,
+		"gcp-sql-backup": true,
+	}
 	var expected26 []string
 	expected26 = append(expected26, allAWSRuleIDs...)
-	expected26 = append(expected26, allAzureRuleIDs...)
+	for _, r := range allAzureRuleIDs {
+		if !advisoryRules[r] {
+			expected26 = append(expected26, r)
+		}
+	}
 	for _, r := range allGCPRuleIDs {
 		if !advisoryRules[r] {
 			expected26 = append(expected26, r)
@@ -496,10 +572,16 @@ resource "google_compute_firewall" "bad" {
 		}
 	}
 
-	// Verify skipped diagnostics cover the 2 advisory Cloud SQL rules, external module, and var.* expression.
+	// Verify skipped diagnostics cover the 4 advisory rules (2 Azure NSG + 2 GCP Cloud SQL), external module, and var.* expression.
 	skippedByRuleAndAddr := map[string]model.RemediationDiagnostic{}
 	for _, d := range rep.Skipped {
 		skippedByRuleAndAddr[d.RuleID+"|"+d.ResourceAddress] = d
+	}
+	if d, ok := skippedByRuleAndAddr["azure-nsg-ssh|module.azure_sec.azurerm_network_security_group.advisory_nsg"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+		t.Errorf("expected missing_remediation_metadata for azure-nsg-ssh, got %+v", d)
+	}
+	if d, ok := skippedByRuleAndAddr["azure-nsg-rdp|module.azure_sec.azurerm_network_security_rule.advisory_rdp"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+		t.Errorf("expected missing_remediation_metadata for azure-nsg-rdp, got %+v", d)
 	}
 	if d, ok := skippedByRuleAndAddr["gcp-sql-ssl|google_sql_database_instance.advisory_sql"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
 		t.Errorf("expected missing_remediation_metadata for gcp-sql-ssl, got %+v", d)

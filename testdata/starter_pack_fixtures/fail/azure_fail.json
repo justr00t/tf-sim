@@ -155,6 +155,122 @@
         },
         "after_unknown": {}
       }
+    },
+    {
+      "address": "azurerm_network_security_group.explicit_bad",
+      "mode": "managed",
+      "type": "azurerm_network_security_group",
+      "name": "explicit_bad",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "bad-nsg-01",
+          "security_rule": [
+            {
+              "name": "allow-public-ssh",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "source_address_prefix": "*",
+              "destination_port_range": "22"
+            },
+            {
+              "name": "allow-public-rdp-range",
+              "priority": 110,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "*",
+              "source_address_prefixes": ["0.0.0.0/0"],
+              "destination_port_ranges": ["3380-3395"]
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_network_security_rule.explicit_bad_ssh",
+      "mode": "managed",
+      "type": "azurerm_network_security_rule",
+      "name": "explicit_bad_ssh",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "allow-public-ssh-range",
+          "priority": 100,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "source_address_prefix": "Internet",
+          "destination_port_range": "20-25"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_network_security_rule.explicit_bad_rdp",
+      "mode": "managed",
+      "type": "azurerm_network_security_rule",
+      "name": "explicit_bad_rdp",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "allow-public-rdp",
+          "priority": 110,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "source_address_prefix": "0.0.0.0/0",
+          "destination_port_range": "3389"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_network_security_group.deleted_bad",
+      "mode": "managed",
+      "type": "azurerm_network_security_group",
+      "name": "deleted_bad",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "deleted-nsg-01",
+          "security_rule": [
+            {
+              "name": "deleted-ssh",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "source_address_prefix": "*",
+              "destination_port_range": "22"
+            }
+          ]
+        },
+        "after": {
+          "name": "deleted-nsg-01",
+          "security_rule": [
+            {
+              "name": "deleted-ssh",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "source_address_prefix": "*",
+              "destination_port_range": "22"
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
     }
   ],
   "configuration": {

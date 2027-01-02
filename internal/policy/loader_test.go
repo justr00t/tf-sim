@@ -39,6 +39,7 @@ func TestPackFS_EmbeddedCorpusIntegrity(t *testing.T) {
 		"aws/s3.rego",
 		"azure/database.rego",
 		"azure/keyvault.rego",
+		"azure/network.rego",
 		"azure/storage.rego",
 		"gcp/compute.rego",
 		"gcp/firewall.rego",
@@ -61,9 +62,9 @@ func TestListPacks_MetadataAndDeterministicOrder(t *testing.T) {
 		rules int
 	}{
 		"aws":   {files: 5, rules: 12},
-		"azure": {files: 3, rules: 8},
+		"azure": {files: 4, rules: 10},
 		"gcp":   {files: 5, rules: 8},
-		"all":   {files: 13, rules: 28},
+		"all":   {files: 14, rules: 30},
 	}
 
 	if len(packs) != len(wantNames) {
@@ -118,7 +119,7 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:           "Azure",
 			packs:          []string{"azure"},
-			wantCount:      3,
+			wantCount:      4,
 			wantPrefixes:   []string{"pack://azure/"},
 			forbidPrefixes: []string{"pack://aws/", "pack://gcp/"},
 		},
@@ -132,13 +133,13 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:         "All",
 			packs:        []string{"all"},
-			wantCount:    13,
+			wantCount:    14,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/", "pack://gcp/"},
 		},
 		{
 			name:         "CaseInsensitiveAndTrimmed",
 			packs:        []string{"  AWS ", "\tAzure\n"},
-			wantCount:    8,
+			wantCount:    9,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/"},
 		},
 		{
@@ -150,19 +151,19 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:         "CommaSeparatedWithSpacesAndMixedCase",
 			packs:        []string{" Azure , GCP "},
-			wantCount:    8,
+			wantCount:    9,
 			wantPrefixes: []string{"pack://azure/", "pack://gcp/"},
 		},
 		{
 			name:         "DuplicateDeduplication_AWSPlusAll",
 			packs:        []string{"aws", "all"},
-			wantCount:    13,
+			wantCount:    14,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/", "pack://gcp/"},
 		},
 		{
 			name:         "DuplicateDeduplication_RepeatedPacks",
 			packs:        []string{"aws,azure", "AWS", "azure"},
-			wantCount:    8,
+			wantCount:    9,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/"},
 		},
 	}
@@ -490,8 +491,8 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPackRules(nil) unexpected error: %v", err)
 	}
-	if len(allRules) != 28 {
-		t.Fatalf("expected 28 total bundled rules, got %d", len(allRules))
+	if len(allRules) != 30 {
+		t.Fatalf("expected 30 total bundled rules, got %d", len(allRules))
 	}
 
 	// Verify deterministic sorting by Pack ASC, RuleID ASC and non-empty extracted metadata.
@@ -531,6 +532,22 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 		t.Errorf("unexpected description for gcp-sql-ssl: %q", gcpSQL.Description)
 	}
 
+	azureSSH := byID["azure-nsg-ssh"]
+	if azureSSH.Pack != "azure" || azureSSH.Severity != "HIGH" || azureSSH.ResourceType != "azurerm_network_security_group, azurerm_network_security_rule" {
+		t.Errorf("unexpected metadata for azure-nsg-ssh: %+v", azureSSH)
+	}
+	if !strings.Contains(azureSSH.Description, "CIDR") {
+		t.Errorf("unexpected description for azure-nsg-ssh: %q", azureSSH.Description)
+	}
+
+	azureRDP := byID["azure-nsg-rdp"]
+	if azureRDP.Pack != "azure" || azureRDP.Severity != "HIGH" || azureRDP.ResourceType != "azurerm_network_security_group, azurerm_network_security_rule" {
+		t.Errorf("unexpected metadata for azure-nsg-rdp: %+v", azureRDP)
+	}
+	if !strings.Contains(azureRDP.Description, "CIDR") {
+		t.Errorf("unexpected description for azure-nsg-rdp: %q", azureRDP.Description)
+	}
+
 	// Filter by single and multiple packs.
 	for _, tc := range []struct {
 		name      string
@@ -538,10 +555,10 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 		wantCount int
 	}{
 		{name: "AWS", packs: []string{"aws"}, wantCount: 12},
-		{name: "Azure", packs: []string{"azure"}, wantCount: 8},
+		{name: "Azure", packs: []string{"azure"}, wantCount: 10},
 		{name: "GCP", packs: []string{"gcp"}, wantCount: 8},
 		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 20},
-		{name: "All", packs: []string{"all"}, wantCount: 28},
+		{name: "All", packs: []string{"all"}, wantCount: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -565,4 +582,3 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 		}
 	}
 }
-

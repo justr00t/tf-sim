@@ -149,6 +149,216 @@
         "after": null,
         "after_unknown": {}
       }
+    },
+    {
+      "address": "azurerm_network_security_group.compliant",
+      "mode": "managed",
+      "type": "azurerm_network_security_group",
+      "name": "compliant",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-nsg",
+          "security_rule": [
+            {
+              "name": "ssh-from-bastion",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "source_address_prefix": "10.0.0.0/24",
+              "destination_port_range": "22"
+            },
+            {
+              "name": "deny-public-rdp",
+              "priority": 110,
+              "direction": "Inbound",
+              "access": "Deny",
+              "protocol": "Tcp",
+              "source_address_prefix": "*",
+              "destination_port_range": "3389"
+            },
+            {
+              "name": "allow-outbound-any",
+              "priority": 120,
+              "direction": "Outbound",
+              "access": "Allow",
+              "protocol": "*",
+              "source_address_prefix": "*",
+              "destination_port_range": "*"
+            },
+            {
+              "name": "allow-udp-3389",
+              "priority": 130,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Udp",
+              "source_address_prefix": "0.0.0.0/0",
+              "destination_port_range": "3389"
+            },
+            {
+              "name": "allow-https",
+              "priority": 140,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "source_address_prefix": "Internet",
+              "destination_port_range": "443"
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_network_security_rule.compliant",
+      "mode": "managed",
+      "type": "azurerm_network_security_rule",
+      "name": "compliant",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "rdp-from-corp",
+          "priority": 100,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "source_address_prefixes": ["10.10.0.0/16", "192.168.1.0/24"],
+          "destination_port_range": "3389"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_network_security_group.unknown_collection",
+      "mode": "managed",
+      "type": "azurerm_network_security_group",
+      "name": "unknown_collection",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "unknown-collection-nsg"
+        },
+        "after_unknown": {
+          "security_rule": true
+        }
+      }
+    },
+    {
+      "address": "azurerm_network_security_group.unknown_inline_attr",
+      "mode": "managed",
+      "type": "azurerm_network_security_group",
+      "name": "unknown_inline_attr",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "unknown-inline-nsg",
+          "security_rule": [
+            {
+              "name": "computed-ssh-source",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "source_address_prefix": "*",
+              "destination_port_range": "22"
+            }
+          ]
+        },
+        "after_unknown": {
+          "security_rule": [
+            {
+              "source_address_prefix": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "address": "azurerm_network_security_rule.unknown_attr",
+      "mode": "managed",
+      "type": "azurerm_network_security_rule",
+      "name": "unknown_attr",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-rdp-port",
+          "priority": 100,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "source_address_prefix": "Internet",
+          "destination_port_range": "3389"
+        },
+        "after_unknown": {
+          "destination_port_range": true
+        }
+      }
+    },
+    {
+      "address": "azurerm_network_security_group.deleted_noncompliant",
+      "mode": "managed",
+      "type": "azurerm_network_security_group",
+      "name": "deleted_noncompliant",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "legacy-nsg",
+          "security_rule": [
+            {
+              "name": "legacy-ssh",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "source_address_prefix": "*",
+              "destination_port_range": "22"
+            }
+          ]
+        },
+        "after": null,
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azurerm_network_security_rule.deleted_noncompliant",
+      "mode": "managed",
+      "type": "azurerm_network_security_rule",
+      "name": "deleted_noncompliant",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "legacy-rdp-rule",
+          "priority": 100,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "source_address_prefix": "0.0.0.0/0",
+          "destination_port_range": "3389"
+        },
+        "after": {
+          "name": "legacy-rdp-rule",
+          "priority": 100,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "source_address_prefix": "0.0.0.0/0",
+          "destination_port_range": "3389"
+        },
+        "after_unknown": {}
+      }
     }
   ],
   "configuration": {

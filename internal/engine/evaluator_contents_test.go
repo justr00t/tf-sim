@@ -280,51 +280,75 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 		})
 	}
 
-	// 2. Verify all 28 rules on fail fixtures (both explicit_bad and missing_attrs),
-	//    exact remediation metadata on 26 patchable rules, nil remediation on 2 non-patchable rules,
-	//    and 0 violations on deleted_bad resources.
+	// 2. Verify all 30 rules on fail fixtures, exact remediation metadata on 26 patchable rules,
+	//    nil remediation on 4 advisory rules (2 GCP SQL + 2 Azure NSG), and 0 violations on deleted_bad resources.
 	type ruleExpectation struct {
 		ruleID       string
 		resourceType string
 		patchable    bool
 		attrPath     []string
 		suggestedVal any
+		// targets optionally overrides the default [resourceType.explicit_bad, resourceType.missing_attrs] addresses.
+		targets []struct {
+			resourceType string
+			resourceName string
+		}
 	}
 
 	catalog := map[string][]ruleExpectation{
 		"aws_fail.json": {
-			{"aws-s3-pab-acls", "aws_s3_bucket_public_access_block", true, []string{"block_public_acls"}, true},
-			{"aws-s3-pab-policy", "aws_s3_bucket_public_access_block", true, []string{"block_public_policy"}, true},
-			{"aws-s3-pab-ignore", "aws_s3_bucket_public_access_block", true, []string{"ignore_public_acls"}, true},
-			{"aws-s3-pab-restrict", "aws_s3_bucket_public_access_block", true, []string{"restrict_public_buckets"}, true},
-			{"aws-s3-sse-kms", "aws_s3_bucket_server_side_encryption_configuration", true, []string{"rule", "apply_server_side_encryption_by_default", "sse_algorithm"}, "aws:kms"},
-			{"aws-s3-versioning", "aws_s3_bucket_versioning", true, []string{"versioning_configuration", "status"}, "Enabled"},
-			{"aws-rds-encrypt", "aws_db_instance", true, []string{"storage_encrypted"}, true},
-			{"aws-rds-public", "aws_db_instance", true, []string{"publicly_accessible"}, false},
-			{"aws-rds-iam-auth", "aws_db_instance", true, []string{"iam_database_authentication_enabled"}, true},
-			{"aws-ebs-encrypt", "aws_ebs_volume", true, []string{"encrypted"}, true},
-			{"aws-ec2-ebs-opt", "aws_instance", true, []string{"ebs_optimized"}, true},
-			{"aws-kms-rotation", "aws_kms_key", true, []string{"enable_key_rotation"}, true},
+			{ruleID: "aws-s3-pab-acls", resourceType: "aws_s3_bucket_public_access_block", patchable: true, attrPath: []string{"block_public_acls"}, suggestedVal: true},
+			{ruleID: "aws-s3-pab-policy", resourceType: "aws_s3_bucket_public_access_block", patchable: true, attrPath: []string{"block_public_policy"}, suggestedVal: true},
+			{ruleID: "aws-s3-pab-ignore", resourceType: "aws_s3_bucket_public_access_block", patchable: true, attrPath: []string{"ignore_public_acls"}, suggestedVal: true},
+			{ruleID: "aws-s3-pab-restrict", resourceType: "aws_s3_bucket_public_access_block", patchable: true, attrPath: []string{"restrict_public_buckets"}, suggestedVal: true},
+			{ruleID: "aws-s3-sse-kms", resourceType: "aws_s3_bucket_server_side_encryption_configuration", patchable: true, attrPath: []string{"rule", "apply_server_side_encryption_by_default", "sse_algorithm"}, suggestedVal: "aws:kms"},
+			{ruleID: "aws-s3-versioning", resourceType: "aws_s3_bucket_versioning", patchable: true, attrPath: []string{"versioning_configuration", "status"}, suggestedVal: "Enabled"},
+			{ruleID: "aws-rds-encrypt", resourceType: "aws_db_instance", patchable: true, attrPath: []string{"storage_encrypted"}, suggestedVal: true},
+			{ruleID: "aws-rds-public", resourceType: "aws_db_instance", patchable: true, attrPath: []string{"publicly_accessible"}, suggestedVal: false},
+			{ruleID: "aws-rds-iam-auth", resourceType: "aws_db_instance", patchable: true, attrPath: []string{"iam_database_authentication_enabled"}, suggestedVal: true},
+			{ruleID: "aws-ebs-encrypt", resourceType: "aws_ebs_volume", patchable: true, attrPath: []string{"encrypted"}, suggestedVal: true},
+			{ruleID: "aws-ec2-ebs-opt", resourceType: "aws_instance", patchable: true, attrPath: []string{"ebs_optimized"}, suggestedVal: true},
+			{ruleID: "aws-kms-rotation", resourceType: "aws_kms_key", patchable: true, attrPath: []string{"enable_key_rotation"}, suggestedVal: true},
 		},
 		"azure_fail.json": {
-			{"azure-storage-https", "azurerm_storage_account", true, []string{"https_traffic_only_enabled"}, true},
-			{"azure-storage-tls", "azurerm_storage_account", true, []string{"min_tls_version"}, "TLS1_2"},
-			{"azure-mssql-tls", "azurerm_mssql_server", true, []string{"minimum_tls_version"}, "1.2"},
-			{"azure-psql-flex-public", "azurerm_postgresql_flexible_server", true, []string{"public_network_access_enabled"}, false},
-			{"azure-psql-flex-backup", "azurerm_postgresql_flexible_server", true, []string{"backup_retention_days"}, 7},
-			{"azure-kv-softdel", "azurerm_key_vault", true, []string{"soft_delete_retention_days"}, 90},
-			{"azure-kv-purge", "azurerm_key_vault", true, []string{"purge_protection_enabled"}, true},
-			{"azure-kv-rbac", "azurerm_key_vault", true, []string{"enable_rbac_authorization"}, true},
+			{ruleID: "azure-storage-https", resourceType: "azurerm_storage_account", patchable: true, attrPath: []string{"https_traffic_only_enabled"}, suggestedVal: true},
+			{ruleID: "azure-storage-tls", resourceType: "azurerm_storage_account", patchable: true, attrPath: []string{"min_tls_version"}, suggestedVal: "TLS1_2"},
+			{ruleID: "azure-mssql-tls", resourceType: "azurerm_mssql_server", patchable: true, attrPath: []string{"minimum_tls_version"}, suggestedVal: "1.2"},
+			{ruleID: "azure-psql-flex-public", resourceType: "azurerm_postgresql_flexible_server", patchable: true, attrPath: []string{"public_network_access_enabled"}, suggestedVal: false},
+			{ruleID: "azure-psql-flex-backup", resourceType: "azurerm_postgresql_flexible_server", patchable: true, attrPath: []string{"backup_retention_days"}, suggestedVal: 7},
+			{ruleID: "azure-kv-softdel", resourceType: "azurerm_key_vault", patchable: true, attrPath: []string{"soft_delete_retention_days"}, suggestedVal: 90},
+			{ruleID: "azure-kv-purge", resourceType: "azurerm_key_vault", patchable: true, attrPath: []string{"purge_protection_enabled"}, suggestedVal: true},
+			{ruleID: "azure-kv-rbac", resourceType: "azurerm_key_vault", patchable: true, attrPath: []string{"enable_rbac_authorization"}, suggestedVal: true},
+			{
+				ruleID: "azure-nsg-ssh",
+				targets: []struct {
+					resourceType string
+					resourceName string
+				}{
+					{"azurerm_network_security_group", "explicit_bad"},
+					{"azurerm_network_security_rule", "explicit_bad_ssh"},
+				},
+			},
+			{
+				ruleID: "azure-nsg-rdp",
+				targets: []struct {
+					resourceType string
+					resourceName string
+				}{
+					{"azurerm_network_security_group", "explicit_bad"},
+					{"azurerm_network_security_rule", "explicit_bad_rdp"},
+				},
+			},
 		},
 		"gcp_fail.json": {
-			{"gcp-storage-ubla", "google_storage_bucket", true, []string{"uniform_bucket_level_access"}, true},
-			{"gcp-storage-public", "google_storage_bucket", true, []string{"public_access_prevention"}, "enforced"},
-			{"gcp-sql-ssl", "google_sql_database_instance", false, nil, nil},
-			{"gcp-sql-backup", "google_sql_database_instance", false, nil, nil},
-			{"gcp-compute-shielded", "google_compute_instance", true, []string{"shielded_instance_config", "enable_secure_boot"}, true},
-			{"gcp-compute-ip-fwd", "google_compute_instance", true, []string{"can_ip_forward"}, false},
-			{"gcp-kms-rotation", "google_kms_crypto_key", true, []string{"rotation_period"}, "7776000s"},
-			{"gcp-firewall-log", "google_compute_firewall", true, []string{"log_config", "metadata"}, "INCLUDE_ALL_METADATA"},
+			{ruleID: "gcp-storage-ubla", resourceType: "google_storage_bucket", patchable: true, attrPath: []string{"uniform_bucket_level_access"}, suggestedVal: true},
+			{ruleID: "gcp-storage-public", resourceType: "google_storage_bucket", patchable: true, attrPath: []string{"public_access_prevention"}, suggestedVal: "enforced"},
+			{ruleID: "gcp-sql-ssl", resourceType: "google_sql_database_instance", patchable: false},
+			{ruleID: "gcp-sql-backup", resourceType: "google_sql_database_instance", patchable: false},
+			{ruleID: "gcp-compute-shielded", resourceType: "google_compute_instance", patchable: true, attrPath: []string{"shielded_instance_config", "enable_secure_boot"}, suggestedVal: true},
+			{ruleID: "gcp-compute-ip-fwd", resourceType: "google_compute_instance", patchable: true, attrPath: []string{"can_ip_forward"}, suggestedVal: false},
+			{ruleID: "gcp-kms-rotation", resourceType: "google_kms_crypto_key", patchable: true, attrPath: []string{"rotation_period"}, suggestedVal: "7776000s"},
+			{ruleID: "gcp-firewall-log", resourceType: "google_compute_firewall", patchable: true, attrPath: []string{"log_config", "metadata"}, suggestedVal: "INCLUDE_ALL_METADATA"},
 		},
 	}
 
@@ -361,18 +385,28 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 			}
 
 			for _, r := range rules {
-				for _, suffix := range []string{"explicit_bad", "missing_attrs"} {
-					addr := r.resourceType + "." + suffix
+				targets := r.targets
+				if len(targets) == 0 {
+					targets = []struct {
+						resourceType string
+						resourceName string
+					}{
+						{r.resourceType, "explicit_bad"},
+						{r.resourceType, "missing_attrs"},
+					}
+				}
+				for _, tgt := range targets {
+					addr := tgt.resourceType + "." + tgt.resourceName
 					v, ok := byKey[key{ruleID: r.ruleID, addr: addr}]
 					if !ok {
 						t.Errorf("rule %q did not fire on %s (%s)", r.ruleID, addr, file)
 						continue
 					}
-					if v.ResourceType != r.resourceType {
-						t.Errorf("rule %q ResourceType = %q, want %q", r.ruleID, v.ResourceType, r.resourceType)
+					if v.ResourceType != tgt.resourceType {
+						t.Errorf("rule %q ResourceType = %q, want %q", r.ruleID, v.ResourceType, tgt.resourceType)
 					}
-					if v.ResourceName != suffix {
-						t.Errorf("rule %q ResourceName = %q, want %q", r.ruleID, v.ResourceName, suffix)
+					if v.ResourceName != tgt.resourceName {
+						t.Errorf("rule %q ResourceName = %q, want %q", r.ruleID, v.ResourceName, tgt.resourceName)
 					}
 
 					if r.patchable {
