@@ -101,13 +101,7 @@ func convertBlockToResourceSchema(resourceType string, block *tfjson.SchemaBlock
 		if attr == nil {
 			continue
 		}
-		res.Attributes[name] = model.AttributeDef{
-			Name:     name,
-			Type:     resolveAttributeType(attr),
-			Optional: attr.Optional,
-			Required: attr.Required,
-			Computed: attr.Computed,
-		}
+		res.Attributes[name] = buildAttributeDef(name, attr)
 
 		// If the attribute contains nested attributes (AttributeNestedType),
 		// map them into res.NestedBlocks for hierarchical AST verification.
@@ -120,7 +114,9 @@ func convertBlockToResourceSchema(resourceType string, block *tfjson.SchemaBlock
 		if blockType == nil || blockType.Block == nil {
 			continue
 		}
-		res.NestedBlocks[blockName] = convertBlockToResourceSchema(blockName, blockType.Block)
+		nb := convertBlockToResourceSchema(blockName, blockType.Block)
+		nb.NestingMode = string(blockType.NestingMode)
+		res.NestedBlocks[blockName] = nb
 	}
 
 	return res
@@ -135,22 +131,105 @@ func convertNestedAttrToResourceSchema(name string, nat *tfjson.SchemaNestedAttr
 	if nat == nil {
 		return nested
 	}
+	nested.NestingMode = string(nat.NestingMode)
 	for subName, subAttr := range nat.Attributes {
 		if subAttr == nil {
 			continue
 		}
-		nested.Attributes[subName] = model.AttributeDef{
-			Name:     subName,
-			Type:     resolveAttributeType(subAttr),
-			Optional: subAttr.Optional,
-			Required: subAttr.Required,
-			Computed: subAttr.Computed,
-		}
+		nested.Attributes[subName] = buildAttributeDef(subName, subAttr)
 		if subAttr.AttributeNestedType != nil && len(subAttr.AttributeNestedType.Attributes) > 0 {
 			nested.NestedBlocks[subName] = convertNestedAttrToResourceSchema(subName, subAttr.AttributeNestedType)
 		}
 	}
 	return nested
+}
+
+func buildAttributeDef(name string, attr *tfjson.SchemaAttribute) model.AttributeDef {
+	if attr == nil {
+		return model.AttributeDef{Name: name, Type: "unknown"}
+	}
+	if attr.AttributeNestedType != nil {
+		return model.AttributeDef{
+			Name:     name,
+			Type:     resolveAttributeType(attr),
+			Optional: attr.Optional,
+			Required: attr.Required,
+			Computed: attr.Computed,
+		}
+	}
+	def := convertCtyType(name, attr.AttributeType)
+	def.Optional = attr.Optional
+	def.Required = attr.Required
+	def.Computed = attr.Computed
+	return def
+}
+
+func convertCtyType(name string, t cty.Type) model.AttributeDef {
+	def := model.AttributeDef{
+		Name: name,
+		Type: resolveCtyTypeName(t),
+	}
+	if t == cty.NilType {
+		return def
+	}
+
+	switch {
+	case t.IsListType() || t.IsSetType() || t.IsMapType():
+		elem := convertCtyType("", t.ElementType())
+		def.ElementType = &elem
+	case t.IsTupleType():
+		elemTypes := t.TupleElementTypes()
+		if len(elemTypes) > 0 {
+			if allTupleTypesEqual(elemTypes) {
+				elem := convertCtyType("", elemTypes[0])
+				def.ElementType = &elem
+			} else if merged, ok := mergeTupleObjectTypes(elemTypes); ok {
+				def.ElementType = &merged
+			} else {
+				def.ElementType = &model.AttributeDef{Type: "dynamic"}
+			}
+		}
+	case t.IsObjectType():
+		attrTypes := t.AttributeTypes()
+		if len(attrTypes) > 0 {
+			def.ObjectAttributes = make(map[string]model.AttributeDef, len(attrTypes))
+			for attrName, attrType := range attrTypes {
+				def.ObjectAttributes[attrName] = convertCtyType(attrName, attrType)
+			}
+		}
+	}
+
+	return def
+}
+
+func allTupleTypesEqual(types []cty.Type) bool {
+	for i := 1; i < len(types); i++ {
+		if !types[i].Equals(types[0]) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeTupleObjectTypes(types []cty.Type) (model.AttributeDef, bool) {
+	merged := make(map[string]model.AttributeDef)
+	for _, t := range types {
+		if !t.IsObjectType() {
+			return model.AttributeDef{}, false
+		}
+		for attrName, attrType := range t.AttributeTypes() {
+			if _, exists := merged[attrName]; !exists {
+				merged[attrName] = convertCtyType(attrName, attrType)
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return model.AttributeDef{Type: "object"}, true
+	}
+	return model.AttributeDef{
+		Type:             "object",
+		ObjectAttributes: merged,
+	}, true
 }
 
 func resolveAttributeType(attr *tfjson.SchemaAttribute) string {
@@ -169,7 +248,10 @@ func resolveAttributeType(attr *tfjson.SchemaAttribute) string {
 			return "object"
 		}
 	}
-	t := attr.AttributeType
+	return resolveCtyTypeName(attr.AttributeType)
+}
+
+func resolveCtyTypeName(t cty.Type) string {
 	if t == cty.NilType {
 		return "unknown"
 	}

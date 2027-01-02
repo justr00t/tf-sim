@@ -50,15 +50,24 @@ const (
 	maxBindingSetsPerRule = 64
 )
 
+type segmentKind int
+
+const (
+	segmentField   segmentKind = iota // literal string field/key (e.g., .foo or ["primary"])
+	segmentIndex                      // numeric array/tuple index (e.g., [0])
+	segmentDynamic                    // variable/wildcard index or some-in element unwrapping (e.g., [_], [k], some x in ...)
+)
+
 type intermediateBinding struct {
 	resourceType string
-	path         []string
+	path         []segmentInfo
+	iterated     bool
 }
 
 type varBinding struct {
 	resourceType string
 	isSubPath    bool
-	path         []string
+	path         []segmentInfo
 }
 
 type ruleKey struct {
@@ -89,6 +98,7 @@ type worklistItem struct {
 type segmentInfo struct {
 	name string
 	row  int
+	kind segmentKind
 }
 
 type parsedModule struct {
@@ -678,7 +688,7 @@ func collectNonResourceVars(body ast.Body) map[string]bool {
 		changed = false
 		for _, expr := range body {
 			// 1. Ref-based bindings via extractBinding (some ... in <ref>, :=, =, ==).
-			if bindVar, sourceTerm := extractBinding(expr, nil); bindVar != "" {
+			if bindVar, sourceTerm, _ := extractBinding(expr, nil); bindVar != "" {
 				if sourceRef := termAsRef(sourceTerm); len(sourceRef) > 0 {
 					if isResourceChangesRef(sourceRef) {
 						if markResourceChange(bindVar) {
@@ -1103,7 +1113,7 @@ func extractExprCallSlices(expr *ast.Expr) [][]*ast.Term {
 func varBindingEqual(a, b varBinding) bool {
 	return a.resourceType == b.resourceType &&
 		a.isSubPath == b.isSubPath &&
-		slices.Equal(a.path, b.path)
+		segmentPathsEqual(a.path, b.path)
 }
 
 func cloneVarBinding(b varBinding) varBinding {
@@ -1157,6 +1167,18 @@ func hasBindingSet(existingSets []map[string]varBinding, candidate map[string]va
 	return false
 }
 
+func segmentPathsEqual(a, b []segmentInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].name != b[i].name || a[i].kind != b[i].kind {
+			return false
+		}
+	}
+	return true
+}
+
 func collectRuleLocalBindings(r *ast.Rule, bindings map[string]varBinding) (map[string]string, map[string]intermediateBinding) {
 	localVarTypes := make(map[string]string, len(bindings)+1)
 	varBindings := make(map[string]intermediateBinding)
@@ -1189,7 +1211,7 @@ func collectRuleLocalBindings(r *ast.Rule, bindings map[string]varBinding) (map[
 	for range len(r.Body) {
 		changed := false
 		for _, expr := range r.Body {
-			bindVar, sourceTerm := extractBinding(expr, varBindings)
+			bindVar, sourceTerm, iterated := extractBinding(expr, varBindings)
 			if bindVar == "" || sourceTerm == nil || ast.Var(bindVar).IsWildcard() {
 				continue
 			}
@@ -1197,11 +1219,19 @@ func collectRuleLocalBindings(r *ast.Rule, bindings map[string]varBinding) (map[
 			if !ok || resType == "" || len(prefix) > maxBindingPathDepth {
 				continue
 			}
+			if iterated {
+				row := 1
+				if expr.Location != nil && expr.Location.Row > 0 {
+					row = expr.Location.Row
+				}
+				prefix = append(prefix, segmentInfo{row: row, kind: segmentDynamic})
+			}
 			next := intermediateBinding{
 				resourceType: resType,
 				path:         prefix,
+				iterated:     iterated,
 			}
-			if prev, exists := varBindings[bindVar]; !exists || prev.resourceType != next.resourceType || !slices.Equal(prev.path, next.path) {
+			if prev, exists := varBindings[bindVar]; !exists || prev.resourceType != next.resourceType || prev.iterated != next.iterated || !segmentPathsEqual(prev.path, next.path) {
 				varBindings[bindVar] = next
 				changed = true
 			}
@@ -1326,6 +1356,9 @@ func validateRuleBody(r *ast.Rule, bindings map[string]varBinding, schemas model
 	validateBody(r.Body, localVarTypes, varBindings, localTerms, schemas, policyPath, &diags, false)
 
 	if r.Head != nil {
+		for _, arg := range r.Head.Args {
+			validateTerm(arg, localVarTypes, varBindings, localTerms, schemas, policyPath, &diags)
+		}
 		validateTerm(r.Head.Key, localVarTypes, varBindings, localTerms, schemas, policyPath, &diags)
 		validateTerm(r.Head.Value, localVarTypes, varBindings, localTerms, schemas, policyPath, &diags)
 	}
@@ -1428,7 +1461,7 @@ func validateBody(
 			if expr == nil {
 				continue
 			}
-			bindVar, sourceTerm := extractBinding(expr, varBindings)
+			bindVar, sourceTerm, iterated := extractBinding(expr, varBindings)
 			if bindVar == "" || sourceTerm == nil || ast.Var(bindVar).IsWildcard() {
 				continue
 			}
@@ -1436,9 +1469,17 @@ func validateBody(
 				continue
 			}
 			if resType, prefix, ok := resolveTermPrefix(sourceTerm, localVarTypes, varBindings, localTerms); ok {
+				if iterated {
+					row := 1
+					if expr.Location != nil && expr.Location.Row > 0 {
+						row = expr.Location.Row
+					}
+					prefix = append(prefix, segmentInfo{row: row, kind: segmentDynamic})
+				}
 				varBindings[bindVar] = intermediateBinding{
 					resourceType: resType,
 					path:         prefix,
+					iterated:     iterated,
 				}
 				changed = true
 			}
@@ -1547,9 +1588,12 @@ func validateEvery(
 			delete(childLocalTerms, varName)
 			bound := false
 			if resType, prefix, ok := resolveTermPrefix(ev.Domain, localVarTypes, varBindings, localTerms); ok {
+				row := termLine(ev.Domain, 1)
+				prefix = append(prefix, segmentInfo{row: row, kind: segmentDynamic})
 				childBindings[varName] = intermediateBinding{
 					resourceType: resType,
 					path:         prefix,
+					iterated:     true,
 				}
 				bound = true
 			}
@@ -1935,9 +1979,9 @@ func termAsRef(t *ast.Term) ast.Ref {
 }
 
 // extractBinding discovers variable assignments from some ... in ... or := / = / ==.
-func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) (string, *ast.Term) {
+func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) (string, *ast.Term, bool) {
 	if expr == nil || expr.Negated {
-		return "", nil
+		return "", nil, false
 	}
 	if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
 		for _, sym := range someDecl.Symbols {
@@ -1949,11 +1993,11 @@ func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) 
 					fn := call[0].String()
 					if fn == "internal.member_2" {
 						if v, isVar := call[1].Value.(ast.Var); isVar && !v.IsWildcard() && isBindableSource(call[2]) {
-							return string(v), call[2]
+							return string(v), call[2], true
 						}
 					} else if fn == "internal.member_3" && len(call) >= 4 {
 						if v, isVar := call[2].Value.(ast.Var); isVar && !v.IsWildcard() && isBindableSource(call[3]) {
-							return string(v), call[3]
+							return string(v), call[3], true
 						}
 					}
 				}
@@ -1962,14 +2006,14 @@ func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) 
 	} else if terms, isTerms := expr.Terms.([]*ast.Term); isTerms && len(terms) == 3 {
 		op := expr.Operator().String()
 		if op == "assign" {
-			if terms[1] != nil {
+			if terms[1] != nil && terms[2] != nil {
 				if v, isVar := terms[1].Value.(ast.Var); isVar && !v.IsWildcard() && isBindableSource(terms[2]) {
-					return string(v), terms[2]
+					return string(v), terms[2], false
 				}
 			}
 		} else if op == "equal" || op == "eq" || op == "=" {
 			if terms[1] == nil || terms[2] == nil {
-				return "", nil
+				return "", nil, false
 			}
 			v1, isVar1 := terms[1].Value.(ast.Var)
 			v2, isVar2 := terms[2].Value.(ast.Var)
@@ -1979,22 +2023,22 @@ func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) 
 					_, bound1 := varBindings[string(v1)]
 					_, bound2 := varBindings[string(v2)]
 					if bound2 && !bound1 && !v1.IsWildcard() {
-						return string(v1), terms[2]
+						return string(v1), terms[2], false
 					}
 					if bound1 && !bound2 && !v2.IsWildcard() {
-						return string(v2), terms[1]
+						return string(v2), terms[1], false
 					}
 				} else if !v1.IsWildcard() && !v2.IsWildcard() {
-					return string(v1), terms[2]
+					return string(v1), terms[2], false
 				}
 			case isVar1 && !v1.IsWildcard() && isBindableSource(terms[2]):
-				return string(v1), terms[2]
+				return string(v1), terms[2], false
 			case isVar2 && !v2.IsWildcard() && isBindableSource(terms[1]):
-				return string(v2), terms[1]
+				return string(v2), terms[1], false
 			}
 		}
 	}
-	return "", nil
+	return "", nil, false
 }
 
 func isBindableSource(term *ast.Term) bool {
@@ -2022,7 +2066,7 @@ func resolveTermPrefix(
 	varTypes map[string]string,
 	varBindings map[string]intermediateBinding,
 	localTerms map[string]*ast.Term,
-) (string, []string, bool) {
+) (string, []segmentInfo, bool) {
 	if term == nil || term.Value == nil {
 		return "", nil, false
 	}
@@ -2035,8 +2079,7 @@ func resolveTermPrefix(
 		return resType, prefix, true
 	case ast.Var:
 		if binding, ok := varBindings[string(val)]; ok && binding.resourceType != "" {
-			prefix := make([]string, len(binding.path))
-			copy(prefix, binding.path)
+			prefix := slices.Clone(binding.path)
 			return binding.resourceType, prefix, true
 		}
 		return "", nil, false
@@ -2049,11 +2092,7 @@ func resolveTermPrefix(
 		if !inState || !complete || resType == "" {
 			return "", nil, false
 		}
-		prefix := make([]string, len(segments))
-		for i, seg := range segments {
-			prefix[i] = seg.name
-		}
-		return resType, prefix, true
+		return resType, segments, true
 	default:
 		return "", nil, false
 	}
@@ -2115,10 +2154,12 @@ func resolveObjectGetBase(
 	case ast.Var:
 		name := string(val)
 		if binding, ok := varBindings[name]; ok && binding.resourceType != "" {
+			segments := slices.Clone(binding.path)
 			row := termLine(baseTerm, 1)
-			segments := make([]segmentInfo, len(binding.path))
-			for i, p := range binding.path {
-				segments[i] = segmentInfo{name: p, row: row}
+			for i := range segments {
+				if segments[i].row == 0 {
+					segments[i].row = row
+				}
 			}
 			return binding.resourceType, segments, true, true
 		}
@@ -2180,10 +2221,9 @@ func extractObjectGetKeySegments(keyTerm *ast.Term, localTerms map[string]*ast.T
 
 	switch val := resolved.Value.(type) {
 	case ast.String:
-		return []segmentInfo{{name: string(val), row: row}}, true
+		return []segmentInfo{{name: string(val), row: row, kind: segmentField}}, true
 	case ast.Number:
-		// Numeric index preserves the base binding without adding a schema segment.
-		return nil, true
+		return []segmentInfo{{name: string(val), row: row, kind: segmentIndex}}, true
 	case *ast.Array:
 		segments := make([]segmentInfo, 0, val.Len())
 		for i := 0; i < val.Len(); i++ {
@@ -2196,10 +2236,9 @@ func extractObjectGetKeySegments(keyTerm *ast.Term, localTerms map[string]*ast.T
 			elemRow = termLine(resolvedElem, elemRow)
 			switch elemVal := resolvedElem.Value.(type) {
 			case ast.String:
-				segments = append(segments, segmentInfo{name: string(elemVal), row: elemRow})
+				segments = append(segments, segmentInfo{name: string(elemVal), row: elemRow, kind: segmentField})
 			case ast.Number:
-				// Skip numeric array indices.
-				continue
+				segments = append(segments, segmentInfo{name: string(elemVal), row: elemRow, kind: segmentIndex})
 			default:
 				return segments, false
 			}
@@ -2215,19 +2254,35 @@ func isStateSegment(seg string) bool {
 }
 
 // resolveRefPrefix extracts the schema prefix path for an intermediate binding source (after, before, or after_unknown).
-func resolveRefPrefix(ref ast.Ref, varTypes map[string]string, varBindings map[string]intermediateBinding) (string, []string) {
+func resolveRefPrefix(ref ast.Ref, varTypes map[string]string, varBindings map[string]intermediateBinding) (string, []segmentInfo) {
 	resType, segments := resolveRefPath(ref, varTypes, varBindings)
 	if resType == "" {
 		return "", nil
 	}
-	prefix := make([]string, len(segments))
-	for i, seg := range segments {
-		prefix[i] = seg.name
-	}
+	prefix := make([]segmentInfo, len(segments))
+	copy(prefix, segments)
 	return resType, prefix
 }
 
-// resolveRefPath extracts the full sequence of schema segment names and line numbers for a ref.
+func termToSegment(term *ast.Term, fallbackRow int) segmentInfo {
+	row := fallbackRow
+	if term != nil && term.Location != nil && term.Location.Row > 0 {
+		row = term.Location.Row
+	}
+	if term == nil {
+		return segmentInfo{row: row, kind: segmentDynamic}
+	}
+	switch v := term.Value.(type) {
+	case ast.String:
+		return segmentInfo{name: string(v), row: row, kind: segmentField}
+	case ast.Number:
+		return segmentInfo{name: string(v), row: row, kind: segmentIndex}
+	default:
+		return segmentInfo{row: row, kind: segmentDynamic}
+	}
+}
+
+// resolveRefPath extracts the full sequence of schema segment names, kinds, and line numbers for a ref.
 func resolveRefPath(ref ast.Ref, varTypes map[string]string, varBindings map[string]intermediateBinding) (string, []segmentInfo) {
 	if len(ref) == 0 {
 		return "", nil
@@ -2238,20 +2293,14 @@ func resolveRefPath(ref ast.Ref, varTypes map[string]string, varBindings map[str
 	if binding, ok := varBindings[root]; ok {
 		segments := make([]segmentInfo, 0, len(binding.path)+len(ref)-1)
 		rootRow := 1
-		if ref[0].Location != nil {
+		if ref[0].Location != nil && ref[0].Location.Row > 0 {
 			rootRow = ref[0].Location.Row
 		}
 		for _, p := range binding.path {
-			segments = append(segments, segmentInfo{name: p, row: rootRow})
+			segments = append(segments, segmentInfo{name: p.name, row: rootRow, kind: p.kind})
 		}
 		for _, term := range ref[1:] {
-			if str, ok := term.Value.(ast.String); ok {
-				row := rootRow
-				if term.Location != nil {
-					row = term.Location.Row
-				}
-				segments = append(segments, segmentInfo{name: string(str), row: row})
-			}
+			segments = append(segments, termToSegment(term, rootRow))
 		}
 		return binding.resourceType, segments
 	}
@@ -2270,15 +2319,9 @@ func resolveRefPath(ref ast.Ref, varTypes map[string]string, varBindings map[str
 		return "", nil
 	}
 
-	segments := make([]segmentInfo, 0)
+	segments := make([]segmentInfo, 0, len(ref)-afterIdx-1)
 	for _, term := range ref[afterIdx+1:] {
-		if str, ok := term.Value.(ast.String); ok {
-			row := 1
-			if term.Location != nil {
-				row = term.Location.Row
-			}
-			segments = append(segments, segmentInfo{name: string(str), row: row})
-		}
+		segments = append(segments, termToSegment(term, 1))
 	}
 
 	return resType, segments
@@ -2316,8 +2359,15 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 		return nil
 	}
 
-	for i, seg := range segments {
+	for i := 0; i < len(segments); i++ {
+		seg := segments[i]
 		isFinal := (i == len(segments)-1)
+
+		// Dynamic/index segment at ResourceSchema level (e.g. iterating over rc.change.after directly)
+		// cannot be statically resolved to a named attribute.
+		if seg.kind != segmentField {
+			return nil
+		}
 
 		// When validating a remediation target, ensure the final segment is an Attribute
 		// (or beneath a map/object/dynamic attribute), not solely a NestedBlock, because
@@ -2349,6 +2399,26 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 		// 1. Does seg exist in NestedBlocks?
 		if nb, ok := curr.NestedBlocks[seg.name]; ok {
 			curr = nb
+			if i+1 < len(segments) {
+				next := segments[i+1]
+				if nb.NestingMode == "map" {
+					// Consume one map-key segment (literal string, variable/wildcard, or some-in iteration).
+					i++
+					if i == len(segments)-1 && requireAttributeLeaf {
+						return &model.SchemaDiagnostic{
+							PolicyFile:   policyPath,
+							Line:         next.row,
+							ResourceType: resourceType,
+							InvalidPath:  next.name,
+							Message:      fmt.Sprintf("Remediation target %q is a nested block, not an attribute on resource %q", seg.name, resourceType),
+							Severity:     "ERROR",
+						}
+					}
+				} else if next.kind == segmentIndex || next.kind == segmentDynamic {
+					// Consume one list/set/group block index or some-in iteration step.
+					i++
+				}
+			}
 			continue
 		}
 
@@ -2357,18 +2427,7 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 			if isFinal {
 				return nil
 			}
-			// Allow arbitrary key access beneath free-form map, object, or dynamic attributes.
-			if attr.Type == "map" || attr.Type == "object" || attr.Type == "dynamic" {
-				return nil
-			}
-			return &model.SchemaDiagnostic{
-				PolicyFile:   policyPath,
-				Line:         seg.row,
-				ResourceType: resourceType,
-				InvalidPath:  seg.name,
-				Message:      fmt.Sprintf("Attribute %q is not a nested block on resource %q — potential silent fail-open bug", seg.name, resourceType),
-				Severity:     "ERROR",
-			}
+			return validateAttributePath(policyPath, resourceType, attr, seg, segments[i+1:], requireAttributeLeaf)
 		}
 
 		// 3. Neither block nor attribute exists.
@@ -2383,6 +2442,115 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 	}
 
 	return nil
+}
+
+func validateAttributePath(
+	policyPath string,
+	resourceType string,
+	attr model.AttributeDef,
+	parentSeg segmentInfo,
+	rem []segmentInfo,
+	requireAttributeLeaf bool,
+) *model.SchemaDiagnostic {
+	if len(rem) == 0 {
+		return nil
+	}
+
+	switch attr.Type {
+	case "dynamic":
+		return nil
+
+	case "object":
+		// Untyped object (e.g., hand-constructed fixture or empty object schema) permits arbitrary key traversal.
+		if len(attr.ObjectAttributes) == 0 {
+			return nil
+		}
+		next := rem[0]
+		if next.kind == segmentDynamic {
+			// Dynamic key lookup on a typed object (e.g. obj[k] or some v in obj) cannot be statically checked.
+			return nil
+		}
+		if next.kind == segmentIndex {
+			return &model.SchemaDiagnostic{
+				PolicyFile:   policyPath,
+				Line:         next.row,
+				ResourceType: resourceType,
+				InvalidPath:  parentSeg.name,
+				Message:      fmt.Sprintf("Attribute %q is an object and cannot be indexed numerically on resource %q — potential silent fail-open bug", parentSeg.name, resourceType),
+				Severity:     "ERROR",
+			}
+		}
+		subAttr, ok := attr.ObjectAttributes[next.name]
+		if !ok {
+			return missingObjectAttrDiag(policyPath, resourceType, parentSeg.name, next, attr.ObjectAttributes)
+		}
+		if len(rem) == 1 {
+			return nil
+		}
+		return validateAttributePath(policyPath, resourceType, subAttr, next, rem[1:], requireAttributeLeaf)
+
+	case "map":
+		// Hand-constructed map attribute without ElementType permits free-form key traversal.
+		if attr.ElementType == nil {
+			return nil
+		}
+		// Consume one map-key segment (literal string, variable/wildcard, or some-in iteration).
+		if len(rem) == 1 {
+			return nil
+		}
+		return validateAttributePath(policyPath, resourceType, *attr.ElementType, parentSeg, rem[1:], requireAttributeLeaf)
+
+	case "list":
+		next := rem[0]
+		if next.kind == segmentIndex || next.kind == segmentDynamic {
+			// Consume one list/set/tuple index or some-in iteration step.
+			if len(rem) == 1 {
+				return nil
+			}
+			if attr.ElementType == nil {
+				return &model.SchemaDiagnostic{
+					PolicyFile:   policyPath,
+					Line:         parentSeg.row,
+					ResourceType: resourceType,
+					InvalidPath:  parentSeg.name,
+					Message:      fmt.Sprintf("Attribute %q is not a nested block on resource %q — potential silent fail-open bug", parentSeg.name, resourceType),
+					Severity:     "ERROR",
+				}
+			}
+			return validateAttributePath(policyPath, resourceType, *attr.ElementType, parentSeg, rem[1:], requireAttributeLeaf)
+		}
+		// Accessing a named field directly on a list without indexing or iterating (e.g. rules.from_port).
+		return &model.SchemaDiagnostic{
+			PolicyFile:   policyPath,
+			Line:         parentSeg.row,
+			ResourceType: resourceType,
+			InvalidPath:  parentSeg.name,
+			Message:      fmt.Sprintf("Attribute %q is a list and requires indexing or iteration before accessing %q on resource %q — potential silent fail-open bug", parentSeg.name, next.name, resourceType),
+			Severity:     "ERROR",
+		}
+
+	default:
+		return &model.SchemaDiagnostic{
+			PolicyFile:   policyPath,
+			Line:         parentSeg.row,
+			ResourceType: resourceType,
+			InvalidPath:  parentSeg.name,
+			Message:      fmt.Sprintf("Attribute %q is not a nested block on resource %q — potential silent fail-open bug", parentSeg.name, resourceType),
+			Severity:     "ERROR",
+		}
+	}
+}
+
+func missingObjectAttrDiag(policyPath string, resourceType string, parentName string, seg segmentInfo, objectAttrs map[string]model.AttributeDef) *model.SchemaDiagnostic {
+	baseMsg := fmt.Sprintf("Attribute %q does not exist in object attribute %q on resource %q — potential silent fail-open bug", seg.name, parentName, resourceType)
+	return &model.SchemaDiagnostic{
+		PolicyFile:   policyPath,
+		Line:         seg.row,
+		ResourceType: resourceType,
+		InvalidPath:  seg.name,
+		Message:      appendSuggestion(baseMsg, closestSchemaMatch(seg.name, attributeKeys(objectAttrs))),
+		Severity:     "ERROR",
+	}
 }
 
 func sortDiagnostics(diags []model.SchemaDiagnostic) {

@@ -2,6 +2,7 @@ package parser
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -603,5 +604,257 @@ func TestLoadProviderSchemasReader_ManagedResourceTakesPrecedenceOverDataSource(
 		if _, ok := schemas["aws_ami"]; !ok {
 			t.Fatalf("iteration %d: expected non-colliding data source 'aws_ami' to be loaded", i)
 		}
+	}
+}
+
+func TestLoadProviderSchemasReader_RecursiveTypesAndNestingModes(t *testing.T) {
+	ctx := context.Background()
+	p := NewParser()
+
+	schemaJSON := `{
+		"format_version": "1.0",
+		"provider_schemas": {
+			"registry.terraform.io/example/test": {
+				"resource_schemas": {
+					"example_complex_resource": {
+						"block": {
+							"attributes": {
+								"name": {
+									"type": "string",
+									"required": true
+								},
+								"ingress_list": {
+									"type": ["list", ["object", {
+										"from_port": "number",
+										"to_port": "number",
+										"cidr_blocks": ["list", "string"]
+									}]],
+									"optional": true
+								},
+								"ingress_set": {
+									"type": ["set", ["object", {
+										"from_port": "number",
+										"protocol": "string"
+									}]],
+									"optional": true
+								},
+								"targets": {
+									"type": ["map", ["object", {
+										"port": "number",
+										"enabled": "bool"
+									}]],
+									"optional": true
+								},
+								"tag_maps": {
+									"type": ["list", ["map", "string"]],
+									"optional": true
+								},
+								"config": {
+									"type": ["object", {
+										"enabled": "bool",
+										"tls": ["object", {
+											"min_version": "string"
+										}]
+									}],
+									"optional": true
+								},
+								"homogeneous_tuple": {
+									"type": ["tuple", [
+										["object", {"id": "string"}],
+										["object", {"id": "string"}]
+									]],
+									"optional": true
+								},
+								"heterogeneous_obj_tuple": {
+									"type": ["tuple", [
+										["object", {"a": "string"}],
+										["object", {"b": "number"}]
+									]],
+									"optional": true
+								},
+								"mixed_tuple": {
+									"type": ["tuple", ["string", "number"]],
+									"optional": true
+								},
+								"nested_map_attr": {
+									"nested_type": {
+										"nesting_mode": "map",
+										"attributes": {
+											"enabled": {
+												"type": "bool",
+												"required": true
+											},
+											"labels": {
+												"type": ["map", "string"],
+												"optional": true
+											}
+										}
+									},
+									"optional": true
+								}
+							},
+							"block_types": {
+								"map_block": {
+									"nesting_mode": "map",
+									"block": {
+										"attributes": {
+											"enabled": {
+												"type": "bool",
+												"required": true
+											}
+										}
+									}
+								},
+								"list_block": {
+									"nesting_mode": "list",
+									"block": {
+										"attributes": {
+											"value": {
+												"type": "string",
+												"optional": true
+											}
+										}
+									}
+								},
+								"single_block": {
+									"nesting_mode": "single",
+									"block": {
+										"attributes": {
+											"flag": {
+												"type": "bool",
+												"optional": true
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}`
+
+	schemas, err := p.LoadProviderSchemasReader(ctx, strings.NewReader(schemaJSON))
+	if err != nil {
+		t.Fatalf("LoadProviderSchemasReader failed: %v", err)
+	}
+
+	res, ok := schemas["example_complex_resource"]
+	if !ok {
+		t.Fatal("expected example_complex_resource schema")
+	}
+
+	// 1. cty.List(cty.Object)
+	ingressList, ok := res.Attributes["ingress_list"]
+	if !ok || ingressList.Type != "list" || ingressList.ElementType == nil {
+		t.Fatalf("expected ingress_list to be list with ElementType, got %+v", ingressList)
+	}
+	if ingressList.ElementType.Type != "object" {
+		t.Errorf("expected ingress_list ElementType.Type == 'object', got %q", ingressList.ElementType.Type)
+	}
+	if fp, ok := ingressList.ElementType.ObjectAttributes["from_port"]; !ok || fp.Type != "number" {
+		t.Errorf("expected ingress_list.ElementType.ObjectAttributes['from_port'] type 'number', got %+v", fp)
+	}
+	if cb, ok := ingressList.ElementType.ObjectAttributes["cidr_blocks"]; !ok || cb.Type != "list" || cb.ElementType == nil || cb.ElementType.Type != "string" {
+		t.Errorf("expected cidr_blocks to be list(string), got %+v", cb)
+	}
+
+	// 2. cty.Set(cty.Object)
+	ingressSet, ok := res.Attributes["ingress_set"]
+	if !ok || ingressSet.Type != "list" || ingressSet.ElementType == nil || ingressSet.ElementType.Type != "object" {
+		t.Fatalf("expected ingress_set to be list with object ElementType, got %+v", ingressSet)
+	}
+	if proto, ok := ingressSet.ElementType.ObjectAttributes["protocol"]; !ok || proto.Type != "string" {
+		t.Errorf("expected ingress_set.ElementType.ObjectAttributes['protocol'] type 'string', got %+v", proto)
+	}
+
+	// 3. cty.Map(cty.Object)
+	targets, ok := res.Attributes["targets"]
+	if !ok || targets.Type != "map" || targets.ElementType == nil || targets.ElementType.Type != "object" {
+		t.Fatalf("expected targets to be map with object ElementType, got %+v", targets)
+	}
+	if port, ok := targets.ElementType.ObjectAttributes["port"]; !ok || port.Type != "number" {
+		t.Errorf("expected targets.ElementType.ObjectAttributes['port'] type 'number', got %+v", port)
+	}
+
+	// 4. cty.List(cty.Map(cty.String))
+	tagMaps, ok := res.Attributes["tag_maps"]
+	if !ok || tagMaps.Type != "list" || tagMaps.ElementType == nil || tagMaps.ElementType.Type != "map" {
+		t.Fatalf("expected tag_maps to be list(map), got %+v", tagMaps)
+	}
+	if tagMaps.ElementType.ElementType == nil || tagMaps.ElementType.ElementType.Type != "string" {
+		t.Errorf("expected tag_maps ElementType.ElementType == string, got %+v", tagMaps.ElementType.ElementType)
+	}
+
+	// 5. Typed cty.Object (nested)
+	cfg, ok := res.Attributes["config"]
+	if !ok || cfg.Type != "object" || len(cfg.ObjectAttributes) != 2 {
+		t.Fatalf("expected config to be typed object with 2 attributes, got %+v", cfg)
+	}
+	tlsAttr, ok := cfg.ObjectAttributes["tls"]
+	if !ok || tlsAttr.Type != "object" || tlsAttr.ObjectAttributes["min_version"].Type != "string" {
+		t.Errorf("expected config.tls.min_version type 'string', got %+v", tlsAttr)
+	}
+
+	// 6. cty.Tuple variants
+	homTuple := res.Attributes["homogeneous_tuple"]
+	if homTuple.Type != "list" || homTuple.ElementType == nil || homTuple.ElementType.ObjectAttributes["id"].Type != "string" {
+		t.Errorf("expected homogeneous_tuple to preserve object ElementType, got %+v", homTuple)
+	}
+	hetObjTuple := res.Attributes["heterogeneous_obj_tuple"]
+	if hetObjTuple.Type != "list" || hetObjTuple.ElementType == nil || hetObjTuple.ElementType.ObjectAttributes["a"].Type != "string" || hetObjTuple.ElementType.ObjectAttributes["b"].Type != "number" {
+		t.Errorf("expected heterogeneous_obj_tuple to merge object attributes, got %+v", hetObjTuple)
+	}
+	mixedTuple := res.Attributes["mixed_tuple"]
+	if mixedTuple.Type != "list" || mixedTuple.ElementType == nil || mixedTuple.ElementType.Type != "dynamic" {
+		t.Errorf("expected mixed_tuple to fall back to dynamic ElementType, got %+v", mixedTuple)
+	}
+
+	// 7. AttributeNestedType with SchemaNestingModeMap
+	nestedMapBlock, ok := res.NestedBlocks["nested_map_attr"]
+	if !ok {
+		t.Fatal("expected nested_map_attr in NestedBlocks")
+	}
+	if nestedMapBlock.NestingMode != "map" {
+		t.Errorf("expected nested_map_attr NestingMode == 'map', got %q", nestedMapBlock.NestingMode)
+	}
+	if nestedMapBlock.Attributes["enabled"].Type != "bool" {
+		t.Errorf("expected nested_map_attr.enabled type 'bool', got %+v", nestedMapBlock.Attributes["enabled"])
+	}
+	if nestedMapBlock.Attributes["labels"].ElementType == nil || nestedMapBlock.Attributes["labels"].ElementType.Type != "string" {
+		t.Errorf("expected nested_map_attr.labels to have string ElementType, got %+v", nestedMapBlock.Attributes["labels"])
+	}
+
+	// 8. NestedBlocks with NestingMode map, list, single
+	if mb, ok := res.NestedBlocks["map_block"]; !ok || mb.NestingMode != "map" {
+		t.Errorf("expected map_block with NestingMode 'map', got %+v", mb)
+	}
+	if lb, ok := res.NestedBlocks["list_block"]; !ok || lb.NestingMode != "list" {
+		t.Errorf("expected list_block with NestingMode 'list', got %+v", lb)
+	}
+	if sb, ok := res.NestedBlocks["single_block"]; !ok || sb.NestingMode != "single" {
+		t.Errorf("expected single_block with NestingMode 'single', got %+v", sb)
+	}
+
+	// 9. Verify omitempty JSON serialization on simple attributes and top-level ResourceSchema
+	rawJSON, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal(res) failed: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if _, hasNestingMode := decoded["nesting_mode"]; hasNestingMode {
+		t.Errorf("expected top-level ResourceSchema to omit empty nesting_mode, got %v", decoded["nesting_mode"])
+	}
+	attrsMap := decoded["attributes"].(map[string]any)
+	nameAttrJSON := attrsMap["name"].(map[string]any)
+	if _, hasElem := nameAttrJSON["element_type"]; hasElem {
+		t.Errorf("expected primitive attribute 'name' to omit element_type")
+	}
+	if _, hasObj := nameAttrJSON["object_attributes"]; hasObj {
+		t.Errorf("expected primitive attribute 'name' to omit object_attributes")
 	}
 }
