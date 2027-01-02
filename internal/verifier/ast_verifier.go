@@ -48,6 +48,7 @@ var _ model.ContentASTVerifier = (*Verifier)(nil)
 type intermediateBinding struct {
 	resourceType string
 	path         []string
+	preState     bool
 }
 
 type segmentInfo struct {
@@ -275,9 +276,11 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 		}
 		for _, r := range pm.mod.Rules {
 			allRules = append(allRules, r)
-			ruleFile[r] = pm.path
-			ruleMod[r] = pm.mod
-			rulePkg[r] = pkg
+			for curr := r; curr != nil; curr = curr.Else {
+				ruleFile[curr] = pm.path
+				ruleMod[curr] = pm.mod
+				rulePkg[curr] = pkg
+			}
 			name := r.Head.Name.String()
 			rulesByPkg[pkg][name] = append(rulesByPkg[pkg][name], r)
 		}
@@ -303,7 +306,7 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 
 		// Check for helper rule calls in this rule for each binding set.
 		for _, lt := range localBindingSets {
-			propagateHelperCalls(r, lt, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+			propagateHelperCalls(r, lt, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
 		}
 	}
 
@@ -501,11 +504,36 @@ func getRootVar(ref ast.Ref) string {
 	return ""
 }
 
-// propagateHelperCalls discovers calls to other rules in the policy (including across files/packages)
-// and propagates parameter resource types.
+// propagateHelperCalls discovers calls to other rules in the policy (including across files/packages
+// and through r.Else chains) and propagates parameter resource types.
 func propagateHelperCalls(
 	r *ast.Rule,
 	localTypes map[string]string,
+	schemas model.ProviderSchemaMap,
+	ruleFile map[*ast.Rule]string,
+	ruleMod map[*ast.Rule]*ast.Module,
+	rulePkg map[*ast.Rule]string,
+	rulesByPkg map[string]map[string][]*ast.Rule,
+	ruleBindings map[*ast.Rule][]map[string]string,
+) {
+	propagateHelperCallsInSingleRule(r, localTypes, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+
+	for elseRule := r.Else; elseRule != nil; elseRule = elseRule.Else {
+		elseBindingSets, _ := scanRuleResourceTypes(elseRule, schemas, ruleFile[elseRule])
+		for _, elseLocal := range elseBindingSets {
+			merged := make(map[string]string, len(localTypes)+len(elseLocal))
+			maps.Copy(merged, localTypes)
+			maps.Copy(merged, elseLocal)
+			propagateHelperCallsInSingleRule(elseRule, merged, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+		}
+	}
+}
+
+func propagateHelperCallsInSingleRule(
+	r *ast.Rule,
+	localTypes map[string]string,
+	schemas model.ProviderSchemaMap,
+	ruleFile map[*ast.Rule]string,
 	ruleMod map[*ast.Rule]*ast.Module,
 	rulePkg map[*ast.Rule]string,
 	rulesByPkg map[string]map[string][]*ast.Rule,
@@ -514,43 +542,57 @@ func propagateHelperCalls(
 	callerMod := ruleMod[r]
 	callerPkg := rulePkg[r]
 
+	branchTypes := make(map[string]string, len(localTypes))
+	maps.Copy(branchTypes, localTypes)
+	propagateLocalVarAliases(r.Body, branchTypes)
+
+	var callSlices [][]*ast.Term
 	for _, expr := range r.Body {
-		callSlices := extractExprCallSlices(expr)
-		for _, terms := range callSlices {
-			if len(terms) < 2 {
-				continue
-			}
+		callSlices = append(callSlices, extractExprCallSlices(expr)...)
+	}
+	if r.Head != nil {
+		if r.Head.Key != nil {
+			callSlices = append(callSlices, extractTermCallSlices(r.Head.Key)...)
+		}
+		if r.Head.Value != nil {
+			callSlices = append(callSlices, extractTermCallSlices(r.Head.Value)...)
+		}
+	}
 
-			targetRules := resolveCalledRules(callerMod, callerPkg, terms[0], rulesByPkg)
-			if len(targetRules) == 0 {
-				continue
-			}
+	for _, terms := range callSlices {
+		if len(terms) < 2 {
+			continue
+		}
 
-			// Map arguments to parameter positions.
-			for _, tr := range targetRules {
-				trBindings := make(map[string]string)
-				for argIdx := 1; argIdx < len(terms); argIdx++ {
-					paramIdx := argIdx - 1
-					if paramIdx >= len(tr.Head.Args) {
-						break
-					}
-					paramName := tr.Head.Args[paramIdx].String()
-					if v, ok := tr.Head.Args[paramIdx].Value.(ast.Var); ok {
-						paramName = string(v)
-					}
-					argVar := ""
-					if v, ok := terms[argIdx].Value.(ast.Var); ok {
-						argVar = string(v)
-					}
-					if resType, ok := localTypes[argVar]; ok {
-						trBindings[paramName] = resType
-					}
+		targetRules := resolveCalledRules(callerMod, callerPkg, terms[0], rulesByPkg)
+		if len(targetRules) == 0 {
+			continue
+		}
+
+		// Map arguments to parameter positions.
+		for _, tr := range targetRules {
+			trBindings := make(map[string]string)
+			for argIdx := 1; argIdx < len(terms); argIdx++ {
+				paramIdx := argIdx - 1
+				if paramIdx >= len(tr.Head.Args) {
+					break
 				}
-				if len(trBindings) > 0 && !hasBindingSet(ruleBindings[tr], trBindings) {
-					ruleBindings[tr] = append(ruleBindings[tr], trBindings)
-					// Propagate recursively
-					propagateHelperCalls(tr, trBindings, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+				paramName := tr.Head.Args[paramIdx].String()
+				if v, ok := tr.Head.Args[paramIdx].Value.(ast.Var); ok {
+					paramName = string(v)
 				}
+				argVar := ""
+				if v, ok := terms[argIdx].Value.(ast.Var); ok {
+					argVar = string(v)
+				}
+				if resType, ok := branchTypes[argVar]; ok {
+					trBindings[paramName] = resType
+				}
+			}
+			if len(trBindings) > 0 && !hasBindingSet(ruleBindings[tr], trBindings) {
+				ruleBindings[tr] = append(ruleBindings[tr], trBindings)
+				// Propagate recursively
+				propagateHelperCalls(tr, trBindings, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
 			}
 		}
 	}
@@ -681,13 +723,23 @@ func extractExprCallSlices(expr *ast.Expr) [][]*ast.Term {
 	if terms, ok := expr.Terms.([]*ast.Term); ok && len(terms) >= 2 {
 		result = append(result, terms)
 		for _, t := range terms[1:] {
-			if t != nil {
-				if call, ok := t.Value.(ast.Call); ok && len(call) >= 2 {
-					result = append(result, []*ast.Term(call))
-				}
-			}
+			result = append(result, extractTermCallSlices(t)...)
 		}
 	}
+	return result
+}
+
+func extractTermCallSlices(term *ast.Term) [][]*ast.Term {
+	if term == nil {
+		return nil
+	}
+	var result [][]*ast.Term
+	ast.WalkTerms(term, func(t *ast.Term) bool {
+		if call, ok := t.Value.(ast.Call); ok && len(call) >= 2 {
+			result = append(result, []*ast.Term(call))
+		}
+		return false
+	})
 	return result
 }
 
@@ -710,8 +762,26 @@ func hasBindingSet(existingSets []map[string]string, candidate map[string]string
 	return false
 }
 
-// validateRuleBody performs AST ref extraction, remediation.attribute_path extraction, and schema cross-referencing.
+// validateRuleBody performs AST ref extraction, remediation.attribute_path extraction, and schema cross-referencing
+// across the rule body, rule head, and any chained r.Else branches.
 func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.ProviderSchemaMap, policyPath string) []model.SchemaDiagnostic {
+	diags := validateSingleRule(r, varTypes, schemas, policyPath)
+
+	for elseRule := r.Else; elseRule != nil; elseRule = elseRule.Else {
+		elseBindingSets, typeDiags := scanRuleResourceTypes(elseRule, schemas, policyPath)
+		diags = append(diags, typeDiags...)
+		for _, elseLocal := range elseBindingSets {
+			merged := make(map[string]string, len(varTypes)+len(elseLocal))
+			maps.Copy(merged, varTypes)
+			maps.Copy(merged, elseLocal)
+			diags = append(diags, validateSingleRule(elseRule, merged, schemas, policyPath)...)
+		}
+	}
+
+	return diags
+}
+
+func validateSingleRule(r *ast.Rule, varTypes map[string]string, schemas model.ProviderSchemaMap, policyPath string) []model.SchemaDiagnostic {
 	var diags []model.SchemaDiagnostic
 	varBindings := make(map[string]intermediateBinding)
 
@@ -726,21 +796,12 @@ func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.Pro
 		}
 	}
 
-	for _, expr := range r.Body {
-		// 1. Discover intermediate variable bindings in this expression.
-		bindVar, sourceRef := extractBinding(expr)
-		if bindVar != "" && len(sourceRef) > 0 {
-			resType, prefix := resolveRefPrefix(sourceRef, localVarTypes, varBindings)
-			if resType != "" {
-				varBindings[bindVar] = intermediateBinding{
-					resourceType: resType,
-					path:         prefix,
-				}
-			}
-		}
+	// Propagate variable-to-variable resource type aliases across the rule body first
+	// so declarative equalities (= / ==) work regardless of expression order.
+	propagateLocalVarAliases(r.Body, localVarTypes)
 
-		// 2. Validate all refs in the expression.
-		ast.WalkRefs(expr, func(ref ast.Ref) bool {
+	validateRefsInNode := func(node any) {
+		ast.WalkRefs(node, func(ref ast.Ref) bool {
 			resType, segments := resolveRefPath(ref, localVarTypes, varBindings)
 			if resType == "" || len(segments) == 0 {
 				return false
@@ -753,7 +814,31 @@ func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.Pro
 		})
 	}
 
-	// 3. Validate remediation.attribute_path arrays in rule head and body.
+	for _, expr := range r.Body {
+		// 1. Discover variable aliases and intermediate variable bindings in this expression.
+		if v1, v2 := extractVarAlias(expr); v1 != "" && v2 != "" {
+			applyVarAlias(v1, v2, localVarTypes, varBindings)
+		} else if bindVar, sourceRef := extractBinding(expr); bindVar != "" && len(sourceRef) > 0 {
+			if binding, ok := resolveRefPrefix(sourceRef, localVarTypes, varBindings); ok {
+				varBindings[bindVar] = binding
+			}
+		}
+
+		// 2. Validate all refs in the expression.
+		validateRefsInNode(expr)
+	}
+
+	// 3. Validate all refs in rule head (key and value) using all discovered local bindings.
+	if r.Head != nil {
+		if r.Head.Key != nil {
+			validateRefsInNode(r.Head.Key)
+		}
+		if r.Head.Value != nil {
+			validateRefsInNode(r.Head.Value)
+		}
+	}
+
+	// 4. Validate remediation.attribute_path arrays in rule head and body.
 	remDiags := validateRuleRemediationPaths(r, localVarTypes, schemas, policyPath)
 	diags = append(diags, remDiags...)
 
@@ -1042,6 +1127,77 @@ func extractArraySegments(arr *ast.Array, localTerms map[string]*ast.Term, fallb
 	return segments
 }
 
+// extractVarAlias discovers variable-to-variable assignments and equalities (e.g. r := rc, r = rc, r == rc).
+func extractVarAlias(expr *ast.Expr) (string, string) {
+	terms, isTerms := expr.Terms.([]*ast.Term)
+	if !isTerms || len(terms) != 3 {
+		return "", ""
+	}
+	op := expr.Operator().String()
+	if op != "assign" && op != "equal" && op != "eq" && op != "=" {
+		return "", ""
+	}
+	v1, ok1 := terms[1].Value.(ast.Var)
+	v2, ok2 := terms[2].Value.(ast.Var)
+	if ok1 && ok2 {
+		return string(v1), string(v2)
+	}
+	return "", ""
+}
+
+func applyVarAlias(v1, v2 string, localVarTypes map[string]string, varBindings map[string]intermediateBinding) bool {
+	if v1 == "" || v2 == "" || v1 == v2 {
+		return false
+	}
+	changed := false
+	if localVarTypes != nil {
+		if rt, ok := localVarTypes[v2]; ok && rt != "" {
+			if _, exists := localVarTypes[v1]; !exists {
+				localVarTypes[v1] = rt
+				changed = true
+			}
+		} else if rt, ok := localVarTypes[v1]; ok && rt != "" {
+			if _, exists := localVarTypes[v2]; !exists {
+				localVarTypes[v2] = rt
+				changed = true
+			}
+		}
+	}
+	if varBindings != nil {
+		if b, ok := varBindings[v2]; ok {
+			if _, exists := varBindings[v1]; !exists {
+				varBindings[v1] = b
+				changed = true
+			}
+		} else if b, ok := varBindings[v1]; ok {
+			if _, exists := varBindings[v2]; !exists {
+				varBindings[v2] = b
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func propagateLocalVarAliases(body ast.Body, localVarTypes map[string]string) {
+	if len(localVarTypes) == 0 {
+		return
+	}
+	for {
+		changed := false
+		for _, expr := range body {
+			if v1, v2 := extractVarAlias(expr); v1 != "" && v2 != "" {
+				if applyVarAlias(v1, v2, localVarTypes, nil) {
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
 // extractBinding discovers variable assignments from some ... in ... or := / =.
 func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
@@ -1082,17 +1238,52 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	return "", nil
 }
 
-// resolveRefPrefix extracts the schema prefix path for an intermediate binding source (after, before, or after_unknown).
-func resolveRefPrefix(ref ast.Ref, varTypes map[string]string, varBindings map[string]intermediateBinding) (string, []string) {
+// resolveRefPrefix extracts the schema prefix path (or pre-state binding) for an intermediate binding source.
+func resolveRefPrefix(ref ast.Ref, varTypes map[string]string, varBindings map[string]intermediateBinding) (intermediateBinding, bool) {
 	resType, segments := resolveRefPath(ref, varTypes, varBindings)
-	if resType == "" {
-		return "", nil
+	if resType != "" {
+		prefix := make([]string, len(segments))
+		for i, seg := range segments {
+			prefix[i] = seg.name
+		}
+		return intermediateBinding{
+			resourceType: resType,
+			path:         prefix,
+			preState:     false,
+		}, true
 	}
-	prefix := make([]string, len(segments))
-	for i, seg := range segments {
-		prefix[i] = seg.name
+
+	if len(ref) < 2 || findStateIndex(ref) != -1 {
+		return intermediateBinding{}, false
 	}
-	return resType, prefix
+
+	root := getRootVar(ref)
+	if root == "" {
+		return intermediateBinding{}, false
+	}
+
+	if binding, ok := varBindings[root]; ok && binding.preState {
+		return intermediateBinding{
+			resourceType: binding.resourceType,
+			preState:     true,
+		}, true
+	}
+
+	if rt, ok := varTypes[root]; ok && rt != "" {
+		// When root is "input", only treat input.change as a pre-state binding so
+		// plan-level collections like input.resource_changes are not misclassified.
+		if root == "input" {
+			if seg, ok := ref[1].Value.(ast.String); !ok || string(seg) != "change" {
+				return intermediateBinding{}, false
+			}
+		}
+		return intermediateBinding{
+			resourceType: rt,
+			preState:     true,
+		}, true
+	}
+
+	return intermediateBinding{}, false
 }
 
 // resolveRefPath extracts the full sequence of schema segment names and line numbers for a ref.
@@ -1102,8 +1293,26 @@ func resolveRefPath(ref ast.Ref, varTypes map[string]string, varBindings map[str
 	}
 	root := getRootVar(ref)
 
-	// Case 1: Ref rooted at intermediate variable (e.g. def.sse_algorithm or ssec.rule)
+	// Case 1: Ref rooted at intermediate variable (e.g. def.sse_algorithm, ssec.rule, or pre-state ch.after.foo)
 	if binding, ok := varBindings[root]; ok {
+		if binding.preState {
+			afterIdx := findStateIndex(ref[1:])
+			if afterIdx == -1 {
+				return "", nil
+			}
+			segments := make([]segmentInfo, 0)
+			for _, term := range ref[afterIdx+2:] {
+				if str, ok := term.Value.(ast.String); ok {
+					row := 1
+					if term.Location != nil {
+						row = term.Location.Row
+					}
+					segments = append(segments, segmentInfo{name: string(str), row: row})
+				}
+			}
+			return binding.resourceType, segments
+		}
+
 		segments := make([]segmentInfo, 0, len(binding.path)+len(ref)-1)
 		rootRow := 1
 		if ref[0].Location != nil {
