@@ -402,6 +402,69 @@
               }
             }
           }
+        },
+        "aws_dynamodb_table": {
+          "version": 1,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "arn": {
+                "type": "string",
+                "computed": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "billing_mode": {
+                "type": "string",
+                "optional": true
+              },
+              "hash_key": {
+                "type": "string",
+                "optional": true,
+                "computed": true
+              },
+              "range_key": {
+                "type": "string",
+                "optional": true
+              },
+              "read_capacity": {
+                "type": "number",
+                "optional": true,
+                "computed": true
+              },
+              "write_capacity": {
+                "type": "number",
+                "optional": true,
+                "computed": true
+              },
+              "tags": {
+                "type": [
+                  "map",
+                  "string"
+                ],
+                "optional": true
+              }
+            },
+            "block_types": {
+              "point_in_time_recovery": {
+                "nesting_mode": "list",
+                "max_items": 1,
+                "block": {
+                  "attributes": {
+                    "enabled": {
+                      "type": "bool",
+                      "required": true
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

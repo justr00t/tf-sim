@@ -305,6 +305,7 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 			{"aws-ebs-encrypt", "aws_ebs_volume", true, []string{"encrypted"}, true},
 			{"aws-ec2-ebs-opt", "aws_instance", true, []string{"ebs_optimized"}, true},
 			{"aws-kms-rotation", "aws_kms_key", true, []string{"enable_key_rotation"}, true},
+			{"aws-dynamodb-pitr", "aws_dynamodb_table", true, []string{"point_in_time_recovery", "enabled"}, true},
 		},
 		"azure_fail.json": {
 			{"azure-storage-https", "azurerm_storage_account", true, []string{"https_traffic_only_enabled"}, true},
@@ -396,7 +397,53 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 		})
 	}
 
-	// 3. Verify replace actions (["delete", "create"] and ["create", "delete"]) and update actions DO trigger violations.
+	// 3. Verify DynamoDB after_unknown shapes: block-level true and nested enabled:true pass,
+	//    while nested enabled:false with non-compliant after still triggers aws-dynamodb-pitr.
+	t.Run("DynamoDB_AfterUnknownHandling", func(t *testing.T) {
+		t.Parallel()
+		snap := &model.PlanSnapshot{
+			SnapshotID: "snap-dynamodb-unknown",
+			RepoName:   "dynamodb-unknown-repo",
+			ResourceChanges: []model.ResourceChange{
+				{
+					Address:      "aws_dynamodb_table.block_unknown",
+					Type:         "aws_dynamodb_table",
+					Name:         "block_unknown",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After:        map[string]any{"name": "t1"},
+					AfterUnknown: map[string]any{"point_in_time_recovery": true},
+				},
+				{
+					Address:      "aws_dynamodb_table.attr_unknown",
+					Type:         "aws_dynamodb_table",
+					Name:         "attr_unknown",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After:        map[string]any{"name": "t2", "point_in_time_recovery": []any{map[string]any{}}},
+					AfterUnknown: map[string]any{"point_in_time_recovery": []any{map[string]any{"enabled": true}}},
+				},
+				{
+					Address:      "aws_dynamodb_table.attr_known_false",
+					Type:         "aws_dynamodb_table",
+					Name:         "attr_known_false",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After:        map[string]any{"name": "t3", "point_in_time_recovery": []any{map[string]any{"enabled": false}}},
+					AfterUnknown: map[string]any{"point_in_time_recovery": []any{map[string]any{"enabled": false}}},
+				},
+			},
+		}
+		res, err := eval.EvaluatePlanContents(ctx, allPolicies, snap)
+		if err != nil {
+			t.Fatalf("EvaluatePlanContents failed: %v", err)
+		}
+		if len(res.Violations) != 1 || res.Violations[0].ResourceAddress != "aws_dynamodb_table.attr_known_false" || res.Violations[0].RuleID != "aws-dynamodb-pitr" {
+			t.Errorf("expected exactly 1 aws-dynamodb-pitr violation on attr_known_false, got %+v", res.Violations)
+		}
+	})
+
+	// 4. Verify replace actions (["delete", "create"] and ["create", "delete"]) and update actions DO trigger violations.
 	t.Run("ReplaceAndUpdateActionsStillTriggerStarterPack", func(t *testing.T) {
 		t.Parallel()
 		replaceSnap := &model.PlanSnapshot{

@@ -29,6 +29,7 @@ var (
 		"aws-ebs-encrypt",
 		"aws-ec2-ebs-opt",
 		"aws-kms-rotation",
+		"aws-dynamodb-pitr",
 	}
 	allAzureRuleIDs = []string{
 		"azure-storage-https",
@@ -65,7 +66,7 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			t.Errorf("expected empty stderr, got: %s", stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "28"} {
+		for _, want := range []string{"aws", "azure", "gcp", "all", "13", "8", "29"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
 			}
@@ -109,10 +110,10 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			files int
 			rules int
 		}{
-			{"aws", 5, 12},
+			{"aws", 6, 13},
 			{"azure", 3, 8},
 			{"gcp", 5, 8},
-			{"all", 13, 28},
+			{"all", 14, 29},
 		}
 		for i, w := range wantOrder {
 			if packs[i].Name != w.name {
@@ -484,11 +485,11 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("failed to unmarshal BlastRadiusReport JSON: %v\nOutput: %s", err, stdout.String())
 		}
-		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 56 {
+		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 58 {
 			t.Errorf("unexpected summary counts: repos=%d blocked=%d violations=%d",
 				rep.TotalReposAnalyzed, rep.BlockedPlansCount, rep.TotalViolations)
 		}
-		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 16} {
+		for prov, want := range map[string]int{"aws": 26, "azurerm": 16, "google": 16} {
 			if rep.BreakdownByProvider[prov] != want {
 				t.Errorf("BreakdownByProvider[%q] = %d, want %d", prov, rep.BreakdownByProvider[prov], want)
 			}
@@ -543,10 +544,10 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 		wantPreserved      []string
 	}{
 		{
-			name:           "AWS_All12PatchableRules",
+			name:           "AWS_All13PatchableRules",
 			cloud:          "aws",
 			planFile:       filepath.Join(failDir, "aws_fail.json"),
-			wantPatchCount: 24, // 12 rules x (explicit_bad + missing_attrs)
+			wantPatchCount: 26, // 13 rules x (explicit_bad + missing_attrs)
 			wantPatchedSubstrs: []string{
 				"block_public_acls       = true",
 				"block_public_policy     = true",
@@ -560,6 +561,8 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 				"encrypted         = true",
 				"ebs_optimized = true",
 				"enable_key_rotation = true",
+				"point_in_time_recovery {",
+				"enabled = true",
 			},
 			wantPreserved: []string{
 				"# Starter Policy Pack - AWS Non-Compliant Infrastructure Fixture",
@@ -861,8 +864,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v\nOutput:\n%s", err, stdout.String())
 		}
-		if len(rules) != 28 {
-			t.Fatalf("expected 28 rules, got %d", len(rules))
+		if len(rules) != 29 {
+			t.Fatalf("expected 29 rules, got %d", len(rules))
 		}
 		for i, r := range rules {
 			if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {
@@ -881,8 +884,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v", err)
 		}
-		if len(rules) != 12 {
-			t.Fatalf("expected 12 AWS rules, got %d", len(rules))
+		if len(rules) != 13 {
+			t.Fatalf("expected 13 AWS rules, got %d", len(rules))
 		}
 		for _, r := range rules {
 			if r.Pack != "aws" {

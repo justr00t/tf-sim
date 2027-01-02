@@ -32,6 +32,7 @@ func TestPackFS_EmbeddedCorpusIntegrity(t *testing.T) {
 
 	slices.Sort(files)
 	want := []string{
+		"aws/dynamodb.rego",
 		"aws/ebs.rego",
 		"aws/ec2.rego",
 		"aws/kms.rego",
@@ -60,10 +61,10 @@ func TestListPacks_MetadataAndDeterministicOrder(t *testing.T) {
 		files int
 		rules int
 	}{
-		"aws":   {files: 5, rules: 12},
+		"aws":   {files: 6, rules: 13},
 		"azure": {files: 3, rules: 8},
 		"gcp":   {files: 5, rules: 8},
-		"all":   {files: 13, rules: 28},
+		"all":   {files: 14, rules: 29},
 	}
 
 	if len(packs) != len(wantNames) {
@@ -111,7 +112,7 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:           "AWS",
 			packs:          []string{"aws"},
-			wantCount:      5,
+			wantCount:      6,
 			wantPrefixes:   []string{"pack://aws/"},
 			forbidPrefixes: []string{"pack://azure/", "pack://gcp/"},
 		},
@@ -132,19 +133,19 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:         "All",
 			packs:        []string{"all"},
-			wantCount:    13,
+			wantCount:    14,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/", "pack://gcp/"},
 		},
 		{
 			name:         "CaseInsensitiveAndTrimmed",
 			packs:        []string{"  AWS ", "\tAzure\n"},
-			wantCount:    8,
+			wantCount:    9,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/"},
 		},
 		{
 			name:         "CommaSeparated",
 			packs:        []string{"aws,gcp"},
-			wantCount:    10,
+			wantCount:    11,
 			wantPrefixes: []string{"pack://aws/", "pack://gcp/"},
 		},
 		{
@@ -156,13 +157,13 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:         "DuplicateDeduplication_AWSPlusAll",
 			packs:        []string{"aws", "all"},
-			wantCount:    13,
+			wantCount:    14,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/", "pack://gcp/"},
 		},
 		{
 			name:         "DuplicateDeduplication_RepeatedPacks",
 			packs:        []string{"aws,azure", "AWS", "azure"},
-			wantCount:    8,
+			wantCount:    9,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/"},
 		},
 	}
@@ -325,9 +326,9 @@ func TestLoadPolicies_FilesystemAndMixed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadPolicies mixed dir + pack failed: %v", err)
 		}
-		// 5 AWS files from disk + 5 GCP files from embedded PackFS = 10 total.
-		if len(loaded) != 10 {
-			t.Fatalf("expected 10 policies (5 AWS disk + 5 GCP pack), got %d", len(loaded))
+		// 6 AWS files from disk + 5 GCP files from embedded PackFS = 11 total.
+		if len(loaded) != 11 {
+			t.Fatalf("expected 11 policies (6 AWS disk + 5 GCP pack), got %d", len(loaded))
 		}
 
 		var diskCount, packCount int
@@ -338,8 +339,8 @@ func TestLoadPolicies_FilesystemAndMixed(t *testing.T) {
 				diskCount++
 			}
 		}
-		if diskCount != 5 || packCount != 5 {
-			t.Errorf("expected 5 disk and 5 pack://gcp/ policies, got disk=%d pack=%d", diskCount, packCount)
+		if diskCount != 6 || packCount != 5 {
+			t.Errorf("expected 6 disk and 5 pack://gcp/ policies, got disk=%d pack=%d", diskCount, packCount)
 		}
 	})
 
@@ -490,8 +491,8 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPackRules(nil) unexpected error: %v", err)
 	}
-	if len(allRules) != 28 {
-		t.Fatalf("expected 28 total bundled rules, got %d", len(allRules))
+	if len(allRules) != 29 {
+		t.Fatalf("expected 29 total bundled rules, got %d", len(allRules))
 	}
 
 	// Verify deterministic sorting by Pack ASC, RuleID ASC and non-empty extracted metadata.
@@ -537,11 +538,11 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 		packs     []string
 		wantCount int
 	}{
-		{name: "AWS", packs: []string{"aws"}, wantCount: 12},
+		{name: "AWS", packs: []string{"aws"}, wantCount: 13},
 		{name: "Azure", packs: []string{"azure"}, wantCount: 8},
 		{name: "GCP", packs: []string{"gcp"}, wantCount: 8},
-		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 20},
-		{name: "All", packs: []string{"all"}, wantCount: 28},
+		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 21},
+		{name: "All", packs: []string{"all"}, wantCount: 29},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
