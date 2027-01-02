@@ -304,6 +304,7 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 			{"aws-rds-iam-auth", "aws_db_instance", true, []string{"iam_database_authentication_enabled"}, true},
 			{"aws-ebs-encrypt", "aws_ebs_volume", true, []string{"encrypted"}, true},
 			{"aws-ec2-ebs-opt", "aws_instance", true, []string{"ebs_optimized"}, true},
+			{"aws-ec2-imdsv2", "aws_instance", true, []string{"metadata_options", "http_tokens"}, "required"},
 			{"aws-kms-rotation", "aws_kms_key", true, []string{"enable_key_rotation"}, true},
 		},
 		"azure_fail.json": {
@@ -497,6 +498,82 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 		}
 		if got["azure-kv-softdel"] != "azurerm_key_vault.below_min" {
 			t.Errorf("expected azure-kv-softdel on below_min, got %+v", got)
+		}
+	})
+
+	// 5. Verify aws-ec2-imdsv2 after_unknown suppression, fail-closed behavior, and delete skipping.
+	t.Run("AWSEC2IMDSv2_AfterUnknownAndDeleteHandling", func(t *testing.T) {
+		t.Parallel()
+		imdsv2Snap := &model.PlanSnapshot{
+			SnapshotID: "snap-imdsv2-unknown",
+			RepoName:   "imdsv2-repo",
+			ResourceChanges: []model.ResourceChange{
+				{
+					Address:      "aws_instance.unknown_resource",
+					Type:         "aws_instance",
+					Name:         "unknown_resource",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After:        map[string]any{"ebs_optimized": true},
+					AfterUnknown: true,
+				},
+				{
+					Address:      "aws_instance.unknown_block",
+					Type:         "aws_instance",
+					Name:         "unknown_block",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After:        map[string]any{"ebs_optimized": true},
+					AfterUnknown: map[string]any{"metadata_options": true},
+				},
+				{
+					Address:      "aws_instance.unknown_http_tokens",
+					Type:         "aws_instance",
+					Name:         "unknown_http_tokens",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"ebs_optimized":    true,
+						"metadata_options": []any{map[string]any{}},
+					},
+					AfterUnknown: map[string]any{
+						"metadata_options": []any{map[string]any{"http_tokens": true}},
+					},
+				},
+				{
+					Address:      "aws_instance.known_optional",
+					Type:         "aws_instance",
+					Name:         "known_optional",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"ebs_optimized":    true,
+						"metadata_options": []any{map[string]any{"http_tokens": "optional"}},
+					},
+					AfterUnknown: map[string]any{
+						"metadata_options": []any{map[string]any{"http_tokens": false}},
+					},
+				},
+				{
+					Address:      "aws_instance.deleted_instance",
+					Type:         "aws_instance",
+					Name:         "deleted_instance",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"delete"},
+					After:        nil,
+				},
+			},
+		}
+		res, err := eval.EvaluatePlanContents(ctx, allPolicies, imdsv2Snap)
+		if err != nil {
+			t.Fatalf("EvaluatePlanContents(imdsv2 after_unknown) failed: %v", err)
+		}
+		if len(res.Violations) != 1 {
+			t.Fatalf("expected exactly 1 aws-ec2-imdsv2 violation (known_optional), got %d: %+v", len(res.Violations), res.Violations)
+		}
+		v := res.Violations[0]
+		if v.RuleID != "aws-ec2-imdsv2" || v.ResourceAddress != "aws_instance.known_optional" || v.Severity != model.SeverityHigh {
+			t.Errorf("unexpected violation: %+v", v)
 		}
 	})
 }

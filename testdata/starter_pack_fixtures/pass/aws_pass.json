@@ -118,7 +118,12 @@
         "after": {
           "ami": "ami-0123456789abcdef0",
           "instance_type": "t3.medium",
-          "ebs_optimized": true
+          "ebs_optimized": true,
+          "metadata_options": [
+            {
+              "http_tokens": "required"
+            }
+          ]
         },
         "after_unknown": {}
       }
