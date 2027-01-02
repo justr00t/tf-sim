@@ -283,10 +283,18 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 		}
 	}
 
-	// Map each rule to sets of parameter bindings (paramName -> resourceType).
+	// Pre-scan local resource types once per rule in deterministic order.
+	localRuleBindings := make(map[*ast.Rule][]map[string]string, len(allRules))
+	for _, r := range allRules {
+		localBindingSets, typeDiags := scanRuleResourceTypes(r, schemas, ruleFile[r])
+		localRuleBindings[r] = localBindingSets
+		diagnostics = append(diagnostics, typeDiags...)
+	}
+
+	// Map each rule to sets of parameter bindings (varName -> resourceType).
 	ruleBindings := make(map[*ast.Rule][]map[string]string)
 
-	// Step 1: Scan entrypoint and top-level rules for resource types and helper calls.
+	// Step 1: Propagate resource types from entrypoint and parameterless rules into helper calls.
 	for _, r := range allRules {
 		headName := r.Head.Name.String()
 		isEntrypoint := isPolicyEntrypoint(headName)
@@ -296,14 +304,13 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 			continue
 		}
 
-		localBindingSets, typeDiags := scanRuleResourceTypes(r, schemas, ruleFile[r])
-		diagnostics = append(diagnostics, typeDiags...)
-
-		ruleBindings[r] = append(ruleBindings[r], localBindingSets...)
-
-		// Check for helper rule calls in this rule for each binding set.
+		localBindingSets := localRuleBindings[r]
 		for _, lt := range localBindingSets {
-			propagateHelperCalls(r, lt, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+			if !hasBindingSet(ruleBindings[r], lt) {
+				ruleBindings[r] = append(ruleBindings[r], lt)
+			}
+			// Check for helper rule calls in this rule for each binding set.
+			propagateHelperCalls(r, lt, ruleMod, rulePkg, rulesByPkg, localRuleBindings, ruleBindings)
 		}
 	}
 
@@ -311,10 +318,8 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 	for _, r := range allRules {
 		bindingSets := ruleBindings[r]
 		if len(bindingSets) == 0 {
-			// If not called by entrypoint, still scan its own local resource types.
-			localBindingSets, typeDiags := scanRuleResourceTypes(r, schemas, ruleFile[r])
-			diagnostics = append(diagnostics, typeDiags...)
-			bindingSets = localBindingSets
+			// Fall back to pre-scanned local resource types for uncalled helpers.
+			bindingSets = localRuleBindings[r]
 		}
 
 		for _, vt := range bindingSets {
@@ -502,13 +507,14 @@ func getRootVar(ref ast.Ref) string {
 }
 
 // propagateHelperCalls discovers calls to other rules in the policy (including across files/packages)
-// and propagates parameter resource types.
+// and propagates parameter resource types merged with the callee's local resource type bindings.
 func propagateHelperCalls(
 	r *ast.Rule,
 	localTypes map[string]string,
 	ruleMod map[*ast.Rule]*ast.Module,
 	rulePkg map[*ast.Rule]string,
 	rulesByPkg map[string]map[string][]*ast.Rule,
+	localRuleBindings map[*ast.Rule][]map[string]string,
 	ruleBindings map[*ast.Rule][]map[string]string,
 ) {
 	callerMod := ruleMod[r]
@@ -546,10 +552,14 @@ func propagateHelperCalls(
 						trBindings[paramName] = resType
 					}
 				}
-				if len(trBindings) > 0 && !hasBindingSet(ruleBindings[tr], trBindings) {
-					ruleBindings[tr] = append(ruleBindings[tr], trBindings)
+				mergedSets := mergeBindingSets([]map[string]string{trBindings}, localRuleBindings[tr])
+				for _, merged := range mergedSets {
+					if len(merged) == 0 || hasBindingSet(ruleBindings[tr], merged) {
+						continue
+					}
+					ruleBindings[tr] = append(ruleBindings[tr], merged)
 					// Propagate recursively
-					propagateHelperCalls(tr, trBindings, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+					propagateHelperCalls(tr, merged, ruleMod, rulePkg, rulesByPkg, localRuleBindings, ruleBindings)
 				}
 			}
 		}
@@ -689,6 +699,29 @@ func extractExprCallSlices(expr *ast.Expr) [][]*ast.Term {
 		}
 	}
 	return result
+}
+
+func mergeBindingSets(callerSets, localSets []map[string]string) []map[string]string {
+	if len(callerSets) == 0 {
+		callerSets = []map[string]string{{}}
+	}
+	if len(localSets) == 0 {
+		localSets = []map[string]string{{}}
+	}
+
+	mergedSets := make([]map[string]string, 0, len(callerSets)*len(localSets))
+	for _, caller := range callerSets {
+		for _, local := range localSets {
+			merged := make(map[string]string, len(caller)+len(local))
+			maps.Copy(merged, caller)
+			// Explicit local resource type constraints win over caller bindings on key collision.
+			maps.Copy(merged, local)
+			if !hasBindingSet(mergedSets, merged) {
+				mergedSets = append(mergedSets, merged)
+			}
+		}
+	}
+	return mergedSets
 }
 
 func hasBindingSet(existingSets []map[string]string, candidate map[string]string) bool {

@@ -2216,3 +2216,367 @@ warn contains msg if {
 		t.Errorf("expected both fixture:pass and fixture:fail diagnostics, got: %+v", resSwap.Diagnostics)
 	}
 }
+
+func TestVerifyPolicy_ParameterizedHelper_MergesLocalResourceTypes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := model.ProviderSchemaMap{
+		"aws_s3_bucket": {
+			ResourceType: "aws_s3_bucket",
+			Attributes: map[string]model.AttributeDef{
+				"bucket": {Name: "bucket", Type: "string"},
+				"tags":   {Name: "tags", Type: "map"},
+			},
+		},
+		"aws_s3_bucket_public_access_block": {
+			ResourceType: "aws_s3_bucket_public_access_block",
+			Attributes: map[string]model.AttributeDef{
+				"bucket":                  {Name: "bucket", Type: "string"},
+				"block_public_acls":       {Name: "block_public_acls", Type: "bool"},
+				"block_public_policy":     {Name: "block_public_policy", Type: "bool"},
+				"ignore_public_acls":      {Name: "ignore_public_acls", Type: "bool"},
+				"restrict_public_buckets": {Name: "restrict_public_buckets", Type: "bool"},
+			},
+		},
+		"azurerm_storage_account": {
+			ResourceType: "azurerm_storage_account",
+			Attributes: map[string]model.AttributeDef{
+				"name": {Name: "name", Type: "string"},
+				"tags": {Name: "tags", Type: "map"},
+			},
+		},
+	}
+
+	v := verifier.NewVerifier()
+
+	t.Run("CompanionAttributeTypo", func(t *testing.T) {
+		t.Parallel()
+
+		policy := model.PolicyContent{
+			Path: "helper_companion_typo.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not has_pab(rc)
+	violation := {
+		"rule_id": "AWS-S3-PAB-001",
+		"severity": "HIGH",
+		"message": "S3 bucket must have public access block",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+has_pab(bucket) if {
+	some pab in input.resource_changes
+	pab.type == "aws_s3_bucket_public_access_block"
+	pab.change.after.bucket == bucket.change.after.bucket
+	pab.change.after.block_public_acls_typo == true
+	bucket.change.after.bucket_typo == "bad"
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for companion attribute typo inside parameterized helper")
+		}
+
+		var foundPabTypo, foundBucketTypo bool
+		for _, d := range res.Diagnostics {
+			if d.ResourceType == "aws_s3_bucket_public_access_block" && d.InvalidPath == "block_public_acls_typo" && d.Severity == "ERROR" {
+				foundPabTypo = true
+			}
+			if d.ResourceType == "aws_s3_bucket" && d.InvalidPath == "bucket_typo" && d.Severity == "ERROR" {
+				foundBucketTypo = true
+			}
+		}
+		if !foundPabTypo {
+			t.Errorf("expected ERROR diagnostic for aws_s3_bucket_public_access_block.block_public_acls_typo, got: %+v", res.Diagnostics)
+		}
+		if !foundBucketTypo {
+			t.Errorf("expected ERROR diagnostic for aws_s3_bucket.bucket_typo, got: %+v", res.Diagnostics)
+		}
+	})
+
+	t.Run("UnknownLocalResourceType", func(t *testing.T) {
+		t.Parallel()
+
+		policy := model.PolicyContent{
+			Path: "helper_unknown_local_type.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not has_pab(rc)
+	violation := {
+		"rule_id": "AWS-S3-PAB-002",
+		"severity": "HIGH",
+		"message": "S3 bucket must have public access block",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+has_pab(bucket) if {
+	some pab in input.resource_changes
+	pab.type == "aws_s3_bucket_public_access_blck"
+	pab.change.after.bucket == bucket.change.after.bucket
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for unknown local resource type inside parameterized helper")
+		}
+
+		foundUnknown := false
+		for _, d := range res.Diagnostics {
+			if d.ResourceType == "aws_s3_bucket_public_access_blck" &&
+				strings.Contains(strings.ToLower(d.Message), "unknown resource type") &&
+				d.Severity == "ERROR" {
+				foundUnknown = true
+			}
+		}
+		if !foundUnknown {
+			t.Errorf("expected unknown resource type diagnostic for aws_s3_bucket_public_access_blck, got: %+v", res.Diagnostics)
+		}
+	})
+
+	t.Run("ValidCrossResourceHelper", func(t *testing.T) {
+		t.Parallel()
+
+		policy := model.PolicyContent{
+			Path: "helper_valid_cross_resource.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not has_pab(rc)
+	violation := {
+		"rule_id": "AWS-S3-PAB-003",
+		"severity": "HIGH",
+		"message": "S3 bucket must have public access block",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+has_pab(bucket) if {
+	some pab in input.resource_changes
+	pab.type == "aws_s3_bucket_public_access_block"
+	pab.change.after.bucket == bucket.change.after.bucket
+	pab.change.after.block_public_acls == true
+	pab.change.after.block_public_policy == true
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if !res.Valid || len(res.Diagnostics) != 0 {
+			t.Fatalf("expected Valid == true and 0 diagnostics for valid cross-resource helper, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+	})
+
+	t.Run("TransitiveHelperCallOnLocalVariable", func(t *testing.T) {
+		t.Parallel()
+
+		policy := model.PolicyContent{
+			Path: "helper_transitive_local.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not has_pab(rc)
+	violation := {
+		"rule_id": "AWS-S3-PAB-004",
+		"severity": "HIGH",
+		"message": "S3 bucket must have public access block",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+has_pab(bucket) if {
+	some pab in input.resource_changes
+	pab.type == "aws_s3_bucket_public_access_block"
+	pab.change.after.bucket == bucket.change.after.bucket
+	pab_blocks_public_access(pab)
+}
+
+pab_blocks_public_access(p) if {
+	p.change.after.block_public_acls == true
+	p.change.after.restrict_public_bucket_typo == true
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for typo inside transitive helper called on local resource variable")
+		}
+
+		foundTransitiveTypo := false
+		for _, d := range res.Diagnostics {
+			if d.ResourceType == "aws_s3_bucket_public_access_block" && d.InvalidPath == "restrict_public_bucket_typo" && d.Severity == "ERROR" {
+				foundTransitiveTypo = true
+			}
+		}
+		if !foundTransitiveTypo {
+			t.Errorf("expected ERROR diagnostic for aws_s3_bucket_public_access_block.restrict_public_bucket_typo, got: %+v", res.Diagnostics)
+		}
+	})
+
+	t.Run("MultiCallerDeduplication", func(t *testing.T) {
+		t.Parallel()
+
+		policy := model.PolicyContent{
+			Path: "helper_multi_caller.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	not has_pab(rc)
+	violation := {
+		"rule_id": "AWS-S3-PAB-005A",
+		"severity": "HIGH",
+		"message": "first caller",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+warn contains violation if {
+	some rc in input.resource_changes
+	rc.type in ["aws_s3_bucket", "azurerm_storage_account"]
+	not has_pab(rc)
+	violation := {
+		"rule_id": "AWS-S3-PAB-005B",
+		"severity": "LOW",
+		"message": "second caller",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+has_pab(res) if {
+	res.change.after.tags.env == "prod"
+	some pab in input.resource_changes
+	pab.type == "aws_s3_bucket_public_access_block"
+	pab.change.after.block_public_acls_typo == true
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for multi-caller helper with local companion typo")
+		}
+		if len(res.Diagnostics) != 1 {
+			t.Fatalf("expected exactly 1 deduplicated diagnostic, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+		}
+		d := res.Diagnostics[0]
+		if d.ResourceType != "aws_s3_bucket_public_access_block" || d.InvalidPath != "block_public_acls_typo" {
+			t.Errorf("unexpected diagnostic: %+v", d)
+		}
+	})
+
+	t.Run("LocalParamNarrowing", func(t *testing.T) {
+		t.Parallel()
+
+		policy := model.PolicyContent{
+			Path: "helper_narrow_param.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some b in input.resource_changes
+	b.type == "aws_s3_bucket"
+	some s in input.resource_changes
+	s.type == "azurerm_storage_account"
+	narrow_first(b, s)
+	violation := {
+		"rule_id": "AWS-S3-PAB-006",
+		"severity": "HIGH",
+		"message": "narrow parameter type test",
+		"resource_address": b.address,
+		"resource_type": b.type,
+		"resource_name": b.name,
+	}
+}
+
+narrow_first(p, other) if {
+	p.type == "aws_s3_bucket_public_access_block"
+	p.change.after.block_public_acls == true
+	other.change.after.name == "storage1"
+	p.change.after.narrow_typo == true
+	other.change.after.other_typo == true
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for narrow_typo and other_typo")
+		}
+
+		var foundNarrow, foundOther bool
+		for _, d := range res.Diagnostics {
+			if d.ResourceType == "aws_s3_bucket_public_access_block" && d.InvalidPath == "narrow_typo" {
+				foundNarrow = true
+			}
+			if d.ResourceType == "azurerm_storage_account" && d.InvalidPath == "other_typo" {
+				foundOther = true
+			}
+		}
+		if !foundNarrow {
+			t.Errorf("expected local type narrowing to bind p to aws_s3_bucket_public_access_block for narrow_typo, got: %+v", res.Diagnostics)
+		}
+		if !foundOther {
+			t.Errorf("expected caller binding for other (azurerm_storage_account) to be preserved for other_typo, got: %+v", res.Diagnostics)
+		}
+	})
+}
