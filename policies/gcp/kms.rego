@@ -41,3 +41,11 @@ has_valid_kms_rotation(rc) if {
 	seconds > 0
 	seconds <= 7776000
 }
+
+has_valid_kms_rotation(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_valid_kms_rotation(rc) if {
+	rc.change.after_unknown.rotation_period == true
+}

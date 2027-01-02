@@ -35,3 +35,11 @@ deny contains violation if {
 has_ec2_ebs_optimized(rc) if {
 	rc.change.after.ebs_optimized == true
 }
+
+has_ec2_ebs_optimized(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_ec2_ebs_optimized(rc) if {
+	rc.change.after_unknown.ebs_optimized == true
+}

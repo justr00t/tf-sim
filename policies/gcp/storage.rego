@@ -36,6 +36,14 @@ has_storage_ubla(rc) if {
 	rc.change.after.uniform_bucket_level_access == true
 }
 
+has_storage_ubla(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_storage_ubla(rc) if {
+	rc.change.after_unknown.uniform_bucket_level_access == true
+}
+
 # Rule 22: Require enforced public access prevention on Google Cloud Storage buckets
 deny contains violation if {
 	some rc in input.resource_changes
@@ -59,4 +67,12 @@ deny contains violation if {
 
 has_storage_public_access_prevention(rc) if {
 	rc.change.after.public_access_prevention == "enforced"
+}
+
+has_storage_public_access_prevention(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_storage_public_access_prevention(rc) if {
+	rc.change.after_unknown.public_access_prevention == true
 }

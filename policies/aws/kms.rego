@@ -35,3 +35,11 @@ deny contains violation if {
 has_kms_key_rotation(rc) if {
 	rc.change.after.enable_key_rotation == true
 }
+
+has_kms_key_rotation(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_kms_key_rotation(rc) if {
+	rc.change.after_unknown.enable_key_rotation == true
+}

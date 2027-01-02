@@ -36,6 +36,14 @@ has_mssql_min_tls(rc) if {
 	rc.change.after.minimum_tls_version in ["1.2", "1.3"]
 }
 
+has_mssql_min_tls(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_mssql_min_tls(rc) if {
+	rc.change.after_unknown.minimum_tls_version == true
+}
+
 # Rule 16: Disallow public network access on Azure PostgreSQL Flexible Servers
 deny contains violation if {
 	some rc in input.resource_changes
@@ -59,6 +67,14 @@ deny contains violation if {
 
 is_psql_flex_private(rc) if {
 	rc.change.after.public_network_access_enabled == false
+}
+
+is_psql_flex_private(rc) if {
+	rc.change.after_unknown == true
+}
+
+is_psql_flex_private(rc) if {
+	rc.change.after_unknown.public_network_access_enabled == true
 }
 
 # Rule 17: Require >= 7 days backup retention on Azure PostgreSQL Flexible Servers
@@ -85,4 +101,12 @@ deny contains violation if {
 has_psql_flex_backup_retention(rc) if {
 	is_number(rc.change.after.backup_retention_days)
 	rc.change.after.backup_retention_days >= 7
+}
+
+has_psql_flex_backup_retention(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_psql_flex_backup_retention(rc) if {
+	rc.change.after_unknown.backup_retention_days == true
 }

@@ -149,6 +149,78 @@
         "after": null,
         "after_unknown": {}
       }
+    },
+    {
+      "address": "azurerm_storage_account.computed_unknown",
+      "mode": "managed",
+      "type": "azurerm_storage_account",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computedstorage01"
+        },
+        "after_unknown": {
+          "https_traffic_only_enabled": true,
+          "min_tls_version": true
+        }
+      }
+    },
+    {
+      "address": "azurerm_mssql_server.computed_unknown",
+      "mode": "managed",
+      "type": "azurerm_mssql_server",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-mssql-srv"
+        },
+        "after_unknown": {
+          "minimum_tls_version": true
+        }
+      }
+    },
+    {
+      "address": "azurerm_postgresql_flexible_server.computed_unknown",
+      "mode": "managed",
+      "type": "azurerm_postgresql_flexible_server",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-psql-flex"
+        },
+        "after_unknown": {
+          "public_network_access_enabled": true,
+          "backup_retention_days": true
+        }
+      }
+    },
+    {
+      "address": "azurerm_key_vault.computed_unknown",
+      "mode": "managed",
+      "type": "azurerm_key_vault",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/azurerm",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-kv-01"
+        },
+        "after_unknown": {
+          "soft_delete_retention_days": true,
+          "purge_protection_enabled": true,
+          "enable_rbac_authorization": true
+        }
+      }
     }
   ],
   "configuration": {

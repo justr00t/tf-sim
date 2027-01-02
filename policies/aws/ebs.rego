@@ -35,3 +35,11 @@ deny contains violation if {
 has_ebs_encrypted(rc) if {
 	rc.change.after.encrypted == true
 }
+
+has_ebs_encrypted(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_ebs_encrypted(rc) if {
+	rc.change.after_unknown.encrypted == true
+}

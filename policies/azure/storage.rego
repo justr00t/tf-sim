@@ -36,6 +36,14 @@ has_storage_https_only(rc) if {
 	rc.change.after.https_traffic_only_enabled == true
 }
 
+has_storage_https_only(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_storage_https_only(rc) if {
+	rc.change.after_unknown.https_traffic_only_enabled == true
+}
+
 # Rule 14: Require minimum TLS 1.2 on Azure Storage Accounts
 deny contains violation if {
 	some rc in input.resource_changes
@@ -59,4 +67,12 @@ deny contains violation if {
 
 has_storage_min_tls(rc) if {
 	rc.change.after.min_tls_version == "TLS1_2"
+}
+
+has_storage_min_tls(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_storage_min_tls(rc) if {
+	rc.change.after_unknown.min_tls_version == true
 }

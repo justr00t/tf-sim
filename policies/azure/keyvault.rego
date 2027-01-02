@@ -37,6 +37,14 @@ has_kv_soft_delete_retention(rc) if {
 	rc.change.after.soft_delete_retention_days >= 90
 }
 
+has_kv_soft_delete_retention(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_kv_soft_delete_retention(rc) if {
+	rc.change.after_unknown.soft_delete_retention_days == true
+}
+
 # Rule 19: Require purge protection enabled on Azure Key Vaults
 deny contains violation if {
 	some rc in input.resource_changes
@@ -62,6 +70,14 @@ has_kv_purge_protection(rc) if {
 	rc.change.after.purge_protection_enabled == true
 }
 
+has_kv_purge_protection(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_kv_purge_protection(rc) if {
+	rc.change.after_unknown.purge_protection_enabled == true
+}
+
 # Rule 20: Require RBAC authorization on Azure Key Vaults
 deny contains violation if {
 	some rc in input.resource_changes
@@ -85,4 +101,12 @@ deny contains violation if {
 
 has_kv_rbac_auth(rc) if {
 	rc.change.after.enable_rbac_authorization == true
+}
+
+has_kv_rbac_auth(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_kv_rbac_auth(rc) if {
+	rc.change.after_unknown.enable_rbac_authorization == true
 }

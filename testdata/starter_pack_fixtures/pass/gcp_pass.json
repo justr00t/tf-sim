@@ -246,6 +246,157 @@
         },
         "after_unknown": {}
       }
+    },
+    {
+      "address": "google_storage_bucket.computed_unknown",
+      "mode": "managed",
+      "type": "google_storage_bucket",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-gcs-bucket",
+          "location": "US"
+        },
+        "after_unknown": {
+          "uniform_bucket_level_access": true,
+          "public_access_prevention": true
+        }
+      }
+    },
+    {
+      "address": "google_sql_database_instance.computed_unknown_leaf",
+      "mode": "managed",
+      "type": "google_sql_database_instance",
+      "name": "computed_unknown_leaf",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-cloudsql-leaf",
+          "database_version": "POSTGRES_15",
+          "region": "us-central1",
+          "settings": [
+            {
+              "tier": "db-f1-micro",
+              "ip_configuration": [
+                {}
+              ],
+              "backup_configuration": [
+                {}
+              ]
+            }
+          ]
+        },
+        "after_unknown": {
+          "settings": [
+            {
+              "ip_configuration": [
+                {
+                  "ssl_mode": true
+                }
+              ],
+              "backup_configuration": [
+                {
+                  "enabled": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "address": "google_sql_database_instance.computed_unknown_block",
+      "mode": "managed",
+      "type": "google_sql_database_instance",
+      "name": "computed_unknown_block",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-cloudsql-block",
+          "database_version": "POSTGRES_15",
+          "region": "us-central1"
+        },
+        "after_unknown": {
+          "settings": true
+        }
+      }
+    },
+    {
+      "address": "google_compute_instance.computed_unknown",
+      "mode": "managed",
+      "type": "google_compute_instance",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-vm",
+          "machine_type": "e2-medium",
+          "zone": "us-central1-a",
+          "shielded_instance_config": [
+            {}
+          ]
+        },
+        "after_unknown": {
+          "can_ip_forward": true,
+          "shielded_instance_config": [
+            {
+              "enable_secure_boot": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.computed_unknown",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-crypto-key",
+          "key_ring": "projects/demo/locations/global/keyRings/main"
+        },
+        "after_unknown": {
+          "rotation_period": true
+        }
+      }
+    },
+    {
+      "address": "google_compute_firewall.computed_unknown",
+      "mode": "managed",
+      "type": "google_compute_firewall",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-firewall",
+          "network": "default",
+          "log_config": [
+            {}
+          ]
+        },
+        "after_unknown": {
+          "log_config": [
+            {
+              "metadata": true
+            }
+          ]
+        }
+      }
     }
   ],
   "configuration": {

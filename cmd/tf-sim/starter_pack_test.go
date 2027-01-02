@@ -1063,3 +1063,339 @@ func TestCLI_RuleFilters_EvalBacktestRemediate(t *testing.T) {
 	})
 }
 
+func writeTempPlanJSON(t *testing.T, resourceChanges []map[string]any) string {
+	t.Helper()
+	plan := map[string]any{
+		"format_version":    "1.2",
+		"terraform_version": "1.9.0",
+		"planned_values": map[string]any{
+			"root_module": map[string]any{
+				"resources": []any{},
+			},
+		},
+		"resource_changes": resourceChanges,
+		"configuration": map[string]any{
+			"root_module": map[string]any{},
+		},
+	}
+	raw, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		t.Fatalf("failed to marshal temp plan JSON: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatalf("failed to write temp plan JSON: %v", err)
+	}
+	return path
+}
+
+func makeRC(resType, name, provider string, after map[string]any, afterUnknown any) map[string]any {
+	return map[string]any{
+		"address":       resType + "." + name,
+		"mode":          "managed",
+		"type":          resType,
+		"name":          name,
+		"provider_name": provider,
+		"change": map[string]any{
+			"actions":       []string{"create"},
+			"before":        nil,
+			"after":         after,
+			"after_unknown": afterUnknown,
+		},
+	}
+}
+
+func TestCLI_Eval_StarterPacks_AfterUnknownGuards(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		awsProv   = "registry.terraform.io/hashicorp/aws"
+		azureProv = "registry.terraform.io/hashicorp/azurerm"
+		gcpProv   = "registry.terraform.io/hashicorp/google"
+	)
+
+	t.Run("ReproPlan_FourComputedAttributes_Exits0", func(t *testing.T) {
+		planPath := writeTempPlanJSON(t, []map[string]any{
+			makeRC("aws_ebs_volume", "computed", awsProv,
+				map[string]any{"availability_zone": "us-east-1a", "size": 50},
+				map[string]any{"encrypted": true},
+			),
+			makeRC("aws_s3_bucket_server_side_encryption_configuration", "computed", awsProv,
+				map[string]any{
+					"bucket": "computed-sse",
+					"rule": []any{
+						map[string]any{
+							"apply_server_side_encryption_by_default": []any{map[string]any{}},
+						},
+					},
+				},
+				map[string]any{
+					"rule": []any{
+						map[string]any{
+							"apply_server_side_encryption_by_default": []any{
+								map[string]any{"sse_algorithm": true},
+							},
+						},
+					},
+				},
+			),
+			makeRC("azurerm_storage_account", "computed", azureProv,
+				map[string]any{"name": "computedstorage", "https_traffic_only_enabled": true},
+				map[string]any{"min_tls_version": true},
+			),
+			makeRC("google_kms_crypto_key", "computed", gcpProv,
+				map[string]any{"name": "computed-key", "key_ring": "projects/p/locations/global/keyRings/r"},
+				map[string]any{"rotation_period": true},
+			),
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--pack", "all", "--plan", planPath, "--format", "json"}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d\nstderr: %s\nstdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if !res.Passed || len(res.Violations) != 0 {
+			t.Errorf("expected 0 violations on computed repro plan, got %+v", res.Violations)
+		}
+	})
+
+	t.Run("WholeResourceAfterUnknownTrue_All28RulesPass", func(t *testing.T) {
+		resourceSpecs := []struct {
+			resType  string
+			provider string
+		}{
+			{"aws_s3_bucket_public_access_block", awsProv},
+			{"aws_s3_bucket_server_side_encryption_configuration", awsProv},
+			{"aws_s3_bucket_versioning", awsProv},
+			{"aws_db_instance", awsProv},
+			{"aws_ebs_volume", awsProv},
+			{"aws_instance", awsProv},
+			{"aws_kms_key", awsProv},
+			{"azurerm_storage_account", azureProv},
+			{"azurerm_mssql_server", azureProv},
+			{"azurerm_postgresql_flexible_server", azureProv},
+			{"azurerm_key_vault", azureProv},
+			{"google_storage_bucket", gcpProv},
+			{"google_sql_database_instance", gcpProv},
+			{"google_compute_instance", gcpProv},
+			{"google_kms_crypto_key", gcpProv},
+			{"google_compute_firewall", gcpProv},
+		}
+		rcs := make([]map[string]any, 0, len(resourceSpecs))
+		for _, spec := range resourceSpecs {
+			rcs = append(rcs, makeRC(spec.resType, "whole_unknown", spec.provider, map[string]any{}, true))
+		}
+		planPath := writeTempPlanJSON(t, rcs)
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--pack", "all", "--plan", planPath, "--format", "json"}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d\nstderr: %s\nstdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if !res.Passed || len(res.Violations) != 0 {
+			t.Errorf("expected 0 violations when whole after_unknown == true, got %+v", res.Violations)
+		}
+	})
+
+	t.Run("NestedAncestorBlocksUnknown_All6NestedRulesPass", func(t *testing.T) {
+		planPath := writeTempPlanJSON(t, []map[string]any{
+			// aws-s3-sse-kms: rule == true, rule: [true], apply_server_side_encryption_by_default == true, apply_server_side_encryption_by_default: [true]
+			makeRC("aws_s3_bucket_server_side_encryption_configuration", "rule_true", awsProv,
+				map[string]any{"bucket": "b1"}, map[string]any{"rule": true}),
+			makeRC("aws_s3_bucket_server_side_encryption_configuration", "rule_elem_true", awsProv,
+				map[string]any{"bucket": "b2"}, map[string]any{"rule": []any{true}}),
+			makeRC("aws_s3_bucket_server_side_encryption_configuration", "def_true", awsProv,
+				map[string]any{"bucket": "b3"}, map[string]any{"rule": []any{map[string]any{"apply_server_side_encryption_by_default": true}}}),
+			makeRC("aws_s3_bucket_server_side_encryption_configuration", "def_elem_true", awsProv,
+				map[string]any{"bucket": "b4"}, map[string]any{"rule": []any{map[string]any{"apply_server_side_encryption_by_default": []any{true}}}}),
+			// aws-s3-versioning: versioning_configuration == true, versioning_configuration: [true]
+			makeRC("aws_s3_bucket_versioning", "vc_true", awsProv,
+				map[string]any{"bucket": "b5"}, map[string]any{"versioning_configuration": true}),
+			makeRC("aws_s3_bucket_versioning", "vc_elem_true", awsProv,
+				map[string]any{"bucket": "b6"}, map[string]any{"versioning_configuration": []any{true}}),
+			// gcp-sql-ssl & gcp-sql-backup: settings == true, settings: [true], ip_configuration & backup_configuration == true / [true]
+			makeRC("google_sql_database_instance", "settings_true", gcpProv,
+				map[string]any{"name": "db1"}, map[string]any{"settings": true}),
+			makeRC("google_sql_database_instance", "settings_elem_true", gcpProv,
+				map[string]any{"name": "db2"}, map[string]any{"settings": []any{true}}),
+			makeRC("google_sql_database_instance", "nested_blocks_true", gcpProv,
+				map[string]any{"name": "db3"}, map[string]any{"settings": []any{map[string]any{"ip_configuration": true, "backup_configuration": true}}}),
+			makeRC("google_sql_database_instance", "nested_elems_true", gcpProv,
+				map[string]any{"name": "db4"}, map[string]any{"settings": []any{map[string]any{"ip_configuration": []any{true}, "backup_configuration": []any{true}}}}),
+			// gcp-compute-shielded: shielded_instance_config == true, [true] (can_ip_forward compliant)
+			makeRC("google_compute_instance", "shielded_true", gcpProv,
+				map[string]any{"name": "vm1", "can_ip_forward": false}, map[string]any{"shielded_instance_config": true}),
+			makeRC("google_compute_instance", "shielded_elem_true", gcpProv,
+				map[string]any{"name": "vm2", "can_ip_forward": false}, map[string]any{"shielded_instance_config": []any{true}}),
+			// gcp-firewall-log: log_config == true, [true]
+			makeRC("google_compute_firewall", "log_true", gcpProv,
+				map[string]any{"name": "fw1"}, map[string]any{"log_config": true}),
+			makeRC("google_compute_firewall", "log_elem_true", gcpProv,
+				map[string]any{"name": "fw2"}, map[string]any{"log_config": []any{true}}),
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--pack", "all", "--plan", planPath, "--format", "json"}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d\nstderr: %s\nstdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if !res.Passed || len(res.Violations) != 0 {
+			t.Errorf("expected 0 violations when nested ancestor blocks are unknown, got %+v", res.Violations)
+		}
+	})
+
+	t.Run("AfterUnknownFalse_StillFailsClosedForAll28Rules", func(t *testing.T) {
+		planPath := writeTempPlanJSON(t, []map[string]any{
+			makeRC("aws_s3_bucket_public_access_block", "known_false", awsProv,
+				map[string]any{"bucket": "b"},
+				map[string]any{
+					"block_public_acls":       false,
+					"block_public_policy":     false,
+					"ignore_public_acls":      false,
+					"restrict_public_buckets": false,
+				}),
+			makeRC("aws_s3_bucket_server_side_encryption_configuration", "known_false", awsProv,
+				map[string]any{"bucket": "b"},
+				map[string]any{
+					"rule": []any{
+						map[string]any{
+							"apply_server_side_encryption_by_default": []any{
+								map[string]any{"sse_algorithm": false},
+							},
+						},
+					},
+				}),
+			makeRC("aws_s3_bucket_versioning", "known_false", awsProv,
+				map[string]any{"bucket": "b"},
+				map[string]any{
+					"versioning_configuration": []any{
+						map[string]any{"status": false},
+					},
+				}),
+			makeRC("aws_db_instance", "known_false", awsProv,
+				map[string]any{"identifier": "db"},
+				map[string]any{
+					"storage_encrypted":                   false,
+					"publicly_accessible":                 false,
+					"iam_database_authentication_enabled": false,
+				}),
+			makeRC("aws_ebs_volume", "known_false", awsProv,
+				map[string]any{"availability_zone": "us-east-1a"},
+				map[string]any{"encrypted": false}),
+			makeRC("aws_instance", "known_false", awsProv,
+				map[string]any{"ami": "ami-123"},
+				map[string]any{"ebs_optimized": false}),
+			makeRC("aws_kms_key", "known_false", awsProv,
+				map[string]any{"description": "k"},
+				map[string]any{"enable_key_rotation": false}),
+			makeRC("azurerm_storage_account", "known_false", azureProv,
+				map[string]any{"name": "sa"},
+				map[string]any{
+					"https_traffic_only_enabled": false,
+					"min_tls_version":            false,
+				}),
+			makeRC("azurerm_mssql_server", "known_false", azureProv,
+				map[string]any{"name": "sql"},
+				map[string]any{"minimum_tls_version": false}),
+			makeRC("azurerm_postgresql_flexible_server", "known_false", azureProv,
+				map[string]any{"name": "pg"},
+				map[string]any{
+					"public_network_access_enabled": false,
+					"backup_retention_days":         false,
+				}),
+			makeRC("azurerm_key_vault", "known_false", azureProv,
+				map[string]any{"name": "kv"},
+				map[string]any{
+					"soft_delete_retention_days": false,
+					"purge_protection_enabled":   false,
+					"enable_rbac_authorization":  false,
+				}),
+			makeRC("google_storage_bucket", "known_false", gcpProv,
+				map[string]any{"name": "gcs"},
+				map[string]any{
+					"uniform_bucket_level_access": false,
+					"public_access_prevention":    false,
+				}),
+			makeRC("google_sql_database_instance", "known_false", gcpProv,
+				map[string]any{"name": "csql"},
+				map[string]any{
+					"settings": []any{
+						map[string]any{
+							"ip_configuration":     []any{map[string]any{"ssl_mode": false}},
+							"backup_configuration": []any{map[string]any{"enabled": false}},
+						},
+					},
+				}),
+			makeRC("google_compute_instance", "known_false", gcpProv,
+				map[string]any{"name": "gce"},
+				map[string]any{
+					"can_ip_forward":           false,
+					"shielded_instance_config": []any{map[string]any{"enable_secure_boot": false}},
+				}),
+			makeRC("google_kms_crypto_key", "known_false", gcpProv,
+				map[string]any{"name": "gkms"},
+				map[string]any{"rotation_period": false}),
+			makeRC("google_compute_firewall", "known_false", gcpProv,
+				map[string]any{"name": "gfw"},
+				map[string]any{"log_config": []any{map[string]any{"metadata": false}}}),
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--pack", "all", "--plan", planPath, "--format", "json"}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d\nstderr: %s\nstdout: %s", ExitViolation, code, stderr.String(), stdout.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if len(res.Violations) != 28 {
+			t.Errorf("expected all 28 rules to fail closed when after_unknown attrs are false, got %d violations: %+v", len(res.Violations), res.Violations)
+		}
+		seen := make(map[string]bool, len(res.Violations))
+		for _, v := range res.Violations {
+			seen[v.RuleID] = true
+		}
+		all28 := append(append(append([]string{}, allAWSRuleIDs...), allAzureRuleIDs...), allGCPRuleIDs...)
+		for _, id := range all28 {
+			if !seen[id] {
+				t.Errorf("rule %q failed to emit violation when after_unknown was false", id)
+			}
+		}
+	})
+
+	t.Run("StandaloneSingleFilePolicy_CompilesAndPassesAfterUnknown", func(t *testing.T) {
+		ebsPolicy := filepath.Join("..", "..", "policies", "aws", "ebs.rego")
+		planPath := writeTempPlanJSON(t, []map[string]any{
+			makeRC("aws_ebs_volume", "computed", awsProv,
+				map[string]any{"availability_zone": "us-east-1a"},
+				map[string]any{"encrypted": true}),
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--policy", ebsPolicy, "--plan", planPath, "--format", "json"}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d) for standalone ebs.rego, got %d\nstderr: %s\nstdout: %s", ExitOK, code, stderr.String(), stdout.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if !res.Passed || len(res.Violations) != 0 {
+			t.Errorf("expected 0 violations for standalone ebs.rego, got %+v", res.Violations)
+		}
+	})
+}
+
