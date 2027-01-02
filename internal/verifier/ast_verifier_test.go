@@ -4449,6 +4449,461 @@ deny contains msg if {
 	}
 }
 
+func TestVerifyPolicy_ObjectGetValidationAndBindings(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	// Add a synthetic resource with map, object, and dynamic attributes for free-form key tests.
+	schemas["custom_flexible_resource"] = model.ResourceSchema{
+		ResourceType: "custom_flexible_resource",
+		Attributes: map[string]model.AttributeDef{
+			"name":        {Name: "name", Type: "string"},
+			"labels":      {Name: "labels", Type: "map"},
+			"metadata":    {Name: "metadata", Type: "object"},
+			"raw_payload": {Name: "raw_payload", Type: "dynamic"},
+		},
+	}
+
+	type expectedDiag struct {
+		resourceType string
+		invalidPath  string
+		line         int
+	}
+
+	tests := []struct {
+		name      string
+		policy    string
+		wantValid bool
+		wantDiags []expectedDiag
+	}{
+		{
+			name: "valid_string_key_and_array_path_with_numeric_indices",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	object.get(rc.change.after, "bucket", "") != ""
+	object.get(rc.change.after, ["server_side_encryption_configuration", 0, "rule", 0, "apply_server_side_encryption_by_default", 0, "sse_algorithm"], "") != "AES256"
+	violation := {
+		"rule_id": "OG-VALID-001",
+		"severity": "HIGH",
+		"message": "valid object.get calls",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: true,
+		},
+		{
+			name: "typo_string_key_comparison_and_top_level_and_negated",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	object.get(rc.change.after, "https_only_enabled", false) == false
+	object.get(rc.change.after, "bad_top_level", false)
+	not object.get(rc.change.after, "bad_negated", false)
+	violation := {
+		"rule_id": "OG-TYPO-1A",
+		"severity": "HIGH",
+		"message": "string key typos",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{resourceType: "azurerm_storage_account", invalidPath: "https_only_enabled", line: 8},
+				{resourceType: "azurerm_storage_account", invalidPath: "bad_top_level", line: 9},
+				{resourceType: "azurerm_storage_account", invalidPath: "bad_negated", line: 10},
+			},
+		},
+		{
+			name: "typo_array_path_with_numeric_indices_multiline",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	algo := object.get(rc.change.after, [
+		"server_side_encryption_configuration",
+		0,
+		"rule",
+		0,
+		"apply_server_side_encryption_by_default",
+		0,
+		"sse_algo_typo",
+	], "")
+	algo != "aws:kms"
+	violation := {
+		"rule_id": "OG-TYPO-1B",
+		"severity": "HIGH",
+		"message": "array path typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{resourceType: "aws_s3_bucket", invalidPath: "sse_algo_typo", line: 15},
+			},
+		},
+		{
+			name: "local_constant_aliases_for_key_and_array_path",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	bad_key := "bad_alias_attr"
+	bad_path := ["server_side_encryption_configuration", 0, "bad_alias_rule"]
+	object.get(rc.change.after, bad_key, false)
+	object.get(rc.change.after, bad_path, [])
+	violation := {
+		"rule_id": "OG-ALIAS-001",
+		"severity": "HIGH",
+		"message": "local constant aliases",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_alias_attr", line: 8},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_alias_rule", line: 9},
+			},
+		},
+		{
+			name: "nested_object_get_and_pre_state_bases",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	object.get(object.get(rc.change.after, "server_side_encryption_configuration", {}), "rule", [])
+	object.get(object.get(rc.change.after, "server_side_encryption_configuration", {}), "bad_nested_rule", [])
+	object.get(rc.change, ["after", "bad_from_change"], false)
+	object.get(rc, ["change", "after", "bad_from_rc"], false)
+	after := object.get(rc.change, "after", {})
+	object.get(after, "bad_from_after_var", false)
+	object.get(object.get(rc.change, "after", {}), "bad_nested_after", false)
+	violation := {
+		"rule_id": "OG-NESTED-001",
+		"severity": "HIGH",
+		"message": "nested and pre-state bases",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_nested_rule", line: 9},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_from_change", line: 10},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_from_rc", line: 11},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_from_after_var", line: 13},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_nested_after", line: 14},
+			},
+		},
+		{
+			name: "bound_var_propagation_with_some_in_and_numeric_index",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	ssec := object.get(rc.change.after, "server_side_encryption_configuration", [])
+	some entry in ssec
+	entry.bad_member2_field == true
+	some _, item in ssec
+	object.get(item, "bad_member3_field", false)
+	some inline_entry in object.get(rc.change.after, "server_side_encryption_configuration", [])
+	inline_entry.bad_inline_some == true
+	alias = ssec
+	alias.bad_eq_alias == true
+	first := object.get(ssec, 0, {})
+	first.rule
+	first.bad_after_num_idx == true
+	violation := {
+		"rule_id": "OG-BIND-1C",
+		"severity": "HIGH",
+		"message": "bound var propagation",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_member2_field", line: 10},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_member3_field", line: 12},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_inline_some", line: 14},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_eq_alias", line: 16},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_after_num_idx", line: 19},
+			},
+		},
+		{
+			name: "before_and_after_unknown_bases",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	object.get(rc.change.before, "bucket", "") != ""
+	object.get(rc.change.before, "bad_before_attr", false)
+	object.get(rc.change.after_unknown, "bucket", false) == false
+	object.get(rc.change.after_unknown, "bad_au_attr", false)
+	violation := {
+		"rule_id": "OG-STATE-001",
+		"severity": "HIGH",
+		"message": "before and after_unknown bases",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_before_attr", line: 9},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_au_attr", line: 11},
+			},
+		},
+		{
+			name: "object_get_in_rule_head_and_helper_head",
+			policy: `package tfsim
+
+import rego.v1
+
+helper_head(rc) := object.get(rc.change.after, "bad_helper_head", "")
+
+deny contains {
+	"rule_id": "OG-HEAD-001",
+	"severity": "HIGH",
+	"message": object.get(rc.change.after, "bad_deny_head", ""),
+	"resource_address": rc.address,
+	"resource_type": rc.type,
+	"resource_name": rc.name,
+} if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	helper_head(rc) != ""
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_helper_head", line: 5},
+				{resourceType: "aws_s3_bucket", invalidPath: "bad_deny_head", line: 10},
+			},
+		},
+		{
+			name: "edge_cases_dynamic_keys_non_resource_objects_and_freeform_attributes",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "custom_flexible_resource"
+
+	# Dynamic non-literal keys should be skipped without false positives
+	keys := ["a", "b"]
+	some dyn_key in keys
+	object.get(rc.change.after, dyn_key, false)
+	object.get(object.get(rc.change.after, dyn_key, {}), "anything", false)
+
+	# Non-resource objects and pre-state envelope keys should be skipped
+	object.get(data.config, "nonexistent_config_key", false)
+	local_obj := {"foo": "bar"}
+	object.get(local_obj, "missing_local_key", "")
+	object.get(rc, "type", "") != ""
+	object.get(rc.change, "actions", []) != []
+	object.get(input, "variables", {}) != {}
+
+	# Arbitrary keys beneath map, object, and dynamic attributes must be allowed
+	object.get(rc.change.after, ["labels", "env"], "") != ""
+	object.get(rc.change.after.labels, "custom_tag", "") != ""
+	lbls := object.get(rc.change.after, "labels", {})
+	object.get(lbls, "nested_key", "") != ""
+	object.get(rc.change.after, ["metadata", "arbitrary_field"], "") != ""
+	object.get(rc.change.after, ["raw_payload", "deep", "arbitrary"], "") != ""
+
+	violation := {
+		"rule_id": "OG-EDGE-VALID",
+		"severity": "LOW",
+		"message": "edge cases valid",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: true,
+		},
+	}
+
+	v := verifier.NewVerifier()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+				Path:    tc.name + ".rego",
+				Content: []byte(tc.policy),
+			}, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+			}
+			if res.Valid != tc.wantValid {
+				t.Fatalf("expected Valid=%v, got Valid=%v (diagnostics=%+v)", tc.wantValid, res.Valid, res.Diagnostics)
+			}
+			if tc.wantValid {
+				if len(res.Diagnostics) != 0 {
+					t.Fatalf("expected 0 diagnostics, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+				}
+				return
+			}
+			if len(res.Diagnostics) != len(tc.wantDiags) {
+				t.Fatalf("expected %d diagnostics, got %d: %+v", len(tc.wantDiags), len(res.Diagnostics), res.Diagnostics)
+			}
+			for _, want := range tc.wantDiags {
+				var matched bool
+				for _, got := range res.Diagnostics {
+					if got.ResourceType == want.resourceType && got.InvalidPath == want.invalidPath {
+						matched = true
+						if got.Severity != "ERROR" {
+							t.Errorf("expected Severity=ERROR for %s.%s, got %q", want.resourceType, want.invalidPath, got.Severity)
+						}
+						if got.Line != want.line {
+							t.Errorf("expected Line=%d for %s.%s, got %d", want.line, want.resourceType, want.invalidPath, got.Line)
+						}
+					}
+				}
+				if !matched {
+					t.Errorf("missing expected diagnostic %+v; got diagnostics: %+v", want, res.Diagnostics)
+				}
+			}
+		})
+	}
+}
+
+func TestVerifyPolicy_ObjectGetOutOfOrderAndNegatedBinding(t *testing.T) {
+	t.Parallel()
+
+	schemas := model.ProviderSchemaMap{
+		"aws_s3_bucket": {
+			ResourceType: "aws_s3_bucket",
+			NestedBlocks: map[string]model.ResourceSchema{
+				"server_side_encryption_configuration": {
+					ResourceType: "server_side_encryption_configuration",
+					NestedBlocks: map[string]model.ResourceSchema{
+						"rule": {
+							ResourceType: "rule",
+							NestedBlocks: map[string]model.ResourceSchema{
+								"apply_server_side_encryption_by_default": {
+									ResourceType: "apply_server_side_encryption_by_default",
+									Attributes: map[string]model.AttributeDef{
+										"sse_algorithm": {Name: "sse_algorithm", Type: "string"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	v := verifier.NewVerifier()
+
+	t.Run("out-of-order object.get binding catches typo", func(t *testing.T) {
+		t.Parallel()
+		policy := `package terraform.s3_ooo
+import rego.v1
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_s3_bucket"
+	alg = object.get(def, "sse_algorithmm", "")
+	def = object.get(rule, "apply_server_side_encryption_by_default", {})
+	rule = object.get(ssec, "rule", {})
+	ssec = object.get(rc.change.after, "server_side_encryption_configuration", {})
+	alg != "aws:kms"
+	msg := {"rule_id": "R1", "severity": "HIGH", "resource_address": rc.address, "message": "x"}
+}
+`
+		res, err := v.VerifyPolicyContents(context.Background(), model.PolicyContent{
+			Path: "ooo.rego", Content: []byte(policy),
+		}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Valid || len(res.Diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic for sse_algorithmm, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+		if res.Diagnostics[0].InvalidPath != "sse_algorithmm" {
+			t.Errorf("unexpected InvalidPath: %+v", res.Diagnostics[0])
+		}
+	})
+
+	t.Run("negated equality does not bind variable", func(t *testing.T) {
+		t.Parallel()
+		policy := `package terraform.s3_neg_bind
+import rego.v1
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_s3_bucket"
+	other := {"custom_field": true}
+	not other == object.get(rc.change.after, "server_side_encryption_configuration", {})
+	other.custom_field == true
+	msg := {"rule_id": "R1", "severity": "HIGH", "resource_address": rc.address, "message": "x"}
+}
+`
+		res, err := v.VerifyPolicyContents(context.Background(), model.PolicyContent{
+			Path: "neg_bind.rego", Content: []byte(policy),
+		}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Valid || len(res.Diagnostics) != 0 {
+			t.Fatalf("expected Valid=true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+	})
+}
+
 const complexProbeSchemaJSON = `{
 	"format_version": "1.0",
 	"provider_schemas": {
