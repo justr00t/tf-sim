@@ -780,6 +780,53 @@ func TestFormatVerificationResult_SARIF(t *testing.T) {
 			t.Errorf("expected startLine 1, got %d", run.Results[2].Locations[0].PhysicalLocation.Region.StartLine)
 		}
 	})
+
+	t.Run("SARIF_ExternalDataDiagnostic", func(t *testing.T) {
+		dataRes := &model.VerificationResult{
+			PolicyPath:  "policies/regions.rego",
+			PackageName: "terraform.regions",
+			Valid:       false,
+			Diagnostics: []model.SchemaDiagnostic{
+				{
+					PolicyFile:   "policies/regions.rego",
+					Line:         8,
+					ResourceType: "data",
+					InvalidPath:  "org.blocked_bukcets",
+					Message:      `External data key "blocked_bukcets" does not exist at "data.org.blocked_bukcets" (did you mean "blocked_buckets"?) — potential silent fail-open bug`,
+					Severity:     "ERROR",
+				},
+			},
+		}
+
+		out, err := report.FormatVerificationResult(dataRes, report.FormatSARIF)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		var sarif testSARIFLog
+		if err := json.Unmarshal([]byte(out), &sarif); err != nil {
+			t.Fatalf("failed to unmarshal SARIF JSON: %v\nOutput:\n%s", err, out)
+		}
+		if len(sarif.Runs) != 1 {
+			t.Fatalf("expected 1 run, got %d", len(sarif.Runs))
+		}
+		run := sarif.Runs[0]
+		if len(run.Tool.Driver.Rules) != 1 || run.Tool.Driver.Rules[0].ID != "TFSIM-VERIFY-DATA" {
+			t.Fatalf("expected single rule TFSIM-VERIFY-DATA, got %+v", run.Tool.Driver.Rules)
+		}
+		if len(run.Results) != 1 {
+			t.Fatalf("expected 1 result, got %d", len(run.Results))
+		}
+		if run.Results[0].RuleID != "TFSIM-VERIFY-DATA" || run.Results[0].Level != "error" {
+			t.Errorf("unexpected result ruleId=%q level=%q", run.Results[0].RuleID, run.Results[0].Level)
+		}
+		if run.Results[0].Locations[0].PhysicalLocation.Region.StartLine != 8 {
+			t.Errorf("expected startLine 8, got %d", run.Results[0].Locations[0].PhysicalLocation.Region.StartLine)
+		}
+		if len(run.Results[0].Locations[0].LogicalLocations) != 1 || run.Results[0].Locations[0].LogicalLocations[0].FullyQualifiedName != "data.org.blocked_bukcets" {
+			t.Errorf("unexpected logicalLocations: %+v", run.Results[0].Locations[0].LogicalLocations)
+		}
+	})
 }
 
 // TestFormatEvalResult_SARIF tests SARIF v2.1.0 formatting for passing and blocked evaluation results.
