@@ -1345,7 +1345,7 @@ func TestEvaluator_WithRuleFilter_BeforeGovernanceAndCachePreserved(t *testing.T
 	}
 
 	// 2. Skip all HIGH/CRITICAL rules and set fail-on-severity HIGH -> Passed=true before exit calculation.
-	skipHighCrit, err := policy.NewRuleFilter(nil, []string{"aws-rds-encrypt", "aws-rds-public", "aws-s3-pab-*", "aws-s3-sse-kms", "aws-ebs-encrypt"})
+	skipHighCrit, err := policy.NewRuleFilter(nil, []string{"aws-rds-encrypt", "aws-rds-public", "aws-s3-pab-*", "aws-s3-sse-kms", "aws-ebs-encrypt", "aws-sg-no-public-*"})
 	if err != nil {
 		t.Fatalf("NewRuleFilter failed: %v", err)
 	}

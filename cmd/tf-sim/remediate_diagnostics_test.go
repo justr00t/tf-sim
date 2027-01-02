@@ -105,6 +105,25 @@ resource "aws_kms_key" "root_kms" {
   enable_key_rotation = false
 }
 
+resource "aws_security_group" "advisory_sg" {
+  name = "advisory-public-sg"
+
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "advisory_rdp" {
+  security_group_id = "sg-0123456789abcdef0"
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "tcp"
+  from_port         = 3389
+  to_port           = 3389
+}
+
 resource "google_sql_database_instance" "advisory_sql" {
   name             = "advisory-cloudsql"
   database_version = "POSTGRES_15"
@@ -312,6 +331,40 @@ resource "google_compute_firewall" "bad" {
 				},
 			},
 			{
+				"address": "aws_security_group.advisory_sg",
+				"mode":    "managed",
+				"type":    "aws_security_group",
+				"name":    "advisory_sg",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"name": "advisory-public-sg",
+						"ingress": []any{map[string]any{
+							"from_port":   22,
+							"to_port":     22,
+							"protocol":    "tcp",
+							"cidr_blocks": []string{"0.0.0.0/0"},
+						}},
+					},
+				},
+			},
+			{
+				"address": "aws_vpc_security_group_ingress_rule.advisory_rdp",
+				"mode":    "managed",
+				"type":    "aws_vpc_security_group_ingress_rule",
+				"name":    "advisory_rdp",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"security_group_id": "sg-0123456789abcdef0",
+						"cidr_ipv6":         "::/0",
+						"ip_protocol":       "tcp",
+						"from_port":         3389,
+						"to_port":           3389,
+					},
+				},
+			},
+			{
 				"address": "module.ext_s3.aws_ebs_volume.ext_vol",
 				"mode":    "managed",
 				"type":    "aws_ebs_volume",
@@ -481,9 +534,18 @@ resource "google_compute_firewall" "bad" {
 	}
 
 	// Verify 26 auto-patchable rules (12 AWS + 8 Azure + 6 GCP) were patched.
-	advisoryRules := map[string]bool{"gcp-sql-ssl": true, "gcp-sql-backup": true}
+	advisoryRules := map[string]bool{
+		"aws-sg-no-public-ssh": true,
+		"aws-sg-no-public-rdp": true,
+		"gcp-sql-ssl":          true,
+		"gcp-sql-backup":       true,
+	}
 	var expected26 []string
-	expected26 = append(expected26, allAWSRuleIDs...)
+	for _, r := range allAWSRuleIDs {
+		if !advisoryRules[r] {
+			expected26 = append(expected26, r)
+		}
+	}
 	expected26 = append(expected26, allAzureRuleIDs...)
 	for _, r := range allGCPRuleIDs {
 		if !advisoryRules[r] {
@@ -496,10 +558,16 @@ resource "google_compute_firewall" "bad" {
 		}
 	}
 
-	// Verify skipped diagnostics cover the 2 advisory Cloud SQL rules, external module, and var.* expression.
+	// Verify skipped diagnostics cover the 2 advisory AWS SG rules, 2 advisory Cloud SQL rules, external module, and var.* expression.
 	skippedByRuleAndAddr := map[string]model.RemediationDiagnostic{}
 	for _, d := range rep.Skipped {
 		skippedByRuleAndAddr[d.RuleID+"|"+d.ResourceAddress] = d
+	}
+	if d, ok := skippedByRuleAndAddr["aws-sg-no-public-ssh|aws_security_group.advisory_sg"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+		t.Errorf("expected missing_remediation_metadata for aws-sg-no-public-ssh, got %+v", d)
+	}
+	if d, ok := skippedByRuleAndAddr["aws-sg-no-public-rdp|aws_vpc_security_group_ingress_rule.advisory_rdp"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+		t.Errorf("expected missing_remediation_metadata for aws-sg-no-public-rdp, got %+v", d)
 	}
 	if d, ok := skippedByRuleAndAddr["gcp-sql-ssl|google_sql_database_instance.advisory_sql"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
 		t.Errorf("expected missing_remediation_metadata for gcp-sql-ssl, got %+v", d)
