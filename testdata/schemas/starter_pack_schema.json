@@ -645,6 +645,200 @@
               }
             }
           }
+        },
+        "azurerm_network_security_group": {
+          "version": 0,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "resource_group_name": {
+                "type": "string",
+                "required": true
+              },
+              "location": {
+                "type": "string",
+                "required": true
+              },
+              "tags": {
+                "type": [
+                  "map",
+                  "string"
+                ],
+                "optional": true
+              }
+            },
+            "block_types": {
+              "security_rule": {
+                "nesting_mode": "set",
+                "block": {
+                  "attributes": {
+                    "name": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "priority": {
+                      "type": "number",
+                      "required": true
+                    },
+                    "direction": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "access": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "protocol": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "source_port_range": {
+                      "type": "string",
+                      "optional": true
+                    },
+                    "source_port_ranges": {
+                      "type": [
+                        "set",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "destination_port_range": {
+                      "type": "string",
+                      "optional": true
+                    },
+                    "destination_port_ranges": {
+                      "type": [
+                        "set",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "source_address_prefix": {
+                      "type": "string",
+                      "optional": true
+                    },
+                    "source_address_prefixes": {
+                      "type": [
+                        "set",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "destination_address_prefix": {
+                      "type": "string",
+                      "optional": true
+                    },
+                    "destination_address_prefixes": {
+                      "type": [
+                        "set",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "description": {
+                      "type": "string",
+                      "optional": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "azurerm_network_security_rule": {
+          "version": 0,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "resource_group_name": {
+                "type": "string",
+                "required": true
+              },
+              "network_security_group_name": {
+                "type": "string",
+                "required": true
+              },
+              "priority": {
+                "type": "number",
+                "required": true
+              },
+              "direction": {
+                "type": "string",
+                "required": true
+              },
+              "access": {
+                "type": "string",
+                "required": true
+              },
+              "protocol": {
+                "type": "string",
+                "required": true
+              },
+              "source_port_range": {
+                "type": "string",
+                "optional": true
+              },
+              "source_port_ranges": {
+                "type": [
+                  "set",
+                  "string"
+                ],
+                "optional": true
+              },
+              "destination_port_range": {
+                "type": "string",
+                "optional": true
+              },
+              "destination_port_ranges": {
+                "type": [
+                  "set",
+                  "string"
+                ],
+                "optional": true
+              },
+              "source_address_prefix": {
+                "type": "string",
+                "optional": true
+              },
+              "source_address_prefixes": {
+                "type": [
+                  "set",
+                  "string"
+                ],
+                "optional": true
+              },
+              "destination_address_prefix": {
+                "type": "string",
+                "optional": true
+              },
+              "destination_address_prefixes": {
+                "type": [
+                  "set",
+                  "string"
+                ],
+                "optional": true
+              },
+              "description": {
+                "type": "string",
+                "optional": true
+              }
+            }
+          }
         }
       }
     },

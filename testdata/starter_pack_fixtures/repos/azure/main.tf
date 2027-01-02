@@ -1,5 +1,5 @@
 # Starter Policy Pack - Azure Non-Compliant Infrastructure Fixture
-# Covers all 8 Azure starter policy rules (explicit non-compliant + missing attributes)
+# Covers all 10 Azure starter policy rules (8 patchable + 2 advisory NSG rules)
 
 resource "azurerm_storage_account" "explicit_bad" {
   name                       = "badstorage01"
@@ -40,3 +40,54 @@ resource "azurerm_key_vault" "explicit_bad" {
 resource "azurerm_key_vault" "missing_attrs" {
   name = "missing-kv-01"
 }
+
+resource "azurerm_network_security_group" "explicit_bad" {
+  name                = "bad-nsg-01"
+  location            = "eastus"
+  resource_group_name = "rg-app"
+
+  security_rule {
+    name                   = "allow-public-ssh"
+    priority               = 100
+    direction              = "Inbound"
+    access                 = "Allow"
+    protocol               = "Tcp"
+    source_address_prefix  = "*"
+    destination_port_range = "22"
+  }
+
+  security_rule {
+    name                    = "allow-public-rdp-range"
+    priority                = 110
+    direction               = "Inbound"
+    access                  = "Allow"
+    protocol                = "*"
+    source_address_prefixes = ["0.0.0.0/0"]
+    destination_port_ranges = ["3380-3395"]
+  }
+}
+
+resource "azurerm_network_security_rule" "explicit_bad_ssh" {
+  name                        = "allow-public-ssh-range"
+  priority                    = 100
+  direction                   = "Inbound"
+  access                      = "Allow"
+  protocol                    = "Tcp"
+  source_address_prefix       = "Internet"
+  destination_port_range      = "20-25"
+  resource_group_name         = "rg-app"
+  network_security_group_name = "bad-nsg-01"
+}
+
+resource "azurerm_network_security_rule" "explicit_bad_rdp" {
+  name                        = "allow-public-rdp"
+  priority                    = 110
+  direction                   = "Inbound"
+  access                      = "Allow"
+  protocol                    = "Tcp"
+  source_address_prefix       = "0.0.0.0/0"
+  destination_port_range      = "3389"
+  resource_group_name         = "rg-app"
+  network_security_group_name = "bad-nsg-01"
+}
+

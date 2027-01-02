@@ -51,7 +51,7 @@ var bundledCloudPacks = []packSpec{
 	{
 		name:        "azure",
 		provider:    "azurerm",
-		description: "AzureRM v4 security guardrails (Storage, SQL, PostgreSQL, Key Vault)",
+		description: "AzureRM v4 security guardrails (Storage, SQL, PostgreSQL, Key Vault, Network Security Groups)",
 	},
 	{
 		name:        "gcp",
@@ -566,30 +566,77 @@ func findResourceTypeInBody(body ast.Body, targetVar string) string {
 			continue
 		}
 		op := expr.Operator()
-		if !op.Equal(ast.Equality.Ref()) && !op.Equal(ast.Equal.Ref()) {
-			continue
-		}
 		operands := expr.Operands()
 		if len(operands) != 2 {
 			continue
 		}
-		if varName, rt, ok := matchTypeEquality(operands[0], operands[1]); ok {
-			if targetVar == "" || varName == targetVar {
-				return rt
+		if op.Equal(ast.Equality.Ref()) || op.Equal(ast.Equal.Ref()) {
+			if varName, rt, ok := matchTypeEquality(operands[0], operands[1]); ok {
+				if targetVar == "" || varName == targetVar {
+					return rt
+				}
+				if fallback == "" {
+					fallback = rt
+				}
+			} else if varName, rt, ok := matchTypeEquality(operands[1], operands[0]); ok {
+				if targetVar == "" || varName == targetVar {
+					return rt
+				}
+				if fallback == "" {
+					fallback = rt
+				}
 			}
-			if fallback == "" {
-				fallback = rt
-			}
-		} else if varName, rt, ok := matchTypeEquality(operands[1], operands[0]); ok {
-			if targetVar == "" || varName == targetVar {
-				return rt
-			}
-			if fallback == "" {
-				fallback = rt
+		} else if op.Equal(ast.Member.Ref()) {
+			if varName, rt, ok := matchTypeMembership(operands[0], operands[1]); ok {
+				if targetVar == "" || varName == targetVar {
+					return rt
+				}
+				if fallback == "" {
+					fallback = rt
+				}
 			}
 		}
 	}
 	return fallback
+}
+
+func matchTypeMembership(refTerm, collectionTerm *ast.Term) (varName string, resourceType string, ok bool) {
+	ref, isRef := refTerm.Value.(ast.Ref)
+	if !isRef || len(ref) < 2 {
+		return "", "", false
+	}
+	last, isLastStr := ref[len(ref)-1].Value.(ast.String)
+	if !isLastStr || string(last) != "type" {
+		return "", "", false
+	}
+
+	var types []string
+	switch coll := collectionTerm.Value.(type) {
+	case *ast.Array:
+		coll.Foreach(func(t *ast.Term) {
+			if s, isStr := t.Value.(ast.String); isStr {
+				types = append(types, string(s))
+			}
+		})
+	case ast.Set:
+		coll.Foreach(func(t *ast.Term) {
+			if s, isStr := t.Value.(ast.String); isStr {
+				types = append(types, string(s))
+			}
+		})
+		slices.Sort(types)
+	default:
+		return "", "", false
+	}
+	if len(types) == 0 {
+		return "", "", false
+	}
+
+	joined := strings.Join(types, ", ")
+	if v, isVar := ref[0].Value.(ast.Var); isVar {
+		return string(v), joined, true
+	}
+	return "", joined, true
 }
 
 func matchTypeEquality(refTerm, valTerm *ast.Term) (varName string, resourceType string, ok bool) {
