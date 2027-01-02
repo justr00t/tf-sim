@@ -353,6 +353,7 @@ func modulePackageName(mod *ast.Module) string {
 func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyPath string) ([]map[string]string, []model.SchemaDiagnostic) {
 	varTypeList := make(map[string][]string)
 	var diags []model.SchemaDiagnostic
+	nonResourceVars := collectNonResourceVars(r.Body)
 
 	addVarType := func(varName, resType string) {
 		if slices.Contains(varTypeList[varName], resType) {
@@ -374,9 +375,9 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 		isEq := op == "equal" || op == "eq" || op == "="
 		isNeq := op == "neq" || op == "!="
 		if (isEq || isNeq) && len(terms) == 3 {
-			varName, resType, locRow := extractTypeEquality(terms[1], terms[2])
+			varName, resType, locRow := extractTypeEquality(terms[1], terms[2], nonResourceVars)
 			if varName == "" {
-				varName, resType, locRow = extractTypeEquality(terms[2], terms[1])
+				varName, resType, locRow = extractTypeEquality(terms[2], terms[1], nonResourceVars)
 			}
 			if varName != "" && resType != "" {
 				if _, ok := schemas[resType]; !ok {
@@ -395,7 +396,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 
 		// Case 2: rc.type in ["resource_type", ...] or rc.type in {"resource_type", ...} (internal.member_2)
 		if op == "internal.member_2" && len(terms) == 3 {
-			if ref, ok := terms[1].Value.(ast.Ref); ok && isTypeRef(ref) {
+			if ref, ok := terms[1].Value.(ast.Ref); ok && isTypeRef(ref, nonResourceVars) {
 				varName := getRootVar(ref)
 				row := 1
 				if terms[1].Location != nil {
@@ -465,14 +466,201 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 	return bindingSets, diags
 }
 
+// collectNonResourceVars identifies variables in a rule body that are bound to non-resource-change
+// values (resource state paths, data refs, non-resource_changes fields, literals, or transitive aliases).
+func collectNonResourceVars(body ast.Body) map[string]bool {
+	nonResourceVars := make(map[string]bool)
+	resourceChangeVars := make(map[string]bool)
+
+	markNonResource := func(name string) bool {
+		if name == "" || nonResourceVars[name] {
+			return false
+		}
+		nonResourceVars[name] = true
+		return true
+	}
+
+	markResourceChange := func(name string) bool {
+		if name == "" || resourceChangeVars[name] {
+			return false
+		}
+		resourceChangeVars[name] = true
+		return true
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for _, expr := range body {
+			// 1. Ref-based bindings via extractBinding (some ... in <ref>, :=, =, ==).
+			if bindVar, sourceRef := extractBinding(expr); bindVar != "" && len(sourceRef) > 0 {
+				if isResourceChangesRef(sourceRef) {
+					if markResourceChange(bindVar) {
+						changed = true
+					}
+				} else if isNonResourceBindingRef(sourceRef, resourceChangeVars, nonResourceVars) {
+					if markNonResource(bindVar) {
+						changed = true
+					}
+				}
+			}
+
+			// 2. Non-ref bindings in some declarations (e.g. some x in arr, some k, v in obj).
+			if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
+				for _, sym := range someDecl.Symbols {
+					call, isCall := sym.Value.(ast.Call)
+					if !isCall || len(call) < 3 {
+						continue
+					}
+					fn := call[0].String()
+					switch fn {
+					case "internal.member_2":
+						if v, isVar := call[1].Value.(ast.Var); isVar {
+							if isNonResourceTerm(call[2], resourceChangeVars, nonResourceVars) {
+								if markNonResource(string(v)) {
+									changed = true
+								}
+							}
+						}
+					case "internal.member_3":
+						if len(call) >= 4 {
+							if k, isVar := call[1].Value.(ast.Var); isVar {
+								if markNonResource(string(k)) {
+									changed = true
+								}
+							}
+							if v, isVar := call[2].Value.(ast.Var); isVar {
+								if isNonResourceTerm(call[3], resourceChangeVars, nonResourceVars) {
+									if markNonResource(string(v)) {
+										changed = true
+									}
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+
+			// 3. Non-ref assignments / equalities (literals, var-to-var aliases, calls).
+			terms, isTerms := expr.Terms.([]*ast.Term)
+			if !isTerms || len(terms) != 3 {
+				continue
+			}
+			op := expr.Operator().String()
+			if op != "assign" && op != "equal" && op != "eq" && op != "=" {
+				continue
+			}
+
+			lhs, rhs := terms[1], terms[2]
+			if v, isVar := lhs.Value.(ast.Var); isVar {
+				if isNonResourceTerm(rhs, resourceChangeVars, nonResourceVars) {
+					if markNonResource(string(v)) {
+						changed = true
+					}
+				}
+			}
+			if op != "assign" {
+				if v, isVar := rhs.Value.(ast.Var); isVar {
+					if isNonResourceTerm(lhs, resourceChangeVars, nonResourceVars) {
+						if markNonResource(string(v)) {
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return nonResourceVars
+}
+
+func isResourceChangesRef(ref ast.Ref) bool {
+	if len(ref) != 2 && len(ref) != 3 {
+		return false
+	}
+	if getRootVar(ref) != "input" {
+		return false
+	}
+	seg1, ok := ref[1].Value.(ast.String)
+	if !ok || string(seg1) != "resource_changes" {
+		return false
+	}
+	if len(ref) == 3 {
+		if _, isStr := ref[2].Value.(ast.String); isStr {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonResourceBindingRef(ref ast.Ref, resourceChangeVars, nonResourceVars map[string]bool) bool {
+	if len(ref) == 0 {
+		return false
+	}
+	if findStateIndex(ref) != -1 {
+		return true
+	}
+	root := getRootVar(ref)
+	if root == "data" {
+		return true
+	}
+	if nonResourceVars[root] {
+		return true
+	}
+	if root == "input" {
+		return !isResourceChangesRef(ref)
+	}
+	if resourceChangeVars[root] && len(ref) >= 2 {
+		return true
+	}
+	if len(ref) >= 2 {
+		if seg1, ok := ref[1].Value.(ast.String); ok && string(seg1) == "change" {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonResourceTerm(term *ast.Term, resourceChangeVars, nonResourceVars map[string]bool) bool {
+	if term == nil || term.Value == nil {
+		return false
+	}
+	switch val := term.Value.(type) {
+	case ast.Object, *ast.Array, ast.Set, ast.String, ast.Number, ast.Boolean, ast.Null:
+		return true
+	case ast.Var:
+		return nonResourceVars[string(val)]
+	case ast.Ref:
+		return isNonResourceBindingRef(val, resourceChangeVars, nonResourceVars)
+	case ast.Call:
+		for _, arg := range val[1:] {
+			if arg == nil {
+				continue
+			}
+			switch argVal := arg.Value.(type) {
+			case ast.Ref:
+				if isNonResourceBindingRef(argVal, resourceChangeVars, nonResourceVars) {
+					return true
+				}
+			case ast.Var:
+				if nonResourceVars[string(argVal)] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // extractTypeEquality checks if a term is an rc.type ref and the other is a resource type string literal.
-func extractTypeEquality(termA, termB *ast.Term) (string, string, int) {
+func extractTypeEquality(termA, termB *ast.Term, nonResourceVars map[string]bool) (string, string, int) {
 	ref, isRef := termA.Value.(ast.Ref)
 	str, isStr := termB.Value.(ast.String)
 	if !isRef || !isStr {
 		return "", "", 0
 	}
-	if !isTypeRef(ref) {
+	if !isTypeRef(ref, nonResourceVars) {
 		return "", "", 0
 	}
 	varName := getRootVar(ref)
@@ -483,12 +671,32 @@ func extractTypeEquality(termA, termB *ast.Term) (string, string, int) {
 	return varName, string(str), row
 }
 
-func isTypeRef(ref ast.Ref) bool {
+func isTypeRef(ref ast.Ref, nonResourceVars map[string]bool) bool {
 	if len(ref) < 2 {
 		return false
 	}
-	last := ref[len(ref)-1]
-	if str, ok := last.Value.(ast.String); ok && string(str) == "type" {
+	last, ok := ref[len(ref)-1].Value.(ast.String)
+	if !ok || string(last) != "type" {
+		return false
+	}
+	if findStateIndex(ref) != -1 {
+		return false
+	}
+	root := getRootVar(ref)
+	if len(ref) == 2 {
+		if root == "" || root == "input" || root == "data" {
+			return false
+		}
+		return !nonResourceVars[root]
+	}
+	if len(ref) == 4 && root == "input" {
+		seg1, ok := ref[1].Value.(ast.String)
+		if !ok || string(seg1) != "resource_changes" {
+			return false
+		}
+		if _, isStr := ref[2].Value.(ast.String); isStr {
+			return false
+		}
 		return true
 	}
 	return false
