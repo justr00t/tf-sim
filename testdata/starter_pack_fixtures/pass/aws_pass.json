@@ -277,6 +277,168 @@
         "after": null,
         "after_unknown": {}
       }
+    },
+    {
+      "address": "aws_security_group.compliant_private_and_https",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "compliant_private_and_https",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-sg",
+          "description": "Private SSH/RDP and public HTTPS",
+          "ingress": [
+            {
+              "from_port": 22,
+              "to_port": 22,
+              "protocol": "tcp",
+              "cidr_blocks": ["10.0.0.0/8"],
+              "ipv6_cidr_blocks": []
+            },
+            {
+              "from_port": 3389,
+              "to_port": 3389,
+              "protocol": "tcp",
+              "cidr_blocks": ["10.10.0.0/16"],
+              "ipv6_cidr_blocks": ["fd00::/8"]
+            },
+            {
+              "from_port": 443,
+              "to_port": 443,
+              "protocol": "tcp",
+              "cidr_blocks": ["0.0.0.0/0"],
+              "ipv6_cidr_blocks": ["::/0"]
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_security_group.compliant_unknown_ingress",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "compliant_unknown_ingress",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "unknown-cidr-sg",
+          "ingress": [
+            {
+              "from_port": 22,
+              "to_port": 22,
+              "protocol": "tcp",
+              "cidr_blocks": ["0.0.0.0/0"]
+            }
+          ]
+        },
+        "after_unknown": {
+          "ingress": [
+            {
+              "cidr_blocks": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.compliant_private_ssh",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "compliant_private_ssh",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "security_group_id": "sg-0123456789abcdef0",
+          "cidr_ipv4": "10.0.0.0/16",
+          "ip_protocol": "tcp",
+          "from_port": 22,
+          "to_port": 22
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.compliant_unknown_cidr",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "compliant_unknown_cidr",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "security_group_id": "sg-0123456789abcdef0",
+          "cidr_ipv4": null,
+          "ip_protocol": "tcp",
+          "from_port": 3389,
+          "to_port": 3389
+        },
+        "after_unknown": {
+          "cidr_ipv4": true
+        }
+      }
+    },
+    {
+      "address": "aws_security_group.deleted_noncompliant",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "deleted_noncompliant",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "legacy-open-sg",
+          "ingress": [
+            {
+              "from_port": 0,
+              "to_port": 0,
+              "protocol": "-1",
+              "cidr_blocks": ["0.0.0.0/0"]
+            }
+          ]
+        },
+        "after": {
+          "name": "legacy-open-sg",
+          "ingress": [
+            {
+              "from_port": 0,
+              "to_port": 0,
+              "protocol": "-1",
+              "cidr_blocks": ["0.0.0.0/0"]
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.deleted_noncompliant",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "deleted_noncompliant",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "security_group_id": "sg-0123456789abcdef0",
+          "cidr_ipv4": "0.0.0.0/0",
+          "ip_protocol": "-1"
+        },
+        "after": {
+          "security_group_id": "sg-0123456789abcdef0",
+          "cidr_ipv4": "0.0.0.0/0",
+          "ip_protocol": "-1"
+        },
+        "after_unknown": {}
+      }
     }
   ],
   "configuration": {

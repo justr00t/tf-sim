@@ -29,6 +29,8 @@ var (
 		"aws-ebs-encrypt",
 		"aws-ec2-ebs-opt",
 		"aws-kms-rotation",
+		"aws-sg-no-public-ssh",
+		"aws-sg-no-public-rdp",
 	}
 	allAzureRuleIDs = []string{
 		"azure-storage-https",
@@ -65,7 +67,7 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			t.Errorf("expected empty stderr, got: %s", stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "28"} {
+		for _, want := range []string{"aws", "azure", "gcp", "all", "14", "8", "30"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
 			}
@@ -109,10 +111,10 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			files int
 			rules int
 		}{
-			{"aws", 5, 12},
+			{"aws", 6, 14},
 			{"azure", 3, 8},
 			{"gcp", 5, 8},
-			{"all", 13, 28},
+			{"all", 14, 30},
 		}
 		for i, w := range wantOrder {
 			if packs[i].Name != w.name {
@@ -328,6 +330,7 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 
 			explicitHit := make(map[string]bool)
 			missingHit := make(map[string]bool)
+			standaloneIngressHit := make(map[string]bool)
 			for _, v := range res.Violations {
 				if strings.Contains(v.ResourceAddress, "deleted_") {
 					t.Errorf("delete-only resource %q triggered false violation %q", v.ResourceAddress, v.RuleID)
@@ -338,12 +341,23 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 				if strings.HasSuffix(v.ResourceAddress, ".missing_attrs") {
 					missingHit[v.RuleID] = true
 				}
+				if v.ResourceType == "aws_vpc_security_group_ingress_rule" {
+					standaloneIngressHit[v.RuleID] = true
+				}
+			}
+			dualResourceIngressRules := map[string]bool{
+				"aws-sg-no-public-ssh": true,
+				"aws-sg-no-public-rdp": true,
 			}
 			for _, ruleID := range tc.wantRuleIDs {
 				if !explicitHit[ruleID] {
 					t.Errorf("pack %q did not detect rule %q on explicit_bad resource", tc.pack, ruleID)
 				}
-				if !missingHit[ruleID] {
+				if dualResourceIngressRules[ruleID] {
+					if !standaloneIngressHit[ruleID] {
+						t.Errorf("pack %q did not detect rule %q on aws_vpc_security_group_ingress_rule resource", tc.pack, ruleID)
+					}
+				} else if !missingHit[ruleID] {
 					t.Errorf("pack %q did not detect rule %q on missing_attrs resource (fail-closed check)", tc.pack, ruleID)
 				}
 			}
@@ -374,12 +388,12 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 		})
 	}
 
-	// Confirm every single one of the 28 Rule IDs was detected under `--pack all`.
-	all28 := make([]string, 0, 28)
-	all28 = append(all28, allAWSRuleIDs...)
-	all28 = append(all28, allAzureRuleIDs...)
-	all28 = append(all28, allGCPRuleIDs...)
-	for _, ruleID := range all28 {
+	// Confirm every single one of the 30 Rule IDs was detected under `--pack all`.
+	all30 := make([]string, 0, 30)
+	all30 = append(all30, allAWSRuleIDs...)
+	all30 = append(all30, allAzureRuleIDs...)
+	all30 = append(all30, allGCPRuleIDs...)
+	for _, ruleID := range all30 {
 		if !seenAcrossAllPack[ruleID] {
 			t.Errorf("--pack all failed to detect rule %q across starter pack fail fixtures", ruleID)
 		}
@@ -484,11 +498,11 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("failed to unmarshal BlastRadiusReport JSON: %v\nOutput: %s", err, stdout.String())
 		}
-		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 56 {
+		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 60 {
 			t.Errorf("unexpected summary counts: repos=%d blocked=%d violations=%d",
 				rep.TotalReposAnalyzed, rep.BlockedPlansCount, rep.TotalViolations)
 		}
-		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 16} {
+		for prov, want := range map[string]int{"aws": 28, "azurerm": 16, "google": 16} {
 			if rep.BreakdownByProvider[prov] != want {
 				t.Errorf("BreakdownByProvider[%q] = %d, want %d", prov, rep.BreakdownByProvider[prov], want)
 			}
@@ -500,8 +514,8 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 				seen[v.RuleID] = true
 			}
 		}
-		all28 := append(append(append([]string{}, allAWSRuleIDs...), allAzureRuleIDs...), allGCPRuleIDs...)
-		for _, r := range all28 {
+		all30 := append(append(append([]string{}, allAWSRuleIDs...), allAzureRuleIDs...), allGCPRuleIDs...)
+		for _, r := range all30 {
 			if !seen[r] {
 				t.Errorf("backtest report missing rule %q", r)
 			}
@@ -563,6 +577,10 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 			},
 			wantPreserved: []string{
 				"# Starter Policy Pack - AWS Non-Compliant Infrastructure Fixture",
+				`cidr_blocks = ["0.0.0.0/0"]`,
+				`ipv6_cidr_blocks = ["::/0"]`,
+				`cidr_ipv4         = "0.0.0.0/0"`,
+				`cidr_ipv6         = "::/0"`,
 			},
 		},
 		{
@@ -653,7 +671,9 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 				if _, diags := hclwrite.ParseConfig([]byte(patch.PatchedHCL), "main.tf", hcl.Pos{Line: 1, Column: 1}); diags.HasErrors() {
 					t.Errorf("patch[%d] (%s) produced invalid HCL: %s", i, patch.ResourceAddress, diags.Error())
 				}
-				if strings.HasPrefix(patch.ResourceAddress, "google_sql_database_instance.") {
+				if strings.HasPrefix(patch.ResourceAddress, "google_sql_database_instance.") ||
+					strings.HasPrefix(patch.ResourceAddress, "aws_security_group.") ||
+					strings.HasPrefix(patch.ResourceAddress, "aws_vpc_security_group_ingress_rule.") {
 					t.Errorf("non-patchable resource %q should have been skipped, got patch: %+v", patch.ResourceAddress, patch)
 				}
 			}
@@ -861,8 +881,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v\nOutput:\n%s", err, stdout.String())
 		}
-		if len(rules) != 28 {
-			t.Fatalf("expected 28 rules, got %d", len(rules))
+		if len(rules) != 30 {
+			t.Fatalf("expected 30 rules, got %d", len(rules))
 		}
 		for i, r := range rules {
 			if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {
@@ -881,8 +901,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v", err)
 		}
-		if len(rules) != 12 {
-			t.Fatalf("expected 12 AWS rules, got %d", len(rules))
+		if len(rules) != 14 {
+			t.Fatalf("expected 14 AWS rules, got %d", len(rules))
 		}
 		for _, r := range rules {
 			if r.Pack != "aws" {

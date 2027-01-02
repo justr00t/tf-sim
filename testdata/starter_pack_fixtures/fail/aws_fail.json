@@ -265,6 +265,109 @@
         },
         "after_unknown": {}
       }
+    },
+    {
+      "address": "aws_security_group.explicit_bad",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "explicit_bad",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "bad-public-sg",
+          "description": "Exposes SSH IPv4 and RDP IPv6 publicly",
+          "ingress": [
+            {
+              "from_port": 22,
+              "to_port": 22,
+              "protocol": "tcp",
+              "cidr_blocks": ["0.0.0.0/0"],
+              "ipv6_cidr_blocks": []
+            },
+            {
+              "from_port": 3389,
+              "to_port": 3389,
+              "protocol": "6",
+              "cidr_blocks": [],
+              "ipv6_cidr_blocks": ["::/0"]
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.public_ssh",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "public_ssh",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "security_group_id": "sg-0123456789abcdef0",
+          "cidr_ipv4": "0.0.0.0/0",
+          "ip_protocol": "tcp",
+          "from_port": 22,
+          "to_port": 22
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_vpc_security_group_ingress_rule.public_rdp",
+      "mode": "managed",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "name": "public_rdp",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "security_group_id": "sg-0123456789abcdef0",
+          "cidr_ipv6": "::/0",
+          "ip_protocol": "tcp",
+          "from_port": 3389,
+          "to_port": 3389
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_security_group.deleted_bad",
+      "mode": "managed",
+      "type": "aws_security_group",
+      "name": "deleted_bad",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "deleted-bad-sg",
+          "ingress": [
+            {
+              "from_port": 0,
+              "to_port": 0,
+              "protocol": "-1",
+              "cidr_blocks": ["0.0.0.0/0"]
+            }
+          ]
+        },
+        "after": {
+          "name": "deleted-bad-sg",
+          "ingress": [
+            {
+              "from_port": 0,
+              "to_port": 0,
+              "protocol": "-1",
+              "cidr_blocks": ["0.0.0.0/0"]
+            }
+          ]
+        },
+        "after_unknown": {}
+      }
     }
   ],
   "configuration": {

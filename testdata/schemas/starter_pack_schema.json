@@ -402,6 +402,225 @@
               }
             }
           }
+        },
+        "aws_security_group": {
+          "version": 1,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "arn": {
+                "type": "string",
+                "computed": true
+              },
+              "name": {
+                "type": "string",
+                "optional": true,
+                "computed": true
+              },
+              "name_prefix": {
+                "type": "string",
+                "optional": true,
+                "computed": true
+              },
+              "description": {
+                "type": "string",
+                "optional": true
+              },
+              "vpc_id": {
+                "type": "string",
+                "optional": true,
+                "computed": true
+              },
+              "revoke_rules_on_delete": {
+                "type": "bool",
+                "optional": true
+              },
+              "tags": {
+                "type": [
+                  "map",
+                  "string"
+                ],
+                "optional": true
+              }
+            },
+            "block_types": {
+              "ingress": {
+                "nesting_mode": "set",
+                "block": {
+                  "attributes": {
+                    "cidr_blocks": {
+                      "type": [
+                        "list",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "ipv6_cidr_blocks": {
+                      "type": [
+                        "list",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "prefix_list_ids": {
+                      "type": [
+                        "list",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "security_groups": {
+                      "type": [
+                        "set",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "description": {
+                      "type": "string",
+                      "optional": true
+                    },
+                    "from_port": {
+                      "type": "number",
+                      "required": true
+                    },
+                    "to_port": {
+                      "type": "number",
+                      "required": true
+                    },
+                    "protocol": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "self": {
+                      "type": "bool",
+                      "optional": true
+                    }
+                  }
+                }
+              },
+              "egress": {
+                "nesting_mode": "set",
+                "block": {
+                  "attributes": {
+                    "cidr_blocks": {
+                      "type": [
+                        "list",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "ipv6_cidr_blocks": {
+                      "type": [
+                        "list",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "prefix_list_ids": {
+                      "type": [
+                        "list",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "security_groups": {
+                      "type": [
+                        "set",
+                        "string"
+                      ],
+                      "optional": true
+                    },
+                    "description": {
+                      "type": "string",
+                      "optional": true
+                    },
+                    "from_port": {
+                      "type": "number",
+                      "required": true
+                    },
+                    "to_port": {
+                      "type": "number",
+                      "required": true
+                    },
+                    "protocol": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "self": {
+                      "type": "bool",
+                      "optional": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "aws_vpc_security_group_ingress_rule": {
+          "version": 0,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "arn": {
+                "type": "string",
+                "computed": true
+              },
+              "security_group_id": {
+                "type": "string",
+                "required": true
+              },
+              "security_group_rule_id": {
+                "type": "string",
+                "computed": true
+              },
+              "cidr_ipv4": {
+                "type": "string",
+                "optional": true
+              },
+              "cidr_ipv6": {
+                "type": "string",
+                "optional": true
+              },
+              "description": {
+                "type": "string",
+                "optional": true
+              },
+              "from_port": {
+                "type": "number",
+                "optional": true
+              },
+              "to_port": {
+                "type": "number",
+                "optional": true
+              },
+              "ip_protocol": {
+                "type": "string",
+                "required": true
+              },
+              "prefix_list_id": {
+                "type": "string",
+                "optional": true
+              },
+              "referenced_security_group_id": {
+                "type": "string",
+                "optional": true
+              },
+              "tags": {
+                "type": [
+                  "map",
+                  "string"
+                ],
+                "optional": true
+              }
+            }
+          }
         }
       }
     },

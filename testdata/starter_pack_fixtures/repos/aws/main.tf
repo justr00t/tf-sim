@@ -1,5 +1,5 @@
 # Starter Policy Pack - AWS Non-Compliant Infrastructure Fixture
-# Covers all 12 AWS starter policy rules (explicit non-compliant + missing attributes)
+# Covers all 14 AWS starter policy rules (12 auto-patchable + 2 advisory VPC security group rules)
 
 resource "aws_s3_bucket_public_access_block" "explicit_bad" {
   bucket                  = "bad-pab-bucket"
@@ -80,3 +80,39 @@ resource "aws_kms_key" "explicit_bad" {
 resource "aws_kms_key" "missing_attrs" {
   description = "missing rotation key"
 }
+
+resource "aws_security_group" "explicit_bad" {
+  name        = "bad-public-sg"
+  description = "Exposes SSH IPv4 and RDP IPv6 publicly"
+
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port        = 3389
+    to_port          = 3389
+    protocol         = "6"
+    ipv6_cidr_blocks = ["::/0"]
+  }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "public_ssh" {
+  security_group_id = "sg-0123456789abcdef0"
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+}
+
+resource "aws_vpc_security_group_ingress_rule" "public_rdp" {
+  security_group_id = "sg-0123456789abcdef0"
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "tcp"
+  from_port         = 3389
+  to_port           = 3389
+}
+

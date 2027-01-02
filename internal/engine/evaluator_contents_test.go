@@ -393,6 +393,34 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 					}
 				}
 			}
+
+			if file == "aws_fail.json" {
+				for _, exp := range []struct {
+					ruleID string
+					addr   string
+					rType  string
+				}{
+					{"aws-sg-no-public-ssh", "aws_security_group.explicit_bad", "aws_security_group"},
+					{"aws-sg-no-public-rdp", "aws_security_group.explicit_bad", "aws_security_group"},
+					{"aws-sg-no-public-ssh", "aws_vpc_security_group_ingress_rule.public_ssh", "aws_vpc_security_group_ingress_rule"},
+					{"aws-sg-no-public-rdp", "aws_vpc_security_group_ingress_rule.public_rdp", "aws_vpc_security_group_ingress_rule"},
+				} {
+					v, ok := byKey[key{ruleID: exp.ruleID, addr: exp.addr}]
+					if !ok {
+						t.Errorf("rule %q did not fire on %s (%s)", exp.ruleID, exp.addr, file)
+						continue
+					}
+					if v.ResourceType != exp.rType {
+						t.Errorf("rule %q ResourceType = %q, want %q", exp.ruleID, v.ResourceType, exp.rType)
+					}
+					if v.Severity != "HIGH" {
+						t.Errorf("rule %q Severity = %q, want HIGH", exp.ruleID, v.Severity)
+					}
+					if v.Remediation != nil {
+						t.Errorf("advisory rule %q on %s should omit remediation block, got %+v", exp.ruleID, exp.addr, v.Remediation)
+					}
+				}
+			}
 		})
 	}
 
@@ -1267,8 +1295,8 @@ func BenchmarkRunBacktestContents_50Plans13Policies(b *testing.B) {
 	if err != nil {
 		b.Fatalf("LoadPolicies(all) failed: %v", err)
 	}
-	if len(allPolicies) != 13 {
-		b.Fatalf("expected 13 starter policies, got %d", len(allPolicies))
+	if len(allPolicies) != 14 {
+		b.Fatalf("expected 14 starter policies, got %d", len(allPolicies))
 	}
 
 	fixtureFiles := []string{
@@ -1308,5 +1336,187 @@ func BenchmarkRunBacktestContents_50Plans13Policies(b *testing.B) {
 		if report.TotalPlansAnalyzed != 50 {
 			b.Fatalf("expected 50 plans analyzed, got %d", report.TotalPlansAnalyzed)
 		}
+	}
+}
+
+func TestEvaluatePlanContents_AWSSecurityGroupIngressEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	awsPolicies, err := policy.LoadPolicies(nil, []string{"aws"})
+	if err != nil {
+		t.Fatalf("LoadPolicies(aws) failed: %v", err)
+	}
+	eval := engine.NewEvaluator()
+
+	tests := []struct {
+		name      string
+		rc        model.ResourceChange
+		wantRules []string
+	}{
+		{
+			name: "SG_AllTrafficIPv4_FlagsBothSSHAndRDP",
+			rc: model.ResourceChange{
+				Address:      "aws_security_group.all_ipv4",
+				Type:         "aws_security_group",
+				Name:         "all_ipv4",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"ingress": []any{
+						map[string]any{
+							"from_port":   0,
+							"to_port":     0,
+							"protocol":    "-1",
+							"cidr_blocks": []any{"0.0.0.0/0"},
+						},
+					},
+				},
+			},
+			wantRules: []string{"aws-sg-no-public-rdp", "aws-sg-no-public-ssh"},
+		},
+		{
+			name: "StandaloneRule_AllTrafficIPv6_FlagsBothSSHAndRDP",
+			rc: model.ResourceChange{
+				Address:      "aws_vpc_security_group_ingress_rule.all_ipv6",
+				Type:         "aws_vpc_security_group_ingress_rule",
+				Name:         "all_ipv6",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"security_group_id": "sg-123",
+					"cidr_ipv6":         "::/0",
+					"ip_protocol":       "-1",
+				},
+			},
+			wantRules: []string{"aws-sg-no-public-rdp", "aws-sg-no-public-ssh"},
+		},
+		{
+			name: "SG_WidePortRangeCoveringBothPorts_FlagsBoth",
+			rc: model.ResourceChange{
+				Address:      "aws_security_group.wide_range",
+				Type:         "aws_security_group",
+				Name:         "wide_range",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"ingress": []any{
+						map[string]any{
+							"from_port":   0,
+							"to_port":     65535,
+							"protocol":    "TCP",
+							"cidr_blocks": []any{"0.0.0.0/0"},
+						},
+					},
+				},
+			},
+			wantRules: []string{"aws-sg-no-public-rdp", "aws-sg-no-public-ssh"},
+		},
+		{
+			name: "StandaloneRule_NumericProtocol6RangeCoveringSSH",
+			rc: model.ResourceChange{
+				Address:      "aws_vpc_security_group_ingress_rule.proto6_ssh",
+				Type:         "aws_vpc_security_group_ingress_rule",
+				Name:         "proto6_ssh",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"security_group_id": "sg-123",
+					"cidr_ipv4":         "0.0.0.0/0",
+					"ip_protocol":       "6",
+					"from_port":         20,
+					"to_port":           25,
+				},
+			},
+			wantRules: []string{"aws-sg-no-public-ssh"},
+		},
+		{
+			name: "StandaloneRule_UDPPort22_Compliant",
+			rc: model.ResourceChange{
+				Address:      "aws_vpc_security_group_ingress_rule.udp_22",
+				Type:         "aws_vpc_security_group_ingress_rule",
+				Name:         "udp_22",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"security_group_id": "sg-123",
+					"cidr_ipv4":         "0.0.0.0/0",
+					"ip_protocol":       "udp",
+					"from_port":         22,
+					"to_port":           22,
+				},
+			},
+			wantRules: nil,
+		},
+		{
+			name: "SG_AfterUnknownTopLevelIngress_Compliant",
+			rc: model.ResourceChange{
+				Address:      "aws_security_group.unknown_all_ingress",
+				Type:         "aws_security_group",
+				Name:         "unknown_all_ingress",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"ingress": []any{
+						map[string]any{
+							"from_port":   22,
+							"to_port":     22,
+							"protocol":    "tcp",
+							"cidr_blocks": []any{"0.0.0.0/0"},
+						},
+					},
+				},
+				AfterUnknown: map[string]any{
+					"ingress": true,
+				},
+			},
+			wantRules: nil,
+		},
+		{
+			name: "StandaloneRule_AfterUnknownPorts_Compliant",
+			rc: model.ResourceChange{
+				Address:      "aws_vpc_security_group_ingress_rule.unknown_port",
+				Type:         "aws_vpc_security_group_ingress_rule",
+				Name:         "unknown_port",
+				ProviderName: "registry.terraform.io/hashicorp/aws",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"security_group_id": "sg-123",
+					"cidr_ipv4":         "0.0.0.0/0",
+					"ip_protocol":       "tcp",
+					"from_port":         3389,
+					"to_port":           3389,
+				},
+				AfterUnknown: map[string]any{
+					"from_port": true,
+				},
+			},
+			wantRules: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			snap := &model.PlanSnapshot{
+				SnapshotID:      "sg-edge-" + tc.name,
+				RepoName:        "sg-edge",
+				ResourceChanges: []model.ResourceChange{tc.rc},
+			}
+			res, err := eval.EvaluatePlanContents(ctx, awsPolicies, snap)
+			if err != nil {
+				t.Fatalf("EvaluatePlanContents failed: %v", err)
+			}
+			var gotRules []string
+			for _, v := range res.Violations {
+				gotRules = append(gotRules, v.RuleID)
+				if v.Remediation != nil {
+					t.Errorf("expected nil remediation for advisory rule %q, got %+v", v.RuleID, v.Remediation)
+				}
+			}
+			if !reflect.DeepEqual(gotRules, tc.wantRules) {
+				t.Errorf("got violations %v, want %v", gotRules, tc.wantRules)
+			}
+		})
 	}
 }
