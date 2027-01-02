@@ -51,8 +51,9 @@ type intermediateBinding struct {
 }
 
 type segmentInfo struct {
-	name string
-	row  int
+	name       string
+	row        int
+	dynamicKey bool
 }
 
 type parsedModule struct {
@@ -1090,9 +1091,39 @@ func resolveRefPrefix(ref ast.Ref, varTypes map[string]string, varBindings map[s
 	}
 	prefix := make([]string, len(segments))
 	for i, seg := range segments {
+		if seg.dynamicKey {
+			return "", nil
+		}
 		prefix[i] = seg.name
 	}
 	return resType, prefix
+}
+
+// appendRefSegments appends schema path segments from ref subscript terms until a dynamic key boundary is reached.
+func appendRefSegments(segments []segmentInfo, terms []*ast.Term, fallbackRow int) []segmentInfo {
+	for _, term := range terms {
+		row := termLine(term, fallbackRow)
+		switch v := term.Value.(type) {
+		case ast.String:
+			segments = append(segments, segmentInfo{name: string(v), row: row})
+		case ast.Number:
+			// Static numeric list index (e.g. [0]); skip and continue validating trailing segments.
+			continue
+		case ast.Var:
+			// Skip wildcard subscripts ([_]) only when a named segment already precedes them
+			// (e.g. rc.change.after.server_side_encryption_configuration[0].rule[_].attr).
+			if v.IsWildcard() && len(segments) > 0 {
+				continue
+			}
+			segments = append(segments, segmentInfo{row: row, dynamicKey: true})
+			return segments
+		default:
+			// Non-string expression subscripts (e.g. ast.Ref, ast.Call) act as dynamic key boundaries.
+			segments = append(segments, segmentInfo{row: row, dynamicKey: true})
+			return segments
+		}
+	}
+	return segments
 }
 
 // resolveRefPath extracts the full sequence of schema segment names and line numbers for a ref.
@@ -1105,22 +1136,11 @@ func resolveRefPath(ref ast.Ref, varTypes map[string]string, varBindings map[str
 	// Case 1: Ref rooted at intermediate variable (e.g. def.sse_algorithm or ssec.rule)
 	if binding, ok := varBindings[root]; ok {
 		segments := make([]segmentInfo, 0, len(binding.path)+len(ref)-1)
-		rootRow := 1
-		if ref[0].Location != nil {
-			rootRow = ref[0].Location.Row
-		}
+		rootRow := termLine(ref[0], 1)
 		for _, p := range binding.path {
 			segments = append(segments, segmentInfo{name: p, row: rootRow})
 		}
-		for _, term := range ref[1:] {
-			if str, ok := term.Value.(ast.String); ok {
-				row := rootRow
-				if term.Location != nil {
-					row = term.Location.Row
-				}
-				segments = append(segments, segmentInfo{name: string(str), row: row})
-			}
-		}
+		segments = appendRefSegments(segments, ref[1:], rootRow)
 		return binding.resourceType, segments
 	}
 
@@ -1138,17 +1158,7 @@ func resolveRefPath(ref ast.Ref, varTypes map[string]string, varBindings map[str
 		return "", nil
 	}
 
-	segments := make([]segmentInfo, 0)
-	for _, term := range ref[afterIdx+1:] {
-		if str, ok := term.Value.(ast.String); ok {
-			row := 1
-			if term.Location != nil {
-				row = term.Location.Row
-			}
-			segments = append(segments, segmentInfo{name: string(str), row: row})
-		}
-	}
-
+	segments := appendRefSegments(make([]segmentInfo, 0, len(ref)-afterIdx-1), ref[afterIdx+1:], 1)
 	return resType, segments
 }
 
@@ -1185,6 +1195,10 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 	}
 
 	for i, seg := range segments {
+		if seg.dynamicKey {
+			return nil
+		}
+
 		isFinal := (i == len(segments)-1)
 
 		// When validating a remediation target, ensure the final segment is an Attribute
@@ -1227,6 +1241,10 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 			}
 			// Allow arbitrary key access beneath free-form map, object, or dynamic attributes.
 			if attr.Type == "map" || attr.Type == "object" || attr.Type == "dynamic" {
+				return nil
+			}
+			// Allow dynamic key/index access (e.g. list_attr[i]) on list or set attributes.
+			if (attr.Type == "list" || attr.Type == "set") && segments[i+1].dynamicKey {
 				return nil
 			}
 			return &model.SchemaDiagnostic{

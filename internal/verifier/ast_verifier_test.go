@@ -2216,3 +2216,260 @@ warn contains msg if {
 		t.Errorf("expected both fixture:pass and fixture:fail diagnostics, got: %+v", resSwap.Diagnostics)
 	}
 }
+
+func TestVerifyPolicy_DynamicKeyBoundaries(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	// Add a custom resource schema with list, set, map, object, dynamic, and scalar attributes
+	// to test dynamic key boundary handling across all collection and scalar attribute types.
+	schemas["aws_security_group_rule_test"] = model.ResourceSchema{
+		ResourceType: "aws_security_group_rule_test",
+		Attributes: map[string]model.AttributeDef{
+			"cidr_blocks":  {Name: "cidr_blocks", Type: "list"},
+			"port_set":     {Name: "port_set", Type: "set"},
+			"tags":         {Name: "tags", Type: "map"},
+			"metadata":     {Name: "metadata", Type: "object"},
+			"dynamic_conf": {Name: "dynamic_conf", Type: "dynamic"},
+			"protocol":     {Name: "protocol", Type: "string"},
+		},
+		NestedBlocks: map[string]model.ResourceSchema{},
+	}
+
+	tests := []struct {
+		name            string
+		policy          string
+		wantValid       bool
+		wantInvalidPath string
+	}{
+		{
+			name: "dynamic variable key on after (F4a)",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some k
+	rc.change.after[k].apply_server_side_encryption_by_default
+	msg := {"rule_id": "DYN-001", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "dynamic variable key on nested block (F4b)",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some ssec in rc.change.after.server_side_encryption_configuration
+	some k
+	ssec[k].sse_algorithm == "AES256"
+	msg := {"rule_id": "DYN-002", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "root-level wildcard on after",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.change.after[_].apply_server_side_encryption_by_default
+	msg := {"rule_id": "DYN-003", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "root-level wildcard on after intermediate binding",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	after := rc.change.after
+	after[_].apply_server_side_encryption_by_default
+	msg := {"rule_id": "DYN-003B", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "non-string ref expression subscript on after",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	keys := {"target": "server_side_encryption_configuration"}
+	rc.change.after[keys.target].sse_algorithm == "AES256"
+	msg := {"rule_id": "DYN-004", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "invalid prefix before dynamic key on after",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some k
+	rc.change.after.bad_block[k].foo == "bar"
+	msg := {"rule_id": "DYN-005", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid:       false,
+			wantInvalidPath: "bad_block",
+		},
+		{
+			name: "invalid prefix before dynamic key on nested block",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some ssec in rc.change.after.server_side_encryption_configuration
+	some k
+	ssec.bad_nested[k].foo == "bar"
+	msg := {"rule_id": "DYN-006", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid:       false,
+			wantInvalidPath: "bad_nested",
+		},
+		{
+			name: "intermediate variable binding through dynamic key on after",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some k
+	sub := rc.change.after[k]
+	sub.sse_algorithm == "AES256"
+	msg := {"rule_id": "DYN-007", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "intermediate variable binding through invalid prefix and dynamic key",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some k
+	sub := rc.change.after.bad_block[k]
+	sub.sse_algorithm == "AES256"
+	msg := {"rule_id": "DYN-008", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid:       false,
+			wantInvalidPath: "bad_block",
+		},
+		{
+			name: "list and set attribute variable indexing",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_security_group_rule_test"
+	some i
+	rc.change.after.cidr_blocks[i] == "0.0.0.0/0"
+	rc.change.after.port_set[i] == 443
+	rc.change.after.tags[i] == "prod"
+	rc.change.after.metadata[i] == "v1"
+	rc.change.after.dynamic_conf[i] == "x"
+	msg := {"rule_id": "DYN-009", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "list attribute variable indexing on nested block attribute",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	some i
+	rc.change.after.network_rules[0].bypass[i] == "AzureServices"
+	msg := {"rule_id": "DYN-010", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid: true,
+		},
+		{
+			name: "scalar attribute with named child segment still fails",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.change.after.bucket.foo == "bar"
+	msg := {"rule_id": "DYN-011", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid:       false,
+			wantInvalidPath: "bucket",
+		},
+		{
+			name: "numeric and wildcard indices on nested blocks still catch typos",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	rc.change.after.server_side_encryption_configuration[0].rule[_].bad_attr == true
+	msg := {"rule_id": "DYN-012", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid:       false,
+			wantInvalidPath: "bad_attr",
+		},
+		{
+			name: "numeric index typo on nested block intermediate binding still fails",
+			policy: `package tfsim
+import rego.v1
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	ssec := rc.change.after.server_side_encryption_configuration[0]
+	ssec.rule[_].bad_nested_attr == true
+	msg := {"rule_id": "DYN-013", "severity": "HIGH", "message": "test", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}`,
+			wantValid:       false,
+			wantInvalidPath: "bad_nested_attr",
+		},
+	}
+
+	v := verifier.NewVerifier()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+				Path:    "dynamic_key_test.rego",
+				Content: []byte(tc.policy),
+			}, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents failed: %v", err)
+			}
+			if res.Valid != tc.wantValid {
+				t.Fatalf("expected Valid=%v, got Valid=%v (diagnostics: %+v)", tc.wantValid, res.Valid, res.Diagnostics)
+			}
+			if tc.wantInvalidPath != "" {
+				var found bool
+				for _, d := range res.Diagnostics {
+					if d.InvalidPath == tc.wantInvalidPath {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("expected diagnostic with InvalidPath=%q, got %+v", tc.wantInvalidPath, res.Diagnostics)
+				}
+			}
+		})
+	}
+}
