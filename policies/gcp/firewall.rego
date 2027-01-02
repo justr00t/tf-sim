@@ -36,3 +36,21 @@ has_firewall_logging(rc) if {
 	some cfg in rc.change.after.log_config
 	cfg.metadata == "INCLUDE_ALL_METADATA"
 }
+
+has_firewall_logging(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_firewall_logging(rc) if {
+	rc.change.after_unknown.log_config == true
+}
+
+has_firewall_logging(rc) if {
+	some cfg in rc.change.after_unknown.log_config
+	cfg == true
+}
+
+has_firewall_logging(rc) if {
+	some cfg in rc.change.after_unknown.log_config
+	cfg.metadata == true
+}

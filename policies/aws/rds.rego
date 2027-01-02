@@ -36,6 +36,14 @@ has_rds_storage_encrypted(rc) if {
 	rc.change.after.storage_encrypted == true
 }
 
+has_rds_storage_encrypted(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_rds_storage_encrypted(rc) if {
+	rc.change.after_unknown.storage_encrypted == true
+}
+
 # Rule 8: Disallow publicly accessible AWS RDS DB instances
 deny contains violation if {
 	some rc in input.resource_changes
@@ -61,6 +69,14 @@ is_rds_private(rc) if {
 	rc.change.after.publicly_accessible == false
 }
 
+is_rds_private(rc) if {
+	rc.change.after_unknown == true
+}
+
+is_rds_private(rc) if {
+	rc.change.after_unknown.publicly_accessible == true
+}
+
 # Rule 9: Require IAM database authentication on AWS RDS DB instances
 deny contains violation if {
 	some rc in input.resource_changes
@@ -84,4 +100,12 @@ deny contains violation if {
 
 has_rds_iam_auth(rc) if {
 	rc.change.after.iam_database_authentication_enabled == true
+}
+
+has_rds_iam_auth(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_rds_iam_auth(rc) if {
+	rc.change.after_unknown.iam_database_authentication_enabled == true
 }

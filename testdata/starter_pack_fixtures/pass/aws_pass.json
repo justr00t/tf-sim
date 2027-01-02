@@ -277,6 +277,171 @@
         "after": null,
         "after_unknown": {}
       }
+    },
+    {
+      "address": "aws_s3_bucket_public_access_block.computed_unknown",
+      "mode": "managed",
+      "type": "aws_s3_bucket_public_access_block",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "bucket": "computed-pab-bucket"
+        },
+        "after_unknown": {
+          "block_public_acls": true,
+          "block_public_policy": true,
+          "ignore_public_acls": true,
+          "restrict_public_buckets": true
+        }
+      }
+    },
+    {
+      "address": "aws_s3_bucket_server_side_encryption_configuration.computed_unknown_leaf",
+      "mode": "managed",
+      "type": "aws_s3_bucket_server_side_encryption_configuration",
+      "name": "computed_unknown_leaf",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "bucket": "computed-sse-leaf-bucket",
+          "rule": [
+            {
+              "apply_server_side_encryption_by_default": [
+                {}
+              ]
+            }
+          ]
+        },
+        "after_unknown": {
+          "rule": [
+            {
+              "apply_server_side_encryption_by_default": [
+                {
+                  "sse_algorithm": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "address": "aws_s3_bucket_server_side_encryption_configuration.computed_unknown_block",
+      "mode": "managed",
+      "type": "aws_s3_bucket_server_side_encryption_configuration",
+      "name": "computed_unknown_block",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "bucket": "computed-sse-block-bucket"
+        },
+        "after_unknown": {
+          "rule": true
+        }
+      }
+    },
+    {
+      "address": "aws_s3_bucket_versioning.computed_unknown",
+      "mode": "managed",
+      "type": "aws_s3_bucket_versioning",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "bucket": "computed-versioned-bucket",
+          "versioning_configuration": [
+            {}
+          ]
+        },
+        "after_unknown": {
+          "versioning_configuration": [
+            {
+              "status": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "address": "aws_db_instance.computed_unknown",
+      "mode": "managed",
+      "type": "aws_db_instance",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "identifier": "computed-prod-db"
+        },
+        "after_unknown": {
+          "storage_encrypted": true,
+          "publicly_accessible": true,
+          "iam_database_authentication_enabled": true
+        }
+      }
+    },
+    {
+      "address": "aws_ebs_volume.computed_unknown",
+      "mode": "managed",
+      "type": "aws_ebs_volume",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "availability_zone": "us-east-1a",
+          "size": 50
+        },
+        "after_unknown": {
+          "encrypted": true
+        }
+      }
+    },
+    {
+      "address": "aws_instance.computed_unknown",
+      "mode": "managed",
+      "type": "aws_instance",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "ami": "ami-0123456789abcdef0",
+          "instance_type": "t3.medium"
+        },
+        "after_unknown": {
+          "ebs_optimized": true
+        }
+      }
+    },
+    {
+      "address": "aws_kms_key.computed_unknown",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "computed_unknown",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "Computed KMS key"
+        },
+        "after_unknown": {
+          "enable_key_rotation": true
+        }
+      }
     }
   ],
   "configuration": {

@@ -37,6 +37,24 @@ has_compute_secure_boot(rc) if {
 	cfg.enable_secure_boot == true
 }
 
+has_compute_secure_boot(rc) if {
+	rc.change.after_unknown == true
+}
+
+has_compute_secure_boot(rc) if {
+	rc.change.after_unknown.shielded_instance_config == true
+}
+
+has_compute_secure_boot(rc) if {
+	some cfg in rc.change.after_unknown.shielded_instance_config
+	cfg == true
+}
+
+has_compute_secure_boot(rc) if {
+	some cfg in rc.change.after_unknown.shielded_instance_config
+	cfg.enable_secure_boot == true
+}
+
 # Rule 26: Disallow IP forwarding on Google Compute Engine instances
 deny contains violation if {
 	some rc in input.resource_changes
@@ -60,4 +78,12 @@ deny contains violation if {
 
 is_compute_ip_forward_disabled(rc) if {
 	rc.change.after.can_ip_forward == false
+}
+
+is_compute_ip_forward_disabled(rc) if {
+	rc.change.after_unknown == true
+}
+
+is_compute_ip_forward_disabled(rc) if {
+	rc.change.after_unknown.can_ip_forward == true
 }
