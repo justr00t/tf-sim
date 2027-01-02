@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/justr00t/tf-sim/internal/engine"
 	"github.com/justr00t/tf-sim/internal/model"
@@ -2924,31 +2925,31 @@ func validateExternalDataRefs(orderedModules []parsedModule, data map[string]any
 			if r == nil {
 				continue
 			}
-			paramNames := make(map[string]bool)
+			shadowed := make(map[string]bool)
 			if r.Head != nil {
 				for _, arg := range r.Head.Args {
 					if arg != nil {
-						if v, ok := arg.Value.(ast.Var); ok {
-							paramNames[string(v)] = true
+						if v, ok := arg.Value.(ast.Var); ok && !v.IsWildcard() {
+							shadowed[string(v)] = true
 						}
 					}
 				}
 			}
 
-			ast.WalkRefs(r, func(ref ast.Ref) bool {
+			validateRef := func(ref ast.Ref, scope map[string]bool) {
 				if len(ref) < 2 {
-					return false
+					return
 				}
 				root := getRootVar(ref)
 				if root == "" {
-					return false
+					return
 				}
 				rootRow := termLine(ref[0], 1)
 
 				var segments []segmentInfo
 				if root == "data" {
 					segments = extractLeadingStaticSegments(ref[1:], rootRow)
-				} else if !paramNames[root] {
+				} else if !scope[root] {
 					if prefix, ok := importAliases[root]; ok {
 						trailing := extractLeadingStaticSegments(ref[1:], rootRow)
 						segments = make([]segmentInfo, 0, len(prefix)+len(trailing))
@@ -2960,17 +2961,166 @@ func validateExternalDataRefs(orderedModules []parsedModule, data map[string]any
 				}
 
 				if len(segments) == 0 || isLoadedPkgPath(segments) {
-					return false
+					return
 				}
 				if d := validateDataSegments(pm.path, segments, data); d != nil {
 					diags = append(diags, *d)
 				}
-				return false
-			})
+			}
+
+			collectShadowedDataAliases(r.Body, shadowed)
+			walkDataRefsInBody(r.Body, shadowed, validateRef)
+			if r.Head != nil {
+				walkDataRefsInTerm(r.Head.Key, shadowed, validateRef)
+				walkDataRefsInTerm(r.Head.Value, shadowed, validateRef)
+			}
 		}
 	}
 
 	return diags
+}
+
+func collectShadowedDataAliases(body ast.Body, shadowed map[string]bool) {
+	for _, expr := range body {
+		if expr == nil {
+			continue
+		}
+		switch t := expr.Terms.(type) {
+		case *ast.SomeDecl:
+			for _, sym := range t.Symbols {
+				if sym == nil || sym.Value == nil {
+					continue
+				}
+				switch sv := sym.Value.(type) {
+				case ast.Var:
+					if !sv.IsWildcard() {
+						shadowed[string(sv)] = true
+					}
+				case ast.Call:
+					if len(sv) >= 3 {
+						fn := sv[0].String()
+						if fn == "internal.member_2" {
+							if v, ok := sv[1].Value.(ast.Var); ok && !v.IsWildcard() {
+								shadowed[string(v)] = true
+							}
+						} else if fn == "internal.member_3" && len(sv) >= 4 {
+							if k, ok := sv[1].Value.(ast.Var); ok && !k.IsWildcard() {
+								shadowed[string(k)] = true
+							}
+							if v, ok := sv[2].Value.(ast.Var); ok && !v.IsWildcard() {
+								shadowed[string(v)] = true
+							}
+						}
+					}
+				}
+			}
+		case []*ast.Term:
+			if len(t) == 3 && expr.Operator().String() == "assign" && t[1] != nil {
+				if v, ok := t[1].Value.(ast.Var); ok && !v.IsWildcard() {
+					shadowed[string(v)] = true
+				}
+			}
+		}
+	}
+}
+
+func walkDataRefsInBody(body ast.Body, shadowed map[string]bool, visit func(ast.Ref, map[string]bool)) {
+	for _, expr := range body {
+		if expr == nil {
+			continue
+		}
+		switch t := expr.Terms.(type) {
+		case *ast.Term:
+			walkDataRefsInTerm(t, shadowed, visit)
+		case []*ast.Term:
+			for _, term := range t {
+				walkDataRefsInTerm(term, shadowed, visit)
+			}
+		case *ast.SomeDecl:
+			for _, sym := range t.Symbols {
+				walkDataRefsInTerm(sym, shadowed, visit)
+			}
+		case *ast.Every:
+			if t == nil {
+				continue
+			}
+			walkDataRefsInTerm(t.Domain, shadowed, visit)
+			child := maps.Clone(shadowed)
+			if t.Key != nil {
+				if kv, ok := t.Key.Value.(ast.Var); ok && !kv.IsWildcard() {
+					child[string(kv)] = true
+				}
+			}
+			if t.Value != nil {
+				if vv, ok := t.Value.Value.(ast.Var); ok && !vv.IsWildcard() {
+					child[string(vv)] = true
+				}
+			}
+			collectShadowedDataAliases(t.Body, child)
+			walkDataRefsInBody(t.Body, child, visit)
+		}
+		for _, w := range expr.With {
+			if w != nil {
+				walkDataRefsInTerm(w.Target, shadowed, visit)
+				walkDataRefsInTerm(w.Value, shadowed, visit)
+			}
+		}
+	}
+}
+
+func walkDataRefsInTerm(term *ast.Term, shadowed map[string]bool, visit func(ast.Ref, map[string]bool)) {
+	if term == nil || term.Value == nil {
+		return
+	}
+	switch val := term.Value.(type) {
+	case ast.Ref:
+		visit(val, shadowed)
+		for _, elem := range val {
+			walkDataRefsInTerm(elem, shadowed, visit)
+		}
+	case ast.Object:
+		val.Foreach(func(k, v *ast.Term) {
+			walkDataRefsInTerm(k, shadowed, visit)
+			walkDataRefsInTerm(v, shadowed, visit)
+		})
+	case *ast.Array:
+		for i := 0; i < val.Len(); i++ {
+			walkDataRefsInTerm(val.Elem(i), shadowed, visit)
+		}
+	case ast.Set:
+		for _, elem := range val.Slice() {
+			walkDataRefsInTerm(elem, shadowed, visit)
+		}
+	case ast.Call:
+		for _, elem := range val {
+			walkDataRefsInTerm(elem, shadowed, visit)
+		}
+	case *ast.ArrayComprehension:
+		child := maps.Clone(shadowed)
+		collectShadowedDataAliases(val.Body, child)
+		walkDataRefsInBody(val.Body, child, visit)
+		walkDataRefsInTerm(val.Term, child, visit)
+	case *ast.SetComprehension:
+		child := maps.Clone(shadowed)
+		collectShadowedDataAliases(val.Body, child)
+		walkDataRefsInBody(val.Body, child, visit)
+		walkDataRefsInTerm(val.Term, child, visit)
+	case *ast.ObjectComprehension:
+		child := maps.Clone(shadowed)
+		collectShadowedDataAliases(val.Body, child)
+		walkDataRefsInBody(val.Body, child, visit)
+		walkDataRefsInTerm(val.Key, child, visit)
+		walkDataRefsInTerm(val.Value, child, visit)
+	case *ast.TemplateString:
+		for _, part := range val.Parts {
+			switch p := part.(type) {
+			case *ast.Expr:
+				walkDataRefsInBody(ast.Body{p}, shadowed, visit)
+			case *ast.Term:
+				walkDataRefsInTerm(p, shadowed, visit)
+			}
+		}
+	}
 }
 
 // extractLeadingStaticSegments extracts consecutive leading ast.String segments from ref terms,
@@ -3047,7 +3197,7 @@ func closestDataKey(target string, m map[string]any) string {
 	slices.Sort(keys)
 
 	targetLower := strings.ToLower(target)
-	targetLen := len([]rune(targetLower))
+	targetLen := utf8.RuneCountInString(targetLower)
 	maxDist := min(3, max(2, targetLen/3))
 	if targetLen <= 2 {
 		maxDist = 1
@@ -3057,8 +3207,8 @@ func closestDataKey(target string, m map[string]any) string {
 	bestDist := maxDist + 1
 	for _, k := range keys {
 		candLower := strings.ToLower(k)
-		candLen := len([]rune(candLower))
-		d := levenshteinDistance(targetLower, candLower)
+		candLen := utf8.RuneCountInString(candLower)
+		d := dataKeyEditDistance(targetLower, candLower)
 		if d < bestDist && d < max(targetLen, candLen) {
 			bestDist = d
 			bestKey = k
@@ -3067,7 +3217,9 @@ func closestDataKey(target string, m map[string]any) string {
 	return bestKey
 }
 
-func levenshteinDistance(a, b string) int {
+// dataKeyEditDistance computes rune-based Levenshtein distance for external data typo suggestions.
+// Named uniquely so this PR stays standalone without colliding with PR #84's suggest.go.
+func dataKeyEditDistance(a, b string) int {
 	ra := []rune(a)
 	rb := []rune(b)
 	if len(ra) == 0 {

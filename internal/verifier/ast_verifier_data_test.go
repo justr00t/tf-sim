@@ -479,3 +479,49 @@ deny contains msg if {
 		t.Fatalf("expected both data diagnostic and fixture:fail diagnostic, got %+v", res.Diagnostics)
 	}
 }
+
+func TestVerifier_WithData_LocalVarShadowsImportAlias(t *testing.T) {
+	t.Parallel()
+
+	policyContent := `package terraform.alias_shadow
+import rego.v1
+import data.org
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	org.enforce == true
+	matched := [x | some org in rc.change.after.orgs; x := org.custom_field]
+	every org in rc.change.after.items {
+		org.nested_key != ""
+	}
+	count(matched) > 0
+	msg := {"rule_id": "R1", "severity": "HIGH", "resource_address": rc.address, "message": "x"}
+}
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	org.typo_key == true
+	msg := {"rule_id": "R2", "severity": "HIGH", "resource_address": rc.address, "message": "x"}
+}
+`
+	v := verifier.NewVerifier(verifier.WithData(map[string]any{
+		"org": map[string]any{
+			"enforce": true,
+		},
+	}))
+	res, err := v.VerifyPoliciesContents(context.Background(), []model.PolicyContent{
+		{Path: "alias_shadow.rego", Content: []byte(policyContent)},
+	}, nil)
+	if err != nil {
+		t.Fatalf("VerifyPoliciesContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid=false for org.typo_key")
+	}
+	if len(res.Diagnostics) != 1 {
+		t.Fatalf("expected exactly 1 diagnostic (only org.typo_key), got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+	}
+	if res.Diagnostics[0].InvalidPath != "org.typo_key" {
+		t.Errorf("unexpected diagnostic: %+v", res.Diagnostics[0])
+	}
+}
