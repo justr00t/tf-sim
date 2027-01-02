@@ -30,17 +30,20 @@ type PlanSnapshot struct {
 // ResourceSchema represents the valid attributes and nested blocks for a single Terraform resource type.
 type ResourceSchema struct {
 	ResourceType string                    `json:"resource_type"`
+	NestingMode  string                    `json:"nesting_mode,omitempty"` // "single", "list", "set", "map", "group"
 	Attributes   map[string]AttributeDef   `json:"attributes"`
 	NestedBlocks map[string]ResourceSchema `json:"nested_blocks,omitempty"`
 }
 
 // AttributeDef describes an individual attribute within a resource or nested block.
 type AttributeDef struct {
-	Name     string `json:"name"`
-	Type     string `json:"type"` // "string", "bool", "number", "list", "map", "object"
-	Optional bool   `json:"optional"`
-	Required bool   `json:"required"`
-	Computed bool   `json:"computed"`
+	Name             string                  `json:"name"`
+	Type             string                  `json:"type"` // "string", "bool", "number", "list", "map", "object", "dynamic"
+	Optional         bool                    `json:"optional"`
+	Required         bool                    `json:"required"`
+	Computed         bool                    `json:"computed"`
+	ElementType      *AttributeDef           `json:"element_type,omitempty"`
+	ObjectAttributes map[string]AttributeDef `json:"object_attributes,omitempty"`
 }
 
 // ProviderSchemaMap maps a Terraform resource type (e.g. "aws_s3_bucket") to its schema definition.
