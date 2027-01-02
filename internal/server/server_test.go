@@ -4099,6 +4099,106 @@ func TestEmbeddedAppJS_SharedVerdictAndTelemetryRenderer(t *testing.T) {
 	}
 }
 
+func TestEmbeddedAppJS_SharedStageBAndCHTMLHelpers(t *testing.T) {
+	raw, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("reading embedded static/app.js: %v", err)
+	}
+	src := string(raw)
+
+	extractBlock := func(startMarker, endMarker string) string {
+		t.Helper()
+		startIdx := strings.Index(src, startMarker)
+		if startIdx == -1 {
+			t.Fatalf("start marker %q not found in embedded static/app.js", startMarker)
+		}
+		rest := src[startIdx:]
+		endIdx := strings.Index(rest, endMarker)
+		if endIdx == -1 {
+			t.Fatalf("end marker %q not found after %q in embedded static/app.js", endMarker, startMarker)
+		}
+		return rest[:endIdx]
+	}
+
+	codeLineHelper := extractBlock("function renderCodeLine(", "function renderLineErrorBadge(")
+	lineErrorBadgeHelper := extractBlock("function renderLineErrorBadge(", "function renderDiagnosticBanner(")
+	diagBannerHelper := extractBlock("function renderDiagnosticBanner(", "function renderInvalidSchemaAttrItem(")
+	invalidAttrHelper := extractBlock("function renderInvalidSchemaAttrItem(", "const announceTimers = {};")
+
+	patchBlock := extractBlock("function renderPatch(", "function invalidateSchemaCache(")
+	schemaExplorerBlock := extractBlock("function renderSchemaExplorer(", "async function ensureSchemasLoadedForStageB(")
+	policySourceBlock := extractBlock("function renderPolicySourceLines(", "function applyProviderFilter(")
+
+	for _, want := range []string{`class="code-line`, `class="code-ln"`, `class="code-src"`, `escapeHtml(`} {
+		if !strings.Contains(codeLineHelper, want) {
+			t.Errorf("expected renderCodeLine to contain %q", want)
+		}
+	}
+	for _, want := range []string{`class="line-error-badge"`, `aria-hidden="true"`, `[ERR]`, `class="sr-only"`, `escapeHtml(`} {
+		if !strings.Contains(lineErrorBadgeHelper, want) {
+			t.Errorf("expected renderLineErrorBadge to contain %q", want)
+		}
+	}
+	for _, want := range []string{`class="diagnostic-banner-heading"`, `class="diagnostic-list"`, `class="diagnostic-item"`, `class="diagnostic-jump-btn"`, `data-jump-line=`, `bindDiagnosticJumpHandlers(banner)`} {
+		if !strings.Contains(diagBannerHelper, want) {
+			t.Errorf("expected renderDiagnosticBanner to contain %q", want)
+		}
+	}
+	for _, want := range []string{`class="schema-attr-invalid"`, `invalid_path`, `escapeHtml(`} {
+		if !strings.Contains(invalidAttrHelper, want) {
+			t.Errorf("expected renderInvalidSchemaAttrItem to contain %q", want)
+		}
+	}
+
+	// renderSchemaExplorer must delegate .schema-attr-invalid items to renderInvalidSchemaAttrItem.
+	if !strings.Contains(schemaExplorerBlock, "renderInvalidSchemaAttrItem(d, 'unknown')") {
+		t.Error("expected renderSchemaExplorer matched loop to delegate to renderInvalidSchemaAttrItem(d, 'unknown')")
+	}
+	if !strings.Contains(schemaExplorerBlock, "renderInvalidSchemaAttrItem(d, rt)") {
+		t.Error("expected renderSchemaExplorer unmatched loop to delegate to renderInvalidSchemaAttrItem(d, rt)")
+	}
+	if strings.Contains(schemaExplorerBlock, "schema-attr-invalid") {
+		t.Error("expected renderSchemaExplorer not to inline .schema-attr-invalid markup")
+	}
+
+	// renderPolicySourceLines must delegate banner, line error badges, and code lines to the shared helpers.
+	if strings.Count(policySourceBlock, "renderDiagnosticBanner(") < 2 {
+		t.Error("expected renderPolicySourceLines to call renderDiagnosticBanner in both live and fallback branches")
+	}
+	if strings.Count(policySourceBlock, "renderLineErrorBadge(") < 2 {
+		t.Error("expected renderPolicySourceLines to call renderLineErrorBadge in both live and fallback branches")
+	}
+	if strings.Count(policySourceBlock, "renderCodeLine(") < 5 {
+		t.Error("expected renderPolicySourceLines to delegate all code-line branches to renderCodeLine")
+	}
+	for _, forbid := range []string{
+		"diagnostic-banner-heading",
+		"diagnostic-list",
+		"diagnostic-jump-btn",
+		"bindDiagnosticJumpHandlers(",
+		"line-error-badge",
+		`class="code-line`,
+	} {
+		if strings.Contains(policySourceBlock, forbid) {
+			t.Errorf("expected renderPolicySourceLines not to inline %q", forbid)
+		}
+	}
+
+	// renderPatch must delegate all .code-line rows to renderCodeLine while preserving diff SR cues.
+	if strings.Count(patchBlock, "renderCodeLine(") < 3 {
+		t.Error("expected renderPatch to call renderCodeLine across skipped, empty, and diff branches")
+	}
+	if !strings.Contains(patchBlock, `<span class="sr-only">Added: </span>`) {
+		t.Error("expected renderPatch to preserve Added screen-reader diff cue")
+	}
+	if !strings.Contains(patchBlock, `<span class="sr-only">Removed: </span>`) {
+		t.Error("expected renderPatch to preserve Removed screen-reader diff cue")
+	}
+	if strings.Contains(patchBlock, `class="code-line`) {
+		t.Error("expected renderPatch not to inline .code-line markup")
+	}
+}
+
 func TestServer_LocalHelpers_RoutesResponsesAndPathChecks(t *testing.T) {
 	t.Run("HandlePost_RejectsNonPostAcrossAllSixRoutes", func(t *testing.T) {
 		srv := newTestServer(t)
