@@ -369,8 +369,11 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 
 		op := expr.Operator().String()
 
-		// Case 1: Equality (rc.type == "resource_type" or "resource_type" == rc.type)
-		if (op == "equal" || op == "eq" || op == "=") && len(terms) == 3 {
+		// Case 1: Equality or inequality (rc.type == "resource_type", "resource_type" == rc.type,
+		// rc.type != "resource_type", or "resource_type" != rc.type)
+		isEq := op == "equal" || op == "eq" || op == "="
+		isNeq := op == "neq" || op == "!="
+		if (isEq || isNeq) && len(terms) == 3 {
 			varName, resType, locRow := extractTypeEquality(terms[1], terms[2])
 			if varName == "" {
 				varName, resType, locRow = extractTypeEquality(terms[2], terms[1])
@@ -384,7 +387,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 						Message:      formatUnknownResourceTypeMessage(resType, schemas),
 						Severity:     "ERROR",
 					})
-				} else {
+				} else if isEq && !expr.Negated {
 					addVarType(varName, resType)
 				}
 			}
@@ -422,7 +425,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 								Message:      formatUnknownResourceTypeMessage(resType, schemas),
 								Severity:     "ERROR",
 							})
-						} else {
+						} else if !expr.Negated {
 							addVarType(varName, resType)
 						}
 					}
