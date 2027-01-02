@@ -11,11 +11,13 @@ is_delete(rc) if {
 	rc.actions == ["delete"]
 }
 
-# Rule 27: Require automatic key rotation within 90 days (7776000s) on Cloud KMS crypto keys
+# Rule 27: Require automatic key rotation within 90 days (7776000s) on symmetric Cloud KMS crypto keys
 deny contains violation if {
 	some rc in input.resource_changes
 	rc.type == "google_kms_crypto_key"
 	not is_delete(rc)
+	is_symmetric_kms_key(rc)
+	not is_kms_rotation_unknown(rc)
 	not has_valid_kms_rotation(rc)
 	violation := {
 		"rule_id": "gcp-kms-rotation",
@@ -30,6 +32,34 @@ deny contains violation if {
 			"description": "Set rotation_period = \"7776000s\" (90 days) on the google_kms_crypto_key resource",
 		},
 	}
+}
+
+is_symmetric_kms_key(rc) if {
+	not has_purpose(rc)
+}
+
+is_symmetric_kms_key(rc) if {
+	rc.change.after.purpose == null
+}
+
+is_symmetric_kms_key(rc) if {
+	rc.change.after.purpose == "ENCRYPT_DECRYPT"
+}
+
+has_purpose(rc) if {
+	_ := rc.change.after.purpose
+}
+
+is_kms_rotation_unknown(rc) if {
+	rc.change.after_unknown == true
+}
+
+is_kms_rotation_unknown(rc) if {
+	rc.change.after_unknown.rotation_period == true
+}
+
+is_kms_rotation_unknown(rc) if {
+	rc.change.after_unknown.purpose == true
 }
 
 has_valid_kms_rotation(rc) if {

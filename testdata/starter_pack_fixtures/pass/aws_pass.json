@@ -140,6 +140,108 @@
       }
     },
     {
+      "address": "aws_kms_key.compliant_asymmetric_sign",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "compliant_asymmetric_sign",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "Asymmetric signing KMS key",
+          "key_usage": "SIGN_VERIFY",
+          "customer_master_key_spec": "RSA_2048"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.compliant_asymmetric_encrypt",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "compliant_asymmetric_encrypt",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "Asymmetric encryption KMS key",
+          "key_usage": "ENCRYPT_DECRYPT",
+          "customer_master_key_spec": "RSA_4096"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.compliant_mac",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "compliant_mac",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "HMAC KMS key",
+          "key_usage": "GENERATE_VERIFY_MAC",
+          "customer_master_key_spec": "HMAC_256"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.compliant_after_unknown_rotation",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "compliant_after_unknown_rotation",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "KMS key with computed rotation"
+        },
+        "after_unknown": {
+          "enable_key_rotation": true
+        }
+      }
+    },
+    {
+      "address": "aws_kms_key.compliant_after_unknown_usage",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "compliant_after_unknown_usage",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "KMS key with computed usage"
+        },
+        "after_unknown": {
+          "key_usage": true
+        }
+      }
+    },
+    {
+      "address": "aws_kms_key.compliant_after_unknown_spec",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "compliant_after_unknown_spec",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "KMS key with computed spec"
+        },
+        "after_unknown": {
+          "customer_master_key_spec": true
+        }
+      }
+    },
+    {
       "address": "aws_s3_bucket_public_access_block.deleted_noncompliant",
       "mode": "managed",
       "type": "aws_s3_bucket_public_access_block",

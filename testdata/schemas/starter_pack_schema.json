@@ -393,6 +393,10 @@
                 "type": "string",
                 "optional": true
               },
+              "customer_master_key_spec": {
+                "type": "string",
+                "optional": true
+              },
               "tags": {
                 "type": [
                   "map",

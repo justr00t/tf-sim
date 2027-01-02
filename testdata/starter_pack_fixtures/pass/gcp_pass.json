@@ -98,6 +98,93 @@
       }
     },
     {
+      "address": "google_kms_crypto_key.compliant_asymmetric_sign",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "compliant_asymmetric_sign",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-asymmetric-sign-key",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": "ASYMMETRIC_SIGN"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.compliant_asymmetric_decrypt",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "compliant_asymmetric_decrypt",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-asymmetric-decrypt-key",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": "ASYMMETRIC_DECRYPT"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.compliant_mac",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "compliant_mac",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-mac-key",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": "MAC"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.compliant_after_unknown_rotation",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "compliant_after_unknown_rotation",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-computed-rotation-key",
+          "key_ring": "projects/demo/locations/global/keyRings/main"
+        },
+        "after_unknown": {
+          "rotation_period": true
+        }
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.compliant_after_unknown_purpose",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "compliant_after_unknown_purpose",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-computed-purpose-key",
+          "key_ring": "projects/demo/locations/global/keyRings/main"
+        },
+        "after_unknown": {
+          "purpose": true
+        }
+      }
+    },
+    {
       "address": "google_compute_firewall.compliant",
       "mode": "managed",
       "type": "google_compute_firewall",

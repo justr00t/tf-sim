@@ -1063,3 +1063,407 @@ func TestCLI_RuleFilters_EvalBacktestRemediate(t *testing.T) {
 	})
 }
 
+func TestCLI_KMSRotation_SymmetricAllowlistAndRemediation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("AWS_SymmetricFlaggedAndPatched_NonSymmetricAndUnknownIgnored", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		planPath := filepath.Join(tmpDir, "aws_kms_plan.json")
+		tfDir := filepath.Join(tmpDir, "tf")
+		if err := os.MkdirAll(tfDir, 0o755); err != nil {
+			t.Fatalf("failed to create tf dir: %v", err)
+		}
+
+		planJSON := `{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [
+    {
+      "address": "aws_kms_key.sym_explicit",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "sym_explicit",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "Explicit symmetric key missing rotation",
+          "key_usage": "ENCRYPT_DECRYPT",
+          "customer_master_key_spec": "SYMMETRIC_DEFAULT"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.sym_null_attrs",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "sym_null_attrs",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "Null key_usage and spec key with rotation disabled",
+          "key_usage": null,
+          "customer_master_key_spec": null,
+          "enable_key_rotation": false
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.rsa_sign",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "rsa_sign",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "RSA signing key",
+          "key_usage": "SIGN_VERIFY",
+          "customer_master_key_spec": "RSA_2048"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.rsa_encrypt",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "rsa_encrypt",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "RSA asymmetric encryption key",
+          "key_usage": "ENCRYPT_DECRYPT",
+          "customer_master_key_spec": "RSA_4096"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.hmac_key",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "hmac_key",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "description": "HMAC key",
+          "key_usage": "GENERATE_VERIFY_MAC",
+          "customer_master_key_spec": "HMAC_256"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_kms_key.unknown_root",
+      "mode": "managed",
+      "type": "aws_kms_key",
+      "name": "unknown_root",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {},
+        "after_unknown": true
+      }
+    }
+  ]
+}`
+		if err := os.WriteFile(planPath, []byte(planJSON), 0o644); err != nil {
+			t.Fatalf("failed to write plan: %v", err)
+		}
+
+		tfHCL := `resource "aws_kms_key" "sym_explicit" {
+  description              = "Explicit symmetric key missing rotation"
+  key_usage                = "ENCRYPT_DECRYPT"
+  customer_master_key_spec = "SYMMETRIC_DEFAULT"
+}
+
+resource "aws_kms_key" "sym_null_attrs" {
+  description         = "Null key_usage and spec key with rotation disabled"
+  enable_key_rotation = false
+}
+
+resource "aws_kms_key" "rsa_sign" {
+  description              = "RSA signing key"
+  key_usage                = "SIGN_VERIFY"
+  customer_master_key_spec = "RSA_2048"
+}
+
+resource "aws_kms_key" "rsa_encrypt" {
+  description              = "RSA asymmetric encryption key"
+  key_usage                = "ENCRYPT_DECRYPT"
+  customer_master_key_spec = "RSA_4096"
+}
+
+resource "aws_kms_key" "hmac_key" {
+  description              = "HMAC key"
+  key_usage                = "GENERATE_VERIFY_MAC"
+  customer_master_key_spec = "HMAC_256"
+}
+`
+		if err := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(tfHCL), 0o644); err != nil {
+			t.Fatalf("failed to write main.tf: %v", err)
+		}
+
+		var evalOut, evalErr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--pack", "aws", "--plan", planPath, "--format", "json"}, &evalOut, &evalErr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s; stdout: %s", ExitViolation, code, evalErr.String(), evalOut.String())
+		}
+		var evalRes model.EvalResult
+		if err := json.Unmarshal(evalOut.Bytes(), &evalRes); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if len(evalRes.Violations) != 2 {
+			t.Fatalf("expected 2 symmetric violations, got %d: %+v", len(evalRes.Violations), evalRes.Violations)
+		}
+		wantAddrs := map[string]bool{
+			"aws_kms_key.sym_explicit":   false,
+			"aws_kms_key.sym_null_attrs": false,
+		}
+		for _, v := range evalRes.Violations {
+			if v.RuleID != "aws-kms-rotation" || v.Severity != model.SeverityMedium {
+				t.Errorf("unexpected violation metadata: %+v", v)
+			}
+			if _, ok := wantAddrs[v.ResourceAddress]; !ok {
+				t.Errorf("unexpected violating resource %q", v.ResourceAddress)
+			}
+			wantAddrs[v.ResourceAddress] = true
+		}
+		for addr, seen := range wantAddrs {
+			if !seen {
+				t.Errorf("expected violation on %q", addr)
+			}
+		}
+
+		var remOut, remErr bytes.Buffer
+		code = Execute(ctx, []string{"remediate", "--pack", "aws", "--plan", planPath, "--tf-dir", tfDir, "--format", "json"}, &remOut, &remErr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, remErr.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(remOut.Bytes(), &patches); err != nil {
+			t.Fatalf("failed to unmarshal patches: %v", err)
+		}
+		if len(patches) != 2 {
+			t.Fatalf("expected 2 remediation patches, got %d: %+v", len(patches), patches)
+		}
+		for _, p := range patches {
+			if _, ok := wantAddrs[p.ResourceAddress]; !ok {
+				t.Errorf("unexpected remediation patch for non-symmetric resource %q", p.ResourceAddress)
+			}
+		}
+	})
+
+	t.Run("GCP_SymmetricFlaggedAndPatched_NonSymmetricAndUnknownIgnored", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		planPath := filepath.Join(tmpDir, "gcp_kms_plan.json")
+		tfDir := filepath.Join(tmpDir, "tf")
+		if err := os.MkdirAll(tfDir, 0o755); err != nil {
+			t.Fatalf("failed to create tf dir: %v", err)
+		}
+
+		planJSON := `{
+  "format_version": "1.2",
+  "terraform_version": "1.9.0",
+  "resource_changes": [
+    {
+      "address": "google_kms_crypto_key.sym_explicit",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "sym_explicit",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "sym-explicit",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": "ENCRYPT_DECRYPT"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.sym_null_purpose",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "sym_null_purpose",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "sym-null",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": null,
+          "rotation_period": ""
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.asymmetric_sign",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "asymmetric_sign",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "asym-sign",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": "ASYMMETRIC_SIGN"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.asymmetric_decrypt",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "asymmetric_decrypt",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "asym-decrypt",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": "ASYMMETRIC_DECRYPT"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.mac_key",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "mac_key",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "mac-key",
+          "key_ring": "projects/demo/locations/global/keyRings/main",
+          "purpose": "MAC"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_kms_crypto_key.unknown_root",
+      "mode": "managed",
+      "type": "google_kms_crypto_key",
+      "name": "unknown_root",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {},
+        "after_unknown": true
+      }
+    }
+  ]
+}`
+		if err := os.WriteFile(planPath, []byte(planJSON), 0o644); err != nil {
+			t.Fatalf("failed to write plan: %v", err)
+		}
+
+		tfHCL := `resource "google_kms_crypto_key" "sym_explicit" {
+  name     = "sym-explicit"
+  key_ring = "projects/demo/locations/global/keyRings/main"
+  purpose  = "ENCRYPT_DECRYPT"
+}
+
+resource "google_kms_crypto_key" "sym_null_purpose" {
+  name            = "sym-null"
+  key_ring        = "projects/demo/locations/global/keyRings/main"
+  rotation_period = ""
+}
+
+resource "google_kms_crypto_key" "asymmetric_sign" {
+  name     = "asym-sign"
+  key_ring = "projects/demo/locations/global/keyRings/main"
+  purpose  = "ASYMMETRIC_SIGN"
+}
+
+resource "google_kms_crypto_key" "asymmetric_decrypt" {
+  name     = "asym-decrypt"
+  key_ring = "projects/demo/locations/global/keyRings/main"
+  purpose  = "ASYMMETRIC_DECRYPT"
+}
+
+resource "google_kms_crypto_key" "mac_key" {
+  name     = "mac-key"
+  key_ring = "projects/demo/locations/global/keyRings/main"
+  purpose  = "MAC"
+}
+`
+		if err := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(tfHCL), 0o644); err != nil {
+			t.Fatalf("failed to write main.tf: %v", err)
+		}
+
+		var evalOut, evalErr bytes.Buffer
+		code := Execute(ctx, []string{"eval", "--pack", "gcp", "--plan", planPath, "--format", "json"}, &evalOut, &evalErr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s; stdout: %s", ExitViolation, code, evalErr.String(), evalOut.String())
+		}
+		var evalRes model.EvalResult
+		if err := json.Unmarshal(evalOut.Bytes(), &evalRes); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		if len(evalRes.Violations) != 2 {
+			t.Fatalf("expected 2 symmetric violations, got %d: %+v", len(evalRes.Violations), evalRes.Violations)
+		}
+		wantAddrs := map[string]bool{
+			"google_kms_crypto_key.sym_explicit":     false,
+			"google_kms_crypto_key.sym_null_purpose": false,
+		}
+		for _, v := range evalRes.Violations {
+			if v.RuleID != "gcp-kms-rotation" || v.Severity != model.SeverityMedium {
+				t.Errorf("unexpected violation metadata: %+v", v)
+			}
+			if _, ok := wantAddrs[v.ResourceAddress]; !ok {
+				t.Errorf("unexpected violating resource %q", v.ResourceAddress)
+			}
+			wantAddrs[v.ResourceAddress] = true
+		}
+		for addr, seen := range wantAddrs {
+			if !seen {
+				t.Errorf("expected violation on %q", addr)
+			}
+		}
+
+		var remOut, remErr bytes.Buffer
+		code = Execute(ctx, []string{"remediate", "--pack", "gcp", "--plan", planPath, "--tf-dir", tfDir, "--format", "json"}, &remOut, &remErr)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (%d), got %d; stderr: %s", ExitOK, code, remErr.String())
+		}
+		var patches []model.RemediationPatch
+		if err := json.Unmarshal(remOut.Bytes(), &patches); err != nil {
+			t.Fatalf("failed to unmarshal patches: %v", err)
+		}
+		if len(patches) != 2 {
+			t.Fatalf("expected 2 remediation patches, got %d: %+v", len(patches), patches)
+		}
+		for _, p := range patches {
+			if _, ok := wantAddrs[p.ResourceAddress]; !ok {
+				t.Errorf("unexpected remediation patch for non-symmetric resource %q", p.ResourceAddress)
+			}
+		}
+	})
+}
