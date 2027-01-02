@@ -45,10 +45,47 @@ func NewVerifier(opts ...Option) *Verifier {
 var _ model.ASTVerifier = (*Verifier)(nil)
 var _ model.ContentASTVerifier = (*Verifier)(nil)
 
+const (
+	maxBindingPathDepth   = 16
+	maxBindingSetsPerRule = 64
+)
+
 type intermediateBinding struct {
 	resourceType string
 	path         []string
 	preState     bool
+}
+
+type varBinding struct {
+	resourceType string
+	isSubPath    bool
+	preState     bool
+	path         []string
+}
+
+type ruleKey struct {
+	pkg  string
+	name string
+}
+
+type partialSetConsumer struct {
+	rule    *ast.Rule
+	varName string
+}
+
+type consumedPartialSet struct {
+	key     ruleKey
+	varName string
+}
+
+type someInBinding struct {
+	varName string
+	target  *ast.Term
+}
+
+type worklistItem struct {
+	rule     *ast.Rule
+	bindings map[string]varBinding
 }
 
 type segmentInfo struct {
@@ -286,38 +323,190 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 		}
 	}
 
-	// Map each rule to sets of parameter bindings (paramName -> resourceType).
-	ruleBindings := make(map[*ast.Rule][]map[string]string)
-
-	// Step 1: Scan entrypoint and top-level rules for resource types and helper calls.
+	// Scan local resource types for every indexed rule once upfront so unknown-type
+	// diagnostics are emitted once and parameterized helpers can seed downstream propagation.
+	localRuleTypes := make(map[*ast.Rule][]map[string]varBinding, len(allRules))
 	for _, r := range allRules {
-		headName := r.Head.Name.String()
-		isEntrypoint := isPolicyEntrypoint(headName)
-		isParamless := len(r.Head.Args) == 0
-
-		if !isEntrypoint && !isParamless {
-			continue
-		}
-
-		localBindingSets, typeDiags := scanRuleResourceTypes(r, schemas, ruleFile[r])
+		localSets, typeDiags := scanRuleResourceTypes(r, schemas, ruleFile[r])
 		diagnostics = append(diagnostics, typeDiags...)
 
-		ruleBindings[r] = append(ruleBindings[r], localBindingSets...)
+		converted := make([]map[string]varBinding, 0, len(localSets))
+		for _, ls := range localSets {
+			bs := make(map[string]varBinding, len(ls))
+			for varName, rt := range ls {
+				bs[varName] = varBinding{
+					resourceType: rt,
+					isSubPath:    false,
+				}
+			}
+			converted = append(converted, bs)
+		}
+		localRuleTypes[r] = converted
+	}
 
-		// Check for helper rule calls in this rule for each binding set.
-		for _, lt := range localBindingSets {
-			propagateHelperCalls(r, lt, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+	// Pre-index partial-set consumers (e.g. `some rc in s3_buckets` or `some rc in h.s3_buckets`).
+	partialSetConsumers := make(map[ruleKey][]partialSetConsumer)
+	ruleConsumedSets := make(map[*ast.Rule][]consumedPartialSet)
+	for _, r := range allRules {
+		callerMod := ruleMod[r]
+		callerPkg := rulePkg[r]
+		for _, expr := range r.Body {
+			for _, sb := range extractSomeInTargets(expr) {
+				targetRules := resolveCalledRules(callerMod, callerPkg, sb.target, rulesByPkg)
+				seenKeys := make(map[ruleKey]bool)
+				for _, tr := range targetRules {
+					if tr.Head == nil || len(tr.Head.Args) > 0 || tr.Head.Key == nil || tr.Head.Value != nil {
+						continue
+					}
+					rk := ruleKey{pkg: rulePkg[tr], name: tr.Head.Name.String()}
+					if !seenKeys[rk] {
+						seenKeys[rk] = true
+						partialSetConsumers[rk] = append(partialSetConsumers[rk], partialSetConsumer{
+							rule:    r,
+							varName: sb.varName,
+						})
+						ruleConsumedSets[r] = append(ruleConsumedSets[r], consumedPartialSet{
+							key:     rk,
+							varName: sb.varName,
+						})
+					}
+				}
+			}
 		}
 	}
 
-	// Step 2: Validate each rule against provider schemas using its originating file path.
+	// Map each rule to deduplicated sets of rich variable bindings.
+	ruleBindings := make(map[*ast.Rule][]map[string]varBinding, len(allRules))
+	partialSetSummaries := make(map[ruleKey][]varBinding)
+	var worklist []worklistItem
+
+	enqueueRuleBindings := func(target *ast.Rule, incoming map[string]varBinding) {
+		if len(ruleBindings[target]) >= maxBindingSetsPerRule {
+			return
+		}
+		localSets := localRuleTypes[target]
+		if len(localSets) == 0 {
+			localSets = []map[string]varBinding{{}}
+		}
+
+		// Merge incoming bindings with each local resource type narrowing.
+		// Explicit local type checks take precedence over caller bindings for the same variable.
+		bases := make([]map[string]varBinding, 0, len(localSets))
+		for _, ls := range localSets {
+			merged := make(map[string]varBinding, len(incoming)+len(ls))
+			for k, v := range incoming {
+				if v.isSubPath && len(v.path) > maxBindingPathDepth {
+					continue
+				}
+				merged[k] = cloneVarBinding(v)
+			}
+			for k, v := range ls {
+				merged[k] = cloneVarBinding(v)
+			}
+			bases = append(bases, merged)
+		}
+
+		// Combine with any already-discovered partial-set summaries consumed by target.
+		for _, cs := range ruleConsumedSets[target] {
+			elems := partialSetSummaries[cs.key]
+			if len(elems) == 0 {
+				continue
+			}
+			capHint := min(len(bases)*len(elems), maxBindingSetsPerRule)
+			nextBases := make([]map[string]varBinding, 0, capHint)
+			for _, base := range bases {
+				if len(nextBases) >= maxBindingSetsPerRule {
+					break
+				}
+				if _, alreadyBound := base[cs.varName]; alreadyBound {
+					nextBases = append(nextBases, base)
+					continue
+				}
+				for _, elem := range elems {
+					if len(nextBases) >= maxBindingSetsPerRule {
+						break
+					}
+					if elem.isSubPath && len(elem.path) > maxBindingPathDepth {
+						continue
+					}
+					clone := cloneBindingMap(base)
+					clone[cs.varName] = cloneVarBinding(elem)
+					nextBases = append(nextBases, clone)
+				}
+			}
+			bases = nextBases
+		}
+
+		for _, bs := range bases {
+			if len(bs) == 0 {
+				continue
+			}
+			if len(ruleBindings[target]) >= maxBindingSetsPerRule {
+				return
+			}
+			if !hasBindingSet(ruleBindings[target], bs) {
+				ruleBindings[target] = append(ruleBindings[target], bs)
+				worklist = append(worklist, worklistItem{rule: target, bindings: bs})
+			}
+		}
+	}
+
+	// Step 1: Seed the worklist from every rule that discovers local resource types.
+	for _, r := range allRules {
+		for _, ls := range localRuleTypes[r] {
+			if len(ls) > 0 {
+				enqueueRuleBindings(r, ls)
+			}
+		}
+		if r.Else != nil && len(ruleBindings[r]) == 0 {
+			propagateElseHelperCalls(r, nil, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, enqueueRuleBindings)
+		}
+	}
+
+	// Step 2: Run bounded fixed-point propagation over helper calls and partial-set summaries.
+	maxWorklistIterations := max(256, len(allRules)*32)
+	for iter := 0; iter < len(worklist) && iter < maxWorklistIterations; iter++ {
+		item := worklist[iter]
+		r := item.rule
+
+		localVarTypes, varBindings := collectRuleLocalBindings(r, item.bindings)
+
+		// Record partial-set element summaries and notify consumer rules.
+		if r.Head != nil && len(r.Head.Args) == 0 && r.Head.Key != nil && r.Head.Value == nil && !isPolicyEntrypoint(r.Head.Name.String()) {
+			if elemBinding, ok := resolveTermBinding(r.Head.Key, localVarTypes, varBindings); ok {
+				if !elemBinding.isSubPath || len(elemBinding.path) <= maxBindingPathDepth {
+					rk := ruleKey{pkg: rulePkg[r], name: r.Head.Name.String()}
+					if !hasVarBinding(partialSetSummaries[rk], elemBinding) {
+						partialSetSummaries[rk] = append(partialSetSummaries[rk], cloneVarBinding(elemBinding))
+						for _, consumer := range partialSetConsumers[rk] {
+							existing := ruleBindings[consumer.rule]
+							if len(existing) == 0 {
+								enqueueRuleBindings(consumer.rule, map[string]varBinding{
+									consumer.varName: cloneVarBinding(elemBinding),
+								})
+								continue
+							}
+							snapshot := slices.Clone(existing)
+							for _, base := range snapshot {
+								clone := cloneBindingMap(base)
+								clone[consumer.varName] = cloneVarBinding(elemBinding)
+								enqueueRuleBindings(consumer.rule, clone)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Propagate bindings across helper calls in this rule and any chained r.Else branches.
+		propagateHelperCalls(r, item.bindings, localVarTypes, varBindings, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, enqueueRuleBindings)
+	}
+
+	// Step 3: Validate each rule against provider schemas using its originating file path.
 	for _, r := range allRules {
 		bindingSets := ruleBindings[r]
 		if len(bindingSets) == 0 {
-			// If not called by entrypoint, still scan its own local resource types.
-			localBindingSets, typeDiags := scanRuleResourceTypes(r, schemas, ruleFile[r])
-			diagnostics = append(diagnostics, typeDiags...)
-			bindingSets = localBindingSets
+			bindingSets = []map[string]varBinding{{}}
 		}
 
 		for _, vt := range bindingSets {
@@ -356,6 +545,7 @@ func modulePackageName(mod *ast.Module) string {
 func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyPath string) ([]map[string]string, []model.SchemaDiagnostic) {
 	varTypeList := make(map[string][]string)
 	var diags []model.SchemaDiagnostic
+	nonResourceVars := collectNonResourceVars(r.Body)
 
 	addVarType := func(varName, resType string) {
 		if slices.Contains(varTypeList[varName], resType) {
@@ -372,11 +562,14 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 
 		op := expr.Operator().String()
 
-		// Case 1: Equality (rc.type == "resource_type" or "resource_type" == rc.type)
-		if (op == "equal" || op == "eq" || op == "=") && len(terms) == 3 {
-			varName, resType, locRow := extractTypeEquality(terms[1], terms[2])
+		// Case 1: Equality or inequality (rc.type == "resource_type", "resource_type" == rc.type,
+		// rc.type != "resource_type", or "resource_type" != rc.type)
+		isEq := op == "equal" || op == "eq" || op == "="
+		isNeq := op == "neq" || op == "!="
+		if (isEq || isNeq) && len(terms) == 3 {
+			varName, resType, locRow := extractTypeEquality(terms[1], terms[2], nonResourceVars)
 			if varName == "" {
-				varName, resType, locRow = extractTypeEquality(terms[2], terms[1])
+				varName, resType, locRow = extractTypeEquality(terms[2], terms[1], nonResourceVars)
 			}
 			if varName != "" && resType != "" {
 				if _, ok := schemas[resType]; !ok {
@@ -384,10 +577,10 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 						PolicyFile:   policyPath,
 						Line:         locRow,
 						ResourceType: resType,
-						Message:      fmt.Sprintf("Unknown resource type %q in provider schema", resType),
+						Message:      formatUnknownResourceTypeMessage(resType, schemas),
 						Severity:     "ERROR",
 					})
-				} else {
+				} else if isEq && !expr.Negated {
 					addVarType(varName, resType)
 				}
 			}
@@ -395,7 +588,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 
 		// Case 2: rc.type in ["resource_type", ...] or rc.type in {"resource_type", ...} (internal.member_2)
 		if op == "internal.member_2" && len(terms) == 3 {
-			if ref, ok := terms[1].Value.(ast.Ref); ok && isTypeRef(ref) {
+			if ref, ok := terms[1].Value.(ast.Ref); ok && isTypeRef(ref, nonResourceVars) {
 				varName := getRootVar(ref)
 				row := 1
 				if terms[1].Location != nil {
@@ -422,10 +615,10 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 								PolicyFile:   policyPath,
 								Line:         elemRow,
 								ResourceType: resType,
-								Message:      fmt.Sprintf("Unknown resource type %q in provider schema", resType),
+								Message:      formatUnknownResourceTypeMessage(resType, schemas),
 								Severity:     "ERROR",
 							})
-						} else {
+						} else if !expr.Negated {
 							addVarType(varName, resType)
 						}
 					}
@@ -465,14 +658,214 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 	return bindingSets, diags
 }
 
+// collectNonResourceVars identifies variables in a rule body that are bound to non-resource-change
+// values (resource state paths, data refs, non-resource_changes fields, literals, or transitive aliases).
+func collectNonResourceVars(body ast.Body) map[string]bool {
+	nonResourceVars := make(map[string]bool)
+	resourceChangeVars := make(map[string]bool)
+
+	markNonResource := func(name string) bool {
+		if name == "" || nonResourceVars[name] {
+			return false
+		}
+		nonResourceVars[name] = true
+		return true
+	}
+
+	markResourceChange := func(name string) bool {
+		if name == "" || resourceChangeVars[name] {
+			return false
+		}
+		resourceChangeVars[name] = true
+		return true
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for _, expr := range body {
+			// 1. Ref-based bindings via extractBinding (some ... in <ref>, :=, =, ==).
+			if bindVar, sourceRef := extractBinding(expr); bindVar != "" && len(sourceRef) > 0 {
+				if isResourceChangesRef(sourceRef) {
+					if markResourceChange(bindVar) {
+						changed = true
+					}
+				} else if isNonResourceBindingRef(sourceRef, resourceChangeVars, nonResourceVars) {
+					if markNonResource(bindVar) {
+						changed = true
+					}
+				}
+			}
+
+			// 2. Non-ref bindings in some declarations (e.g. some x in arr, some k, v in obj).
+			if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
+				for _, sym := range someDecl.Symbols {
+					call, isCall := sym.Value.(ast.Call)
+					if !isCall || len(call) < 3 {
+						continue
+					}
+					fn := call[0].String()
+					switch fn {
+					case "internal.member_2":
+						if v, isVar := call[1].Value.(ast.Var); isVar {
+							if isNonResourceTerm(call[2], resourceChangeVars, nonResourceVars) {
+								if markNonResource(string(v)) {
+									changed = true
+								}
+							}
+						}
+					case "internal.member_3":
+						if len(call) >= 4 {
+							if k, isVar := call[1].Value.(ast.Var); isVar {
+								if markNonResource(string(k)) {
+									changed = true
+								}
+							}
+							if v, isVar := call[2].Value.(ast.Var); isVar {
+								if isNonResourceTerm(call[3], resourceChangeVars, nonResourceVars) {
+									if markNonResource(string(v)) {
+										changed = true
+									}
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+
+			// 3. Non-ref assignments / equalities (literals, var-to-var aliases, calls).
+			if expr == nil || expr.Negated {
+				continue
+			}
+			terms, isTerms := expr.Terms.([]*ast.Term)
+			if !isTerms || len(terms) != 3 {
+				continue
+			}
+			op := expr.Operator().String()
+			if op != "assign" && op != "equal" && op != "eq" && op != "=" {
+				continue
+			}
+
+			lhs, rhs := terms[1], terms[2]
+			if v, isVar := lhs.Value.(ast.Var); isVar {
+				if isNonResourceTerm(rhs, resourceChangeVars, nonResourceVars) {
+					if markNonResource(string(v)) {
+						changed = true
+					}
+				}
+			}
+			if op != "assign" {
+				if v, isVar := rhs.Value.(ast.Var); isVar {
+					if isNonResourceTerm(lhs, resourceChangeVars, nonResourceVars) {
+						if markNonResource(string(v)) {
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return nonResourceVars
+}
+
+func isResourceChangesRef(ref ast.Ref) bool {
+	if len(ref) != 2 && len(ref) != 3 {
+		return false
+	}
+	if getRootVar(ref) != "input" {
+		return false
+	}
+	seg1, ok := ref[1].Value.(ast.String)
+	if !ok || string(seg1) != "resource_changes" {
+		return false
+	}
+	if len(ref) == 3 {
+		if _, isStr := ref[2].Value.(ast.String); isStr {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonResourceBindingRef(ref ast.Ref, resourceChangeVars, nonResourceVars map[string]bool) bool {
+	if len(ref) == 0 {
+		return false
+	}
+	if findStateIndex(ref) != -1 {
+		return true
+	}
+	root := getRootVar(ref)
+	if root == "data" {
+		return true
+	}
+	if nonResourceVars[root] {
+		return true
+	}
+	if root == "input" {
+		return !isResourceChangesRef(ref)
+	}
+	if resourceChangeVars[root] && len(ref) >= 2 {
+		return true
+	}
+	if len(ref) >= 2 {
+		if seg1, ok := ref[1].Value.(ast.String); ok && string(seg1) == "change" {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonResourceTerm(term *ast.Term, resourceChangeVars, nonResourceVars map[string]bool) bool {
+	if term == nil || term.Value == nil {
+		return false
+	}
+	switch val := term.Value.(type) {
+	case ast.Object, *ast.Array, ast.Set, ast.String, ast.Number, ast.Boolean, ast.Null:
+		return true
+	case ast.Var:
+		return nonResourceVars[string(val)]
+	case ast.Ref:
+		return isNonResourceBindingRef(val, resourceChangeVars, nonResourceVars)
+	case ast.Call:
+		found := false
+		for _, arg := range val[1:] {
+			if arg == nil || found {
+				continue
+			}
+			ast.WalkTerms(arg, func(t *ast.Term) bool {
+				if found || t == nil || t.Value == nil {
+					return found
+				}
+				switch tv := t.Value.(type) {
+				case ast.Ref:
+					if isNonResourceBindingRef(tv, resourceChangeVars, nonResourceVars) {
+						found = true
+					}
+					return true
+				case ast.Var:
+					if nonResourceVars[string(tv)] {
+						found = true
+					}
+					return true
+				}
+				return false
+			})
+		}
+		return found
+	}
+	return false
+}
+
 // extractTypeEquality checks if a term is an rc.type ref and the other is a resource type string literal.
-func extractTypeEquality(termA, termB *ast.Term) (string, string, int) {
+func extractTypeEquality(termA, termB *ast.Term, nonResourceVars map[string]bool) (string, string, int) {
 	ref, isRef := termA.Value.(ast.Ref)
 	str, isStr := termB.Value.(ast.String)
 	if !isRef || !isStr {
 		return "", "", 0
 	}
-	if !isTypeRef(ref) {
+	if !isTypeRef(ref, nonResourceVars) {
 		return "", "", 0
 	}
 	varName := getRootVar(ref)
@@ -483,12 +876,32 @@ func extractTypeEquality(termA, termB *ast.Term) (string, string, int) {
 	return varName, string(str), row
 }
 
-func isTypeRef(ref ast.Ref) bool {
+func isTypeRef(ref ast.Ref, nonResourceVars map[string]bool) bool {
 	if len(ref) < 2 {
 		return false
 	}
-	last := ref[len(ref)-1]
-	if str, ok := last.Value.(ast.String); ok && string(str) == "type" {
+	last, ok := ref[len(ref)-1].Value.(ast.String)
+	if !ok || string(last) != "type" {
+		return false
+	}
+	if findStateIndex(ref) != -1 {
+		return false
+	}
+	root := getRootVar(ref)
+	if len(ref) == 2 {
+		if root == "" || root == "input" || root == "data" {
+			return false
+		}
+		return !nonResourceVars[root]
+	}
+	if len(ref) == 4 && root == "input" {
+		seg1, ok := ref[1].Value.(ast.String)
+		if !ok || string(seg1) != "resource_changes" {
+			return false
+		}
+		if _, isStr := ref[2].Value.(ast.String); isStr {
+			return false
+		}
 		return true
 	}
 	return false
@@ -505,46 +918,61 @@ func getRootVar(ref ast.Ref) string {
 }
 
 // propagateHelperCalls discovers calls to other rules in the policy (including across files/packages
-// and through r.Else chains) and propagates parameter resource types.
+// and through r.Else chains) and enqueues parameter bindings (whole-resource, pre-state, or state sub-path)
+// onto the propagation worklist.
 func propagateHelperCalls(
 	r *ast.Rule,
-	localTypes map[string]string,
+	incoming map[string]varBinding,
+	localVarTypes map[string]string,
+	varBindings map[string]intermediateBinding,
 	schemas model.ProviderSchemaMap,
 	ruleFile map[*ast.Rule]string,
 	ruleMod map[*ast.Rule]*ast.Module,
 	rulePkg map[*ast.Rule]string,
 	rulesByPkg map[string]map[string][]*ast.Rule,
-	ruleBindings map[*ast.Rule][]map[string]string,
+	enqueue func(target *ast.Rule, bindings map[string]varBinding),
 ) {
-	propagateHelperCallsInSingleRule(r, localTypes, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+	propagateHelperCallsInSingleRule(r, localVarTypes, varBindings, ruleMod, rulePkg, rulesByPkg, enqueue)
+	propagateElseHelperCalls(r, incoming, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, enqueue)
+}
 
+func propagateElseHelperCalls(
+	r *ast.Rule,
+	incoming map[string]varBinding,
+	schemas model.ProviderSchemaMap,
+	ruleFile map[*ast.Rule]string,
+	ruleMod map[*ast.Rule]*ast.Module,
+	rulePkg map[*ast.Rule]string,
+	rulesByPkg map[string]map[string][]*ast.Rule,
+	enqueue func(target *ast.Rule, bindings map[string]varBinding),
+) {
 	for elseRule := r.Else; elseRule != nil; elseRule = elseRule.Else {
 		elseBindingSets, _ := scanRuleResourceTypes(elseRule, schemas, ruleFile[elseRule])
 		for _, elseLocal := range elseBindingSets {
-			merged := make(map[string]string, len(localTypes)+len(elseLocal))
-			maps.Copy(merged, localTypes)
-			maps.Copy(merged, elseLocal)
-			propagateHelperCallsInSingleRule(elseRule, merged, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+			merged := cloneBindingMap(incoming)
+			for varName, rt := range elseLocal {
+				merged[varName] = varBinding{
+					resourceType: rt,
+					isSubPath:    false,
+				}
+			}
+			elseVarTypes, elseVarBindings := collectRuleLocalBindings(elseRule, merged)
+			propagateHelperCallsInSingleRule(elseRule, elseVarTypes, elseVarBindings, ruleMod, rulePkg, rulesByPkg, enqueue)
 		}
 	}
 }
 
 func propagateHelperCallsInSingleRule(
 	r *ast.Rule,
-	localTypes map[string]string,
-	schemas model.ProviderSchemaMap,
-	ruleFile map[*ast.Rule]string,
+	localVarTypes map[string]string,
+	varBindings map[string]intermediateBinding,
 	ruleMod map[*ast.Rule]*ast.Module,
 	rulePkg map[*ast.Rule]string,
 	rulesByPkg map[string]map[string][]*ast.Rule,
-	ruleBindings map[*ast.Rule][]map[string]string,
+	enqueue func(target *ast.Rule, bindings map[string]varBinding),
 ) {
 	callerMod := ruleMod[r]
 	callerPkg := rulePkg[r]
-
-	branchTypes := make(map[string]string, len(localTypes))
-	maps.Copy(branchTypes, localTypes)
-	propagateLocalVarAliases(r.Body, branchTypes)
 
 	var callSlices [][]*ast.Term
 	for _, expr := range r.Body {
@@ -571,28 +999,25 @@ func propagateHelperCallsInSingleRule(
 
 		// Map arguments to parameter positions.
 		for _, tr := range targetRules {
-			trBindings := make(map[string]string)
+			if tr.Head == nil || len(tr.Head.Args) == 0 {
+				continue
+			}
+			trBindings := make(map[string]varBinding)
 			for argIdx := 1; argIdx < len(terms); argIdx++ {
 				paramIdx := argIdx - 1
 				if paramIdx >= len(tr.Head.Args) {
 					break
 				}
-				paramName := tr.Head.Args[paramIdx].String()
-				if v, ok := tr.Head.Args[paramIdx].Value.(ast.Var); ok {
-					paramName = string(v)
+				paramVar, ok := tr.Head.Args[paramIdx].Value.(ast.Var)
+				if !ok {
+					continue
 				}
-				argVar := ""
-				if v, ok := terms[argIdx].Value.(ast.Var); ok {
-					argVar = string(v)
-				}
-				if resType, ok := branchTypes[argVar]; ok {
-					trBindings[paramName] = resType
+				if argBinding, resolved := resolveTermBinding(terms[argIdx], localVarTypes, varBindings); resolved {
+					trBindings[string(paramVar)] = argBinding
 				}
 			}
-			if len(trBindings) > 0 && !hasBindingSet(ruleBindings[tr], trBindings) {
-				ruleBindings[tr] = append(ruleBindings[tr], trBindings)
-				// Propagate recursively
-				propagateHelperCalls(tr, trBindings, schemas, ruleFile, ruleMod, rulePkg, rulesByPkg, ruleBindings)
+			if len(trBindings) > 0 {
+				enqueue(tr, trBindings)
 			}
 		}
 	}
@@ -743,14 +1168,55 @@ func extractTermCallSlices(term *ast.Term) [][]*ast.Term {
 	return result
 }
 
-func hasBindingSet(existingSets []map[string]string, candidate map[string]string) bool {
+func varBindingEqual(a, b varBinding) bool {
+	return a.resourceType == b.resourceType &&
+		a.isSubPath == b.isSubPath &&
+		a.preState == b.preState &&
+		slices.Equal(a.path, b.path)
+}
+
+func cloneVarBinding(b varBinding) varBinding {
+	if len(b.path) == 0 {
+		return varBinding{
+			resourceType: b.resourceType,
+			isSubPath:    b.isSubPath,
+			preState:     b.preState,
+		}
+	}
+	return varBinding{
+		resourceType: b.resourceType,
+		isSubPath:    b.isSubPath,
+		preState:     b.preState,
+		path:         slices.Clone(b.path),
+	}
+}
+
+func cloneBindingMap(src map[string]varBinding) map[string]varBinding {
+	dst := make(map[string]varBinding, len(src))
+	for k, v := range src {
+		dst[k] = cloneVarBinding(v)
+	}
+	return dst
+}
+
+func hasVarBinding(existing []varBinding, candidate varBinding) bool {
+	for _, b := range existing {
+		if varBindingEqual(b, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBindingSet(existingSets []map[string]varBinding, candidate map[string]varBinding) bool {
 	for _, existing := range existingSets {
 		if len(existing) != len(candidate) {
 			continue
 		}
 		match := true
 		for k, v := range candidate {
-			if existing[k] != v {
+			ev, ok := existing[k]
+			if !ok || !varBindingEqual(ev, v) {
 				match = false
 				break
 			}
@@ -762,31 +1228,28 @@ func hasBindingSet(existingSets []map[string]string, candidate map[string]string
 	return false
 }
 
-// validateRuleBody performs AST ref extraction, remediation.attribute_path extraction, and schema cross-referencing
-// across the rule body, rule head, and any chained r.Else branches.
-func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.ProviderSchemaMap, policyPath string) []model.SchemaDiagnostic {
-	diags := validateSingleRule(r, varTypes, schemas, policyPath)
-
-	for elseRule := r.Else; elseRule != nil; elseRule = elseRule.Else {
-		elseBindingSets, typeDiags := scanRuleResourceTypes(elseRule, schemas, policyPath)
-		diags = append(diags, typeDiags...)
-		for _, elseLocal := range elseBindingSets {
-			merged := make(map[string]string, len(varTypes)+len(elseLocal))
-			maps.Copy(merged, varTypes)
-			maps.Copy(merged, elseLocal)
-			diags = append(diags, validateSingleRule(elseRule, merged, schemas, policyPath)...)
-		}
-	}
-
-	return diags
-}
-
-func validateSingleRule(r *ast.Rule, varTypes map[string]string, schemas model.ProviderSchemaMap, policyPath string) []model.SchemaDiagnostic {
-	var diags []model.SchemaDiagnostic
+func collectRuleLocalBindings(r *ast.Rule, bindings map[string]varBinding) (map[string]string, map[string]intermediateBinding) {
+	localVarTypes := make(map[string]string, len(bindings)+1)
 	varBindings := make(map[string]intermediateBinding)
 
-	localVarTypes := make(map[string]string, len(varTypes)+1)
-	maps.Copy(localVarTypes, varTypes)
+	for name, b := range bindings {
+		if b.resourceType == "" {
+			continue
+		}
+		if b.preState {
+			varBindings[name] = intermediateBinding{
+				resourceType: b.resourceType,
+				preState:     true,
+			}
+		} else if b.isSubPath {
+			varBindings[name] = intermediateBinding{
+				resourceType: b.resourceType,
+				path:         slices.Clone(b.path),
+			}
+		} else {
+			localVarTypes[name] = b.resourceType
+		}
+	}
 
 	// In single-resource rules, if only one resource type is known, bind "input" as well.
 	if len(localVarTypes) == 1 {
@@ -800,49 +1263,449 @@ func validateSingleRule(r *ast.Rule, varTypes map[string]string, schemas model.P
 	// so declarative equalities (= / ==) work regardless of expression order.
 	propagateLocalVarAliases(r.Body, localVarTypes)
 
-	validateRefsInNode := func(node any) {
-		ast.WalkRefs(node, func(ref ast.Ref) bool {
-			resType, segments := resolveRefPath(ref, localVarTypes, varBindings)
-			if resType == "" || len(segments) == 0 {
-				return false
+	// Converge local variable aliases and intermediate variable bindings across the rule body.
+	for range len(r.Body) {
+		changed := false
+		for _, expr := range r.Body {
+			if v1, v2 := extractVarAlias(expr); v1 != "" && v2 != "" {
+				if applyVarAlias(v1, v2, localVarTypes, varBindings) {
+					changed = true
+				}
+				continue
 			}
-
-			if d := validatePathAgainstSchema(policyPath, resType, segments, schemas); d != nil {
-				diags = append(diags, *d)
+			bindVar, sourceRef := extractBinding(expr)
+			if bindVar == "" || len(sourceRef) == 0 {
+				continue
 			}
-			return false
-		})
-	}
-
-	for _, expr := range r.Body {
-		// 1. Discover variable aliases and intermediate variable bindings in this expression.
-		if v1, v2 := extractVarAlias(expr); v1 != "" && v2 != "" {
-			applyVarAlias(v1, v2, localVarTypes, varBindings)
-		} else if bindVar, sourceRef := extractBinding(expr); bindVar != "" && len(sourceRef) > 0 {
-			if binding, ok := resolveRefPrefix(sourceRef, localVarTypes, varBindings); ok {
-				varBindings[bindVar] = binding
+			next, ok := resolveRefPrefix(sourceRef, localVarTypes, varBindings)
+			if !ok || len(next.path) > maxBindingPathDepth {
+				continue
+			}
+			if prev, exists := varBindings[bindVar]; !exists || prev.resourceType != next.resourceType || prev.preState != next.preState || !slices.Equal(prev.path, next.path) {
+				varBindings[bindVar] = next
+				changed = true
 			}
 		}
-
-		// 2. Validate all refs in the expression.
-		validateRefsInNode(expr)
+		if !changed {
+			break
+		}
 	}
 
-	// 3. Validate all refs in rule head (key and value) using all discovered local bindings.
+	return localVarTypes, varBindings
+}
+
+func resolveTermBinding(
+	term *ast.Term,
+	localVarTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+) (varBinding, bool) {
+	if term == nil || term.Value == nil {
+		return varBinding{}, false
+	}
+	switch val := term.Value.(type) {
+	case ast.Var:
+		name := string(val)
+		if b, ok := varBindings[name]; ok && b.resourceType != "" {
+			return varBinding{
+				resourceType: b.resourceType,
+				isSubPath:    !b.preState,
+				preState:     b.preState,
+				path:         slices.Clone(b.path),
+			}, true
+		}
+		if rt, ok := localVarTypes[name]; ok && rt != "" {
+			return varBinding{
+				resourceType: rt,
+				isSubPath:    false,
+			}, true
+		}
+	case ast.Ref:
+		if len(val) == 1 {
+			if v, ok := val[0].Value.(ast.Var); ok {
+				return resolveTermBinding(ast.NewTerm(v), localVarTypes, varBindings)
+			}
+			return varBinding{}, false
+		}
+		if binding, ok := resolveRefPrefix(val, localVarTypes, varBindings); ok {
+			return varBinding{
+				resourceType: binding.resourceType,
+				isSubPath:    !binding.preState,
+				preState:     binding.preState,
+				path:         binding.path,
+			}, true
+		}
+	}
+	return varBinding{}, false
+}
+
+func extractSomeInTargets(expr *ast.Expr) []someInBinding {
+	if expr == nil || expr.Negated {
+		return nil
+	}
+	someDecl, isSome := expr.Terms.(*ast.SomeDecl)
+	if !isSome {
+		return nil
+	}
+	var results []someInBinding
+	for _, sym := range someDecl.Symbols {
+		if sym == nil || sym.Value == nil {
+			continue
+		}
+		call, isCall := sym.Value.(ast.Call)
+		if !isCall || len(call) < 3 {
+			continue
+		}
+		fn := call[0].String()
+		if fn == "internal.member_2" {
+			if v, isVar := call[1].Value.(ast.Var); isVar && call[2] != nil {
+				results = append(results, someInBinding{
+					varName: string(v),
+					target:  call[2],
+				})
+			}
+		} else if fn == "internal.member_3" && len(call) >= 4 {
+			if v, isVar := call[2].Value.(ast.Var); isVar && call[3] != nil {
+				results = append(results, someInBinding{
+					varName: string(v),
+					target:  call[3],
+				})
+			}
+		}
+	}
+	return results
+}
+
+// validateRuleBody performs AST ref extraction, remediation.attribute_path extraction, and schema cross-referencing
+// across the rule body, rule head, and any chained r.Else branches.
+func validateRuleBody(r *ast.Rule, bindings map[string]varBinding, schemas model.ProviderSchemaMap, policyPath string) []model.SchemaDiagnostic {
+	diags := validateSingleRule(r, bindings, schemas, policyPath)
+
+	for elseRule := r.Else; elseRule != nil; elseRule = elseRule.Else {
+		elseBindingSets, typeDiags := scanRuleResourceTypes(elseRule, schemas, policyPath)
+		diags = append(diags, typeDiags...)
+		for _, elseLocal := range elseBindingSets {
+			merged := cloneBindingMap(bindings)
+			for varName, rt := range elseLocal {
+				merged[varName] = varBinding{
+					resourceType: rt,
+					isSubPath:    false,
+				}
+			}
+			diags = append(diags, validateSingleRule(elseRule, merged, schemas, policyPath)...)
+		}
+	}
+
+	return diags
+}
+
+func validateSingleRule(r *ast.Rule, bindings map[string]varBinding, schemas model.ProviderSchemaMap, policyPath string) []model.SchemaDiagnostic {
+	var diags []model.SchemaDiagnostic
+	varBindings := make(map[string]intermediateBinding)
+	localVarTypes := make(map[string]string, len(bindings)+1)
+
+	for name, b := range bindings {
+		if b.resourceType == "" {
+			continue
+		}
+		if b.preState {
+			varBindings[name] = intermediateBinding{
+				resourceType: b.resourceType,
+				preState:     true,
+			}
+		} else if b.isSubPath {
+			varBindings[name] = intermediateBinding{
+				resourceType: b.resourceType,
+				path:         slices.Clone(b.path),
+			}
+		} else {
+			localVarTypes[name] = b.resourceType
+		}
+	}
+
+	// In single-resource rules, if only one resource type is known, bind "input" as well.
+	if len(localVarTypes) == 1 {
+		for _, rt := range localVarTypes {
+			localVarTypes["input"] = rt
+			break
+		}
+	}
+
+	validateBody(r.Body, localVarTypes, varBindings, schemas, policyPath, &diags, false)
+
 	if r.Head != nil {
-		if r.Head.Key != nil {
-			validateRefsInNode(r.Head.Key)
-		}
-		if r.Head.Value != nil {
-			validateRefsInNode(r.Head.Value)
-		}
+		validateTerm(r.Head.Key, localVarTypes, varBindings, schemas, policyPath, &diags)
+		validateTerm(r.Head.Value, localVarTypes, varBindings, schemas, policyPath, &diags)
 	}
 
-	// 4. Validate remediation.attribute_path arrays in rule head and body.
+	// Validate remediation.attribute_path arrays in rule head and body.
 	remDiags := validateRuleRemediationPaths(r, localVarTypes, schemas, policyPath)
 	diags = append(diags, remDiags...)
 
 	return diags
+}
+
+func cloneBindings(src map[string]intermediateBinding) map[string]intermediateBinding {
+	dst := make(map[string]intermediateBinding, len(src))
+	maps.Copy(dst, src)
+	return dst
+}
+
+// clearLocalShadowedBindings removes outer bindings shadowed by local `some` or `:=` declarations in body.
+// When clearVarTypes is true (child scopes like comprehensions and every blocks), shadowed names are also
+// removed from localVarTypes so an outer resource variable type cannot leak into an inner iteration variable.
+func clearLocalShadowedBindings(body ast.Body, localVarTypes map[string]string, varBindings map[string]intermediateBinding, clearVarTypes bool) {
+	clearVar := func(name string) {
+		delete(varBindings, name)
+		if clearVarTypes {
+			delete(localVarTypes, name)
+		}
+	}
+
+	for _, expr := range body {
+		if expr == nil {
+			continue
+		}
+		switch t := expr.Terms.(type) {
+		case *ast.SomeDecl:
+			for _, sym := range t.Symbols {
+				if sym == nil || sym.Value == nil {
+					continue
+				}
+				switch sv := sym.Value.(type) {
+				case ast.Var:
+					if !sv.IsWildcard() {
+						clearVar(string(sv))
+					}
+				case ast.Call:
+					if len(sv) >= 3 {
+						fn := sv[0].String()
+						if fn == "internal.member_2" {
+							if v, ok := sv[1].Value.(ast.Var); ok && !v.IsWildcard() {
+								clearVar(string(v))
+							}
+						} else if fn == "internal.member_3" && len(sv) >= 4 {
+							if k, ok := sv[1].Value.(ast.Var); ok && !k.IsWildcard() {
+								clearVar(string(k))
+							}
+							if v, ok := sv[2].Value.(ast.Var); ok && !v.IsWildcard() {
+								clearVar(string(v))
+							}
+						}
+					}
+				}
+			}
+		case []*ast.Term:
+			if len(t) == 3 && expr.Operator().String() == "assign" && t[1] != nil {
+				if v, ok := t[1].Value.(ast.Var); ok && !v.IsWildcard() {
+					clearVar(string(v))
+				}
+			}
+		}
+	}
+}
+
+func validateBody(
+	body ast.Body,
+	localVarTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+	schemas model.ProviderSchemaMap,
+	policyPath string,
+	diags *[]model.SchemaDiagnostic,
+	clearVarTypes bool,
+) {
+	if len(body) == 0 {
+		return
+	}
+
+	if clearVarTypes {
+		clearLocalShadowedBindings(body, localVarTypes, varBindings, clearVarTypes)
+	}
+
+	// Propagate variable-to-variable resource type aliases across the body first
+	// so declarative equalities (= / ==) work regardless of expression order.
+	propagateLocalVarAliases(body, localVarTypes)
+
+	// Collect variable aliases and intermediate variable bindings across the body until a fixed point
+	// so chained or out-of-order bindings resolve before validating expressions.
+	for range len(body) {
+		changed := false
+		for _, expr := range body {
+			if expr == nil {
+				continue
+			}
+			if v1, v2 := extractVarAlias(expr); v1 != "" && v2 != "" {
+				if applyVarAlias(v1, v2, localVarTypes, varBindings) {
+					changed = true
+				}
+				continue
+			}
+			bindVar, sourceRef := extractBinding(expr)
+			if bindVar == "" || len(sourceRef) == 0 || ast.Var(bindVar).IsWildcard() {
+				continue
+			}
+			if _, exists := varBindings[bindVar]; exists {
+				continue
+			}
+			if binding, ok := resolveRefPrefix(sourceRef, localVarTypes, varBindings); ok {
+				varBindings[bindVar] = binding
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	for _, expr := range body {
+		validateExpr(expr, localVarTypes, varBindings, schemas, policyPath, diags)
+	}
+}
+
+func validateExpr(
+	expr *ast.Expr,
+	localVarTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+	schemas model.ProviderSchemaMap,
+	policyPath string,
+	diags *[]model.SchemaDiagnostic,
+) {
+	if expr == nil {
+		return
+	}
+	switch t := expr.Terms.(type) {
+	case *ast.Term:
+		validateTerm(t, localVarTypes, varBindings, schemas, policyPath, diags)
+	case []*ast.Term:
+		for _, term := range t {
+			validateTerm(term, localVarTypes, varBindings, schemas, policyPath, diags)
+		}
+	case *ast.SomeDecl:
+		for _, sym := range t.Symbols {
+			validateTerm(sym, localVarTypes, varBindings, schemas, policyPath, diags)
+		}
+	case *ast.Every:
+		validateEvery(t, localVarTypes, varBindings, schemas, policyPath, diags)
+	}
+	for _, w := range expr.With {
+		if w != nil {
+			validateTerm(w.Target, localVarTypes, varBindings, schemas, policyPath, diags)
+			validateTerm(w.Value, localVarTypes, varBindings, schemas, policyPath, diags)
+		}
+	}
+}
+
+func validateEvery(
+	ev *ast.Every,
+	localVarTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+	schemas model.ProviderSchemaMap,
+	policyPath string,
+	diags *[]model.SchemaDiagnostic,
+) {
+	if ev == nil {
+		return
+	}
+
+	// Validate Domain in the parent scope so typos on the domain path report errors.
+	validateTerm(ev.Domain, localVarTypes, varBindings, schemas, policyPath, diags)
+
+	childVarTypes := maps.Clone(localVarTypes)
+	childBindings := cloneBindings(varBindings)
+
+	// Key variable is an index/key rather than a schema object; clear any shadowed outer binding/type.
+	if ev.Key != nil {
+		if kVar, ok := ev.Key.Value.(ast.Var); ok && !kVar.IsWildcard() {
+			delete(childBindings, string(kVar))
+			delete(childVarTypes, string(kVar))
+		}
+	}
+
+	// Bind non-wildcard Value variable to the resolved domain prefix, or clear any shadowed outer binding/type.
+	if ev.Value != nil {
+		if vVar, ok := ev.Value.Value.(ast.Var); ok && !vVar.IsWildcard() {
+			varName := string(vVar)
+			delete(childVarTypes, varName)
+			bound := false
+			if domainRef := termAsRef(ev.Domain); len(domainRef) > 0 {
+				if binding, ok := resolveRefPrefix(domainRef, localVarTypes, varBindings); ok {
+					childBindings[varName] = binding
+					bound = true
+				}
+			}
+			if !bound {
+				delete(childBindings, varName)
+			}
+		}
+	}
+
+	validateBody(ev.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
+}
+
+func validateTerm(
+	term *ast.Term,
+	localVarTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+	schemas model.ProviderSchemaMap,
+	policyPath string,
+	diags *[]model.SchemaDiagnostic,
+) {
+	if term == nil || term.Value == nil {
+		return
+	}
+	switch val := term.Value.(type) {
+	case ast.Ref:
+		resType, segments := resolveRefPath(val, localVarTypes, varBindings)
+		if resType != "" && len(segments) > 0 {
+			if d := validatePathAgainstSchema(policyPath, resType, segments, schemas); d != nil {
+				*diags = append(*diags, *d)
+			}
+		}
+		for _, elem := range val {
+			validateTerm(elem, localVarTypes, varBindings, schemas, policyPath, diags)
+		}
+	case ast.Object:
+		val.Foreach(func(k, v *ast.Term) {
+			validateTerm(k, localVarTypes, varBindings, schemas, policyPath, diags)
+			validateTerm(v, localVarTypes, varBindings, schemas, policyPath, diags)
+		})
+	case *ast.Array:
+		for i := 0; i < val.Len(); i++ {
+			validateTerm(val.Elem(i), localVarTypes, varBindings, schemas, policyPath, diags)
+		}
+	case ast.Set:
+		for _, elem := range val.Slice() {
+			validateTerm(elem, localVarTypes, varBindings, schemas, policyPath, diags)
+		}
+	case ast.Call:
+		for _, elem := range val {
+			validateTerm(elem, localVarTypes, varBindings, schemas, policyPath, diags)
+		}
+	case *ast.ArrayComprehension:
+		childVarTypes := maps.Clone(localVarTypes)
+		childBindings := cloneBindings(varBindings)
+		validateBody(val.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
+		validateTerm(val.Term, childVarTypes, childBindings, schemas, policyPath, diags)
+	case *ast.SetComprehension:
+		childVarTypes := maps.Clone(localVarTypes)
+		childBindings := cloneBindings(varBindings)
+		validateBody(val.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
+		validateTerm(val.Term, childVarTypes, childBindings, schemas, policyPath, diags)
+	case *ast.ObjectComprehension:
+		childVarTypes := maps.Clone(localVarTypes)
+		childBindings := cloneBindings(varBindings)
+		validateBody(val.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
+		validateTerm(val.Key, childVarTypes, childBindings, schemas, policyPath, diags)
+		validateTerm(val.Value, childVarTypes, childBindings, schemas, policyPath, diags)
+	case *ast.TemplateString:
+		for _, part := range val.Parts {
+			switch p := part.(type) {
+			case *ast.Expr:
+				validateExpr(p, localVarTypes, varBindings, schemas, policyPath, diags)
+			case *ast.Term:
+				validateTerm(p, localVarTypes, varBindings, schemas, policyPath, diags)
+			}
+		}
+	}
 }
 
 // validateRuleRemediationPaths extracts and validates remediation.attribute_path arrays across r.Head and r.Body.
@@ -1140,6 +2003,9 @@ func extractVarAlias(expr *ast.Expr) (string, string) {
 	if op != "assign" && op != "equal" && op != "eq" && op != "=" {
 		return "", ""
 	}
+	if terms[1] == nil || terms[2] == nil {
+		return "", ""
+	}
 	v1, ok1 := terms[1].Value.(ast.Var)
 	v2, ok2 := terms[2].Value.(ast.Var)
 	if ok1 && ok2 && !v1.IsWildcard() && !v2.IsWildcard() {
@@ -1169,12 +2035,20 @@ func applyVarAlias(v1, v2 string, localVarTypes map[string]string, varBindings m
 	if varBindings != nil {
 		if b, ok := varBindings[v2]; ok {
 			if _, exists := varBindings[v1]; !exists {
-				varBindings[v1] = b
+				varBindings[v1] = intermediateBinding{
+					resourceType: b.resourceType,
+					path:         slices.Clone(b.path),
+					preState:     b.preState,
+				}
 				changed = true
 			}
 		} else if b, ok := varBindings[v1]; ok {
 			if _, exists := varBindings[v2]; !exists {
-				varBindings[v2] = b
+				varBindings[v2] = intermediateBinding{
+					resourceType: b.resourceType,
+					path:         slices.Clone(b.path),
+					preState:     b.preState,
+				}
 				changed = true
 			}
 		}
@@ -1201,6 +2075,21 @@ func propagateLocalVarAliases(body ast.Body, localVarTypes map[string]string) {
 	}
 }
 
+func termAsRef(t *ast.Term) ast.Ref {
+	if t == nil || t.Value == nil {
+		return nil
+	}
+	switch v := t.Value.(type) {
+	case ast.Ref:
+		return v
+	case ast.Var:
+		if !v.IsWildcard() {
+			return ast.Ref{t}
+		}
+	}
+	return nil
+}
+
 // extractBinding discovers variable assignments from some ... in ... or := / =.
 func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	if expr == nil || expr.Negated {
@@ -1216,13 +2105,13 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 					fn := call[0].String()
 					if fn == "internal.member_2" {
 						if v, isVar := call[1].Value.(ast.Var); isVar && !v.IsWildcard() {
-							if ref, isRef := call[2].Value.(ast.Ref); isRef {
+							if ref := termAsRef(call[2]); len(ref) > 0 {
 								return string(v), ref
 							}
 						}
 					} else if fn == "internal.member_3" && len(call) >= 4 {
 						if v, isVar := call[2].Value.(ast.Var); isVar && !v.IsWildcard() {
-							if ref, isRef := call[3].Value.(ast.Ref); isRef {
+							if ref := termAsRef(call[3]); len(ref) > 0 {
 								return string(v), ref
 							}
 						}
@@ -1233,13 +2122,18 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	} else if terms, isTerms := expr.Terms.([]*ast.Term); isTerms && len(terms) == 3 {
 		op := expr.Operator().String()
 		if op == "assign" || op == "equal" || op == "eq" || op == "=" {
-			if v, isVar := terms[1].Value.(ast.Var); isVar && !v.IsWildcard() {
-				if ref, isRef := terms[2].Value.(ast.Ref); isRef {
-					return string(v), ref
+			if terms[1] != nil {
+				if v, isVar := terms[1].Value.(ast.Var); isVar && !v.IsWildcard() {
+					if ref := termAsRef(terms[2]); len(ref) > 0 {
+						return string(v), ref
+					}
 				}
-			} else if v, isVar := terms[2].Value.(ast.Var); isVar && !v.IsWildcard() {
-				if ref, isRef := terms[1].Value.(ast.Ref); isRef {
-					return string(v), ref
+			}
+			if terms[2] != nil {
+				if v, isVar := terms[2].Value.(ast.Var); isVar && !v.IsWildcard() {
+					if ref := termAsRef(terms[1]); len(ref) > 0 {
+						return string(v), ref
+					}
 				}
 			}
 		}
@@ -1427,7 +2321,7 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 				Line:         seg.row,
 				ResourceType: resourceType,
 				InvalidPath:  seg.name,
-				Message:      fmt.Sprintf("Attribute or block %q does not exist on resource %q — potential silent fail-open bug", seg.name, resourceType),
+				Message:      formatUnknownSchemaPathMessage(seg.name, resourceType, attributeKeys(curr.Attributes)),
 				Severity:     "ERROR",
 			}
 		}
@@ -1463,7 +2357,7 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 			Line:         seg.row,
 			ResourceType: resourceType,
 			InvalidPath:  seg.name,
-			Message:      fmt.Sprintf("Attribute or block %q does not exist on resource %q — potential silent fail-open bug", seg.name, resourceType),
+			Message:      formatUnknownSchemaPathMessage(seg.name, resourceType, attributeAndBlockKeys(curr)),
 			Severity:     "ERROR",
 		}
 	}
