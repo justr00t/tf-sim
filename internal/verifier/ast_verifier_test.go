@@ -2823,3 +2823,171 @@ deny contains violation if {
 		}
 	})
 }
+
+func TestVerifyPolicy_NegatedAndInequalityResourceTypeFilters(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	v := verifier.NewVerifier()
+
+	validCases := []struct {
+		name   string
+		filter string
+	}{
+		{
+			name:   "not_rc_type_eq",
+			filter: `not rc.type == "aws_s3_bucket"`,
+		},
+		{
+			name:   "not_literal_eq_rc_type",
+			filter: `not "aws_s3_bucket" == rc.type`,
+		},
+		{
+			name:   "not_rc_type_in_array",
+			filter: `not rc.type in ["aws_s3_bucket"]`,
+		},
+		{
+			name:   "not_rc_type_in_set",
+			filter: `not rc.type in {"aws_s3_bucket"}`,
+		},
+		{
+			name:   "rc_type_neq",
+			filter: `rc.type != "aws_s3_bucket"`,
+		},
+		{
+			name:   "literal_neq_rc_type",
+			filter: `"aws_s3_bucket" != rc.type`,
+		},
+		{
+			name:   "double_negation_neq",
+			filter: `not rc.type != "aws_s3_bucket"`,
+		},
+		{
+			name:   "rc_type_neq_empty_string",
+			filter: `rc.type != ""`,
+		},
+		{
+			name:   "positive_and_negated_filter",
+			filter: "rc.type == \"azurerm_storage_account\"\n\tnot rc.type == \"aws_s3_bucket\"",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy := model.PolicyContent{
+				Path: tc.name + ".rego",
+				Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	` + tc.filter + `
+	rc.change.after.https_traffic_only_enabled == false
+	violation := {
+		"rule_id": "NEG-VALID-001",
+		"severity": "HIGH",
+		"message": "negated filter should not bind excluded resource type",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+			}
+			res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents failed: %v", err)
+			}
+			if !res.Valid || len(res.Diagnostics) != 0 {
+				t.Errorf("expected Valid=true and 0 diagnostics for %s, got Valid=%v, diags=%+v", tc.name, res.Valid, res.Diagnostics)
+			}
+		})
+	}
+
+	unknownTypeCases := []struct {
+		name        string
+		filter      string
+		unknownType string
+	}{
+		{
+			name:        "not_rc_type_eq_typo",
+			filter:      `not rc.type == "aws_s3_buckett"`,
+			unknownType: "aws_s3_buckett",
+		},
+		{
+			name:        "not_literal_eq_rc_type_typo",
+			filter:      `not "aws_s3_buckett" == rc.type`,
+			unknownType: "aws_s3_buckett",
+		},
+		{
+			name:        "not_rc_type_in_array_typo",
+			filter:      `not rc.type in ["aws_s3_bucket", "aws_s3_buckett"]`,
+			unknownType: "aws_s3_buckett",
+		},
+		{
+			name:        "not_rc_type_in_set_typo",
+			filter:      `not rc.type in {"aws_s3_bucket", "aws_s3_buckett"}`,
+			unknownType: "aws_s3_buckett",
+		},
+		{
+			name:        "rc_type_neq_typo",
+			filter:      `rc.type != "aws_s3_buckett"`,
+			unknownType: "aws_s3_buckett",
+		},
+		{
+			name:        "literal_neq_rc_type_typo",
+			filter:      `"aws_s3_buckett" != rc.type`,
+			unknownType: "aws_s3_buckett",
+		},
+	}
+
+	for _, tc := range unknownTypeCases {
+		t.Run("unknown_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy := model.PolicyContent{
+				Path: tc.name + ".rego",
+				Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	` + tc.filter + `
+	rc.change.after.https_traffic_only_enabled == false
+	violation := {
+		"rule_id": "NEG-TYPO-001",
+		"severity": "HIGH",
+		"message": "negated filter typo should report unknown resource type",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+			}
+			res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents failed: %v", err)
+			}
+			if res.Valid {
+				t.Fatalf("expected Valid=false for %s, got true", tc.name)
+			}
+			if len(res.Diagnostics) != 1 {
+				t.Fatalf("expected exactly 1 diagnostic (Unknown resource type only, no false attribute error), got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+			}
+			diag := res.Diagnostics[0]
+			if diag.ResourceType != tc.unknownType || !strings.Contains(diag.Message, "Unknown resource type") || diag.Severity != "ERROR" {
+				t.Errorf("unexpected diagnostic for %s: %+v", tc.name, diag)
+			}
+		})
+	}
+}
