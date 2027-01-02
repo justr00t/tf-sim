@@ -11,66 +11,60 @@ import (
 // RuleFilter holds validated, pre-compiled include (--rule) and exclude (--skip-rule)
 // glob patterns for deterministic post-evaluation violation filtering.
 type RuleFilter struct {
-	includePatterns []string
-	excludePatterns []string
-	includeGlobs    []*glob.Pattern
-	excludeGlobs    []*glob.Pattern
+	includeGlobs []*glob.Pattern
+	excludeGlobs []*glob.Pattern
 }
 
 // NewRuleFilter validates and compiles include and exclude rule_id glob patterns.
 // Each entry in includePatterns or excludePatterns may contain comma-separated patterns.
 // Empty patterns, excessive pattern length/wildcards, or invalid glob syntax return an error.
 func NewRuleFilter(includePatterns, excludePatterns []string) (*RuleFilter, error) {
-	incStrs, incGlobs, err := compileRulePatterns("--rule", includePatterns)
+	incGlobs, err := compileRulePatterns("--rule", includePatterns)
 	if err != nil {
 		return nil, err
 	}
-	excStrs, excGlobs, err := compileRulePatterns("--skip-rule", excludePatterns)
+	excGlobs, err := compileRulePatterns("--skip-rule", excludePatterns)
 	if err != nil {
 		return nil, err
 	}
-	if len(incStrs)+len(excStrs) > maxExceptionRules {
-		return nil, fmt.Errorf("rule filter has %d patterns, exceeding maximum of %d", len(incStrs)+len(excStrs), maxExceptionRules)
+	if len(incGlobs)+len(excGlobs) > maxExceptionRules {
+		return nil, fmt.Errorf("rule filter has %d patterns, exceeding maximum of %d", len(incGlobs)+len(excGlobs), maxExceptionRules)
 	}
 
 	return &RuleFilter{
-		includePatterns: incStrs,
-		excludePatterns: excStrs,
-		includeGlobs:    incGlobs,
-		excludeGlobs:    excGlobs,
+		includeGlobs: incGlobs,
+		excludeGlobs: excGlobs,
 	}, nil
 }
 
-func compileRulePatterns(flagName string, rawEntries []string) ([]string, []*glob.Pattern, error) {
+func compileRulePatterns(flagName string, rawEntries []string) ([]*glob.Pattern, error) {
 	if len(rawEntries) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 
-	patterns := make([]string, 0, len(rawEntries))
 	compiled := make([]*glob.Pattern, 0, len(rawEntries))
 
 	for _, entry := range rawEntries {
 		for part := range strings.SplitSeq(entry, ",") {
 			pat := strings.TrimSpace(part)
 			if pat == "" {
-				return nil, nil, fmt.Errorf("%s pattern cannot be empty", flagName)
+				return nil, fmt.Errorf("%s pattern cannot be empty", flagName)
 			}
 			if len(pat) > maxPatternLength {
-				return nil, nil, fmt.Errorf("%s pattern %q exceeds maximum length of %d", flagName, pat, maxPatternLength)
+				return nil, fmt.Errorf("%s pattern %q exceeds maximum length of %d", flagName, pat, maxPatternLength)
 			}
 			if strings.Count(pat, "*") > maxWildcardsPerPattern {
-				return nil, nil, fmt.Errorf("%s pattern %q exceeds maximum wildcard count of %d", flagName, pat, maxWildcardsPerPattern)
+				return nil, fmt.Errorf("%s pattern %q exceeds maximum wildcard count of %d", flagName, pat, maxWildcardsPerPattern)
 			}
 			g, err := compileTerraformAddressGlob(pat)
 			if err != nil {
-				return nil, nil, fmt.Errorf("invalid %s pattern: %w", flagName, err)
+				return nil, fmt.Errorf("invalid %s pattern: %w", flagName, err)
 			}
-			patterns = append(patterns, pat)
 			compiled = append(compiled, g)
 		}
 	}
 
-	return patterns, compiled, nil
+	return compiled, nil
 }
 
 // IsEmpty reports whether the filter has no include or exclude patterns.
