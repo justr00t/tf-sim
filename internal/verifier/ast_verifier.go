@@ -726,12 +726,23 @@ func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.Pro
 		}
 	}
 
+	localTerms := extractLocalTermAssignments(r.Body)
+
+	validateObjectGet := func(call []*ast.Term) {
+		resType, segments, inState, _ := resolveObjectGetPath(call, localVarTypes, varBindings, localTerms, 0)
+		if !inState || resType == "" || len(segments) == 0 {
+			return
+		}
+		if d := validatePathAgainstSchema(policyPath, resType, segments, schemas); d != nil {
+			diags = append(diags, *d)
+		}
+	}
+
 	for _, expr := range r.Body {
 		// 1. Discover intermediate variable bindings in this expression.
-		bindVar, sourceRef := extractBinding(expr)
-		if bindVar != "" && len(sourceRef) > 0 {
-			resType, prefix := resolveRefPrefix(sourceRef, localVarTypes, varBindings)
-			if resType != "" {
+		bindVar, sourceTerm := extractBinding(expr, varBindings)
+		if bindVar != "" && sourceTerm != nil {
+			if resType, prefix, ok := resolveTermPrefix(sourceTerm, localVarTypes, varBindings, localTerms); ok {
 				varBindings[bindVar] = intermediateBinding{
 					resourceType: resType,
 					path:         prefix,
@@ -751,9 +762,16 @@ func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.Pro
 			}
 			return false
 		})
+
+		// 3. Validate all object.get calls in the expression.
+		walkObjectGetCalls(expr, validateObjectGet)
 	}
 
-	// 3. Validate remediation.attribute_path arrays in rule head and body.
+	if r.Head != nil {
+		walkObjectGetCalls(r.Head, validateObjectGet)
+	}
+
+	// 4. Validate remediation.attribute_path arrays in rule head and body.
 	remDiags := validateRuleRemediationPaths(r, localVarTypes, schemas, policyPath)
 	diags = append(diags, remDiags...)
 
@@ -1042,24 +1060,20 @@ func extractArraySegments(arr *ast.Array, localTerms map[string]*ast.Term, fallb
 	return segments
 }
 
-// extractBinding discovers variable assignments from some ... in ... or := / =.
-func extractBinding(expr *ast.Expr) (string, ast.Ref) {
+// extractBinding discovers variable assignments from some ... in ... or := / = / ==.
+func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) (string, *ast.Term) {
 	if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
 		for _, sym := range someDecl.Symbols {
 			if call, isCall := sym.Value.(ast.Call); isCall {
 				if len(call) >= 3 {
 					fn := call[0].String()
 					if fn == "internal.member_2" {
-						if v, isVar := call[1].Value.(ast.Var); isVar {
-							if ref, isRef := call[2].Value.(ast.Ref); isRef {
-								return string(v), ref
-							}
+						if v, isVar := call[1].Value.(ast.Var); isVar && isBindableSource(call[2]) {
+							return string(v), call[2]
 						}
 					} else if fn == "internal.member_3" && len(call) >= 4 {
-						if v, isVar := call[2].Value.(ast.Var); isVar {
-							if ref, isRef := call[3].Value.(ast.Ref); isRef {
-								return string(v), ref
-							}
+						if v, isVar := call[2].Value.(ast.Var); isVar && isBindableSource(call[3]) {
+							return string(v), call[3]
 						}
 					}
 				}
@@ -1067,19 +1081,266 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 		}
 	} else if terms, isTerms := expr.Terms.([]*ast.Term); isTerms && len(terms) == 3 {
 		op := expr.Operator().String()
-		if op == "assign" || op == "equal" || op == "eq" || op == "=" {
-			if v, isVar := terms[1].Value.(ast.Var); isVar {
-				if ref, isRef := terms[2].Value.(ast.Ref); isRef {
-					return string(v), ref
+		if op == "assign" {
+			if v, isVar := terms[1].Value.(ast.Var); isVar && isBindableSource(terms[2]) {
+				return string(v), terms[2]
+			}
+		} else if op == "equal" || op == "eq" || op == "=" {
+			v1, isVar1 := terms[1].Value.(ast.Var)
+			v2, isVar2 := terms[2].Value.(ast.Var)
+			switch {
+			case isVar1 && isVar2:
+				_, bound1 := varBindings[string(v1)]
+				_, bound2 := varBindings[string(v2)]
+				if bound2 && !bound1 {
+					return string(v1), terms[2]
 				}
-			} else if v, isVar := terms[2].Value.(ast.Var); isVar {
-				if ref, isRef := terms[1].Value.(ast.Ref); isRef {
-					return string(v), ref
+				if bound1 && !bound2 {
+					return string(v2), terms[1]
 				}
+			case isVar1 && isBindableSource(terms[2]):
+				return string(v1), terms[2]
+			case isVar2 && isBindableSource(terms[1]):
+				return string(v2), terms[1]
 			}
 		}
 	}
 	return "", nil
+}
+
+func isBindableSource(term *ast.Term) bool {
+	if term == nil || term.Value == nil {
+		return false
+	}
+	switch val := term.Value.(type) {
+	case ast.Ref, ast.Var:
+		return true
+	case ast.Call:
+		return isObjectGetCall([]*ast.Term(val))
+	default:
+		return false
+	}
+}
+
+func isObjectGetCall(terms []*ast.Term) bool {
+	return len(terms) >= 4 && terms[0] != nil && terms[0].String() == "object.get"
+}
+
+func walkObjectGetCalls(node any, fn func(call []*ast.Term)) {
+	vis := ast.NewGenericVisitor(func(x any) bool {
+		switch v := x.(type) {
+		case *ast.Expr:
+			if v != nil && v.IsCall() {
+				if terms, ok := v.Terms.([]*ast.Term); ok && isObjectGetCall(terms) {
+					fn(terms)
+				}
+			}
+		case ast.Call:
+			terms := []*ast.Term(v)
+			if isObjectGetCall(terms) {
+				fn(terms)
+			}
+		}
+		return false
+	})
+	vis.Walk(node)
+}
+
+func resolveTermPrefix(
+	term *ast.Term,
+	varTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+	localTerms map[string]*ast.Term,
+) (string, []string, bool) {
+	if term == nil || term.Value == nil {
+		return "", nil, false
+	}
+	switch val := term.Value.(type) {
+	case ast.Ref:
+		resType, prefix := resolveRefPrefix(val, varTypes, varBindings)
+		if resType == "" {
+			return "", nil, false
+		}
+		return resType, prefix, true
+	case ast.Var:
+		if binding, ok := varBindings[string(val)]; ok && binding.resourceType != "" {
+			prefix := make([]string, len(binding.path))
+			copy(prefix, binding.path)
+			return binding.resourceType, prefix, true
+		}
+		return "", nil, false
+	case ast.Call:
+		terms := []*ast.Term(val)
+		if !isObjectGetCall(terms) {
+			return "", nil, false
+		}
+		resType, segments, inState, complete := resolveObjectGetPath(terms, varTypes, varBindings, localTerms, 0)
+		if !inState || !complete || resType == "" {
+			return "", nil, false
+		}
+		prefix := make([]string, len(segments))
+		for i, seg := range segments {
+			prefix[i] = seg.name
+		}
+		return resType, prefix, true
+	default:
+		return "", nil, false
+	}
+}
+
+func resolveObjectGetPath(
+	terms []*ast.Term,
+	varTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+	localTerms map[string]*ast.Term,
+	depth int,
+) (string, []segmentInfo, bool, bool) {
+	if depth > 16 || !isObjectGetCall(terms) {
+		return "", nil, false, false
+	}
+
+	resType, baseSegs, inState, ok := resolveObjectGetBase(terms[1], varTypes, varBindings, localTerms, depth+1)
+	if !ok || resType == "" {
+		return "", nil, false, false
+	}
+
+	fallbackRow := termLine(terms[2], termLine(terms[0], 1))
+	keySegs, keyComplete := extractObjectGetKeySegments(terms[2], localTerms, fallbackRow)
+	if !keyComplete && len(keySegs) == 0 {
+		return "", nil, false, false
+	}
+
+	if inState {
+		combined := make([]segmentInfo, 0, len(baseSegs)+len(keySegs))
+		combined = append(combined, baseSegs...)
+		combined = append(combined, keySegs...)
+		return resType, combined, true, keyComplete
+	}
+
+	// Base is a pre-state resource reference (e.g. rc or rc.change); scan key segments for after/before/after_unknown.
+	for i, seg := range keySegs {
+		if isStateSegment(seg.name) {
+			afterSegs := make([]segmentInfo, len(keySegs[i+1:]))
+			copy(afterSegs, keySegs[i+1:])
+			return resType, afterSegs, true, keyComplete
+		}
+	}
+
+	return resType, nil, false, keyComplete
+}
+
+func resolveObjectGetBase(
+	baseTerm *ast.Term,
+	varTypes map[string]string,
+	varBindings map[string]intermediateBinding,
+	localTerms map[string]*ast.Term,
+	depth int,
+) (string, []segmentInfo, bool, bool) {
+	if depth > 16 || baseTerm == nil || baseTerm.Value == nil {
+		return "", nil, false, false
+	}
+
+	switch val := baseTerm.Value.(type) {
+	case ast.Var:
+		name := string(val)
+		if binding, ok := varBindings[name]; ok && binding.resourceType != "" {
+			row := termLine(baseTerm, 1)
+			segments := make([]segmentInfo, len(binding.path))
+			for i, p := range binding.path {
+				segments[i] = segmentInfo{name: p, row: row}
+			}
+			return binding.resourceType, segments, true, true
+		}
+		if resType, ok := varTypes[name]; ok && resType != "" {
+			return resType, nil, false, true
+		}
+		resolved := resolveTerm(baseTerm, localTerms)
+		if resolved != nil && resolved != baseTerm {
+			return resolveObjectGetBase(resolved, varTypes, varBindings, localTerms, depth+1)
+		}
+		return "", nil, false, false
+
+	case ast.Ref:
+		if len(val) == 0 {
+			return "", nil, false, false
+		}
+		if len(val) == 1 {
+			return resolveObjectGetBase(val[0], varTypes, varBindings, localTerms, depth+1)
+		}
+		if resType, segments := resolveRefPath(val, varTypes, varBindings); resType != "" {
+			return resType, segments, true, true
+		}
+		root := getRootVar(val)
+		resType, ok := varTypes[root]
+		if !ok && root == "input" {
+			resType = varTypes["input"]
+		}
+		if resType != "" && findStateIndex(val) == -1 {
+			return resType, nil, false, true
+		}
+		return "", nil, false, false
+
+	case ast.Call:
+		terms := []*ast.Term(val)
+		if !isObjectGetCall(terms) {
+			return "", nil, false, false
+		}
+		resType, segments, inState, complete := resolveObjectGetPath(terms, varTypes, varBindings, localTerms, depth+1)
+		if !complete || resType == "" {
+			return "", nil, false, false
+		}
+		return resType, segments, inState, true
+
+	default:
+		return "", nil, false, false
+	}
+}
+
+func extractObjectGetKeySegments(keyTerm *ast.Term, localTerms map[string]*ast.Term, fallbackRow int) ([]segmentInfo, bool) {
+	if keyTerm == nil {
+		return nil, false
+	}
+	row := termLine(keyTerm, fallbackRow)
+	resolved := resolveTerm(keyTerm, localTerms)
+	if resolved == nil || resolved.Value == nil {
+		return nil, false
+	}
+	row = termLine(resolved, row)
+
+	switch val := resolved.Value.(type) {
+	case ast.String:
+		return []segmentInfo{{name: string(val), row: row}}, true
+	case ast.Number:
+		// Numeric index preserves the base binding without adding a schema segment.
+		return nil, true
+	case *ast.Array:
+		segments := make([]segmentInfo, 0, val.Len())
+		for i := 0; i < val.Len(); i++ {
+			rawElem := val.Elem(i)
+			elemRow := termLine(rawElem, row)
+			resolvedElem := resolveTerm(rawElem, localTerms)
+			if resolvedElem == nil || resolvedElem.Value == nil {
+				return segments, false
+			}
+			elemRow = termLine(resolvedElem, elemRow)
+			switch elemVal := resolvedElem.Value.(type) {
+			case ast.String:
+				segments = append(segments, segmentInfo{name: string(elemVal), row: elemRow})
+			case ast.Number:
+				// Skip numeric array indices.
+				continue
+			default:
+				return segments, false
+			}
+		}
+		return segments, true
+	default:
+		return nil, false
+	}
+}
+
+func isStateSegment(seg string) bool {
+	return seg == "after" || seg == "before" || seg == "after_unknown"
 }
 
 // resolveRefPrefix extracts the schema prefix path for an intermediate binding source (after, before, or after_unknown).
