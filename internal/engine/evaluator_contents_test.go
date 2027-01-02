@@ -325,6 +325,8 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 			{"gcp-compute-ip-fwd", "google_compute_instance", true, []string{"can_ip_forward"}, false},
 			{"gcp-kms-rotation", "google_kms_crypto_key", true, []string{"rotation_period"}, "7776000s"},
 			{"gcp-firewall-log", "google_compute_firewall", true, []string{"log_config", "metadata"}, "INCLUDE_ALL_METADATA"},
+			{"gcp-firewall-ssh", "google_compute_firewall", false, nil, nil},
+			{"gcp-firewall-rdp", "google_compute_firewall", false, nil, nil},
 		},
 	}
 
@@ -397,6 +399,273 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 	}
 
 	// 3. Verify replace actions (["delete", "create"] and ["create", "delete"]) and update actions DO trigger violations.
+	t.Run("GCPFirewall_SSHAndRDP_EdgeCases", func(t *testing.T) {
+		t.Parallel()
+		gcpPolicies, err := policy.LoadPolicies(nil, []string{"gcp"})
+		if err != nil {
+			t.Fatalf("LoadPolicies(gcp) failed: %v", err)
+		}
+
+		logged := []any{map[string]any{"metadata": "INCLUDE_ALL_METADATA"}}
+
+		cases := []struct {
+			name         string
+			actions      []string
+			after        map[string]any
+			afterUnknown map[string]any
+			wantRules    []string
+		}{
+			{
+				name:    "ExactSSHPort_IPv4",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "ssh-only",
+					"network":       "default",
+					"direction":     "INGRESS",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"22"}}},
+					"log_config":    logged,
+				},
+				wantRules: []string{"gcp-firewall-ssh"},
+			},
+			{
+				name:    "ExactRDPPort_IPv6",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "rdp-only",
+					"network":       "default",
+					"source_ranges": []any{"::/0"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"3389"}}},
+					"log_config":    logged,
+				},
+				wantRules: []string{"gcp-firewall-rdp"},
+			},
+			{
+				name:    "PortRangeIncludesSSH",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "ssh-range",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"20-25"}}},
+					"log_config":    logged,
+				},
+				wantRules: []string{"gcp-firewall-ssh"},
+			},
+			{
+				name:    "PortRangeIncludesRDP",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "rdp-range",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"3380-3395"}}},
+					"log_config":    logged,
+				},
+				wantRules: []string{"gcp-firewall-rdp"},
+			},
+			{
+				name:    "ProtocolAllTriggersBoth",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "all-proto",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "all"}},
+					"log_config":    logged,
+				},
+				wantRules: []string{"gcp-firewall-rdp", "gcp-firewall-ssh"},
+			},
+			{
+				name:    "TCPEmptyPortsTriggersBoth",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "tcp-empty-ports",
+					"network":       "default",
+					"source_ranges": []any{"::/0"},
+					"allow":         []any{map[string]any{"protocol": "TCP", "ports": []any{}}},
+					"log_config":    logged,
+				},
+				wantRules: []string{"gcp-firewall-rdp", "gcp-firewall-ssh"},
+			},
+			{
+				name:    "RestrictedIAPCIDRPasses",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "iap-only",
+					"network":       "default",
+					"source_ranges": []any{"35.235.240.0/20"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"22", "3389"}}},
+					"log_config":    logged,
+				},
+				wantRules: nil,
+			},
+			{
+				name:    "DisabledFirewallPasses",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "disabled-fw",
+					"network":       "default",
+					"disabled":      true,
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "all"}},
+					"log_config":    logged,
+				},
+				wantRules: nil,
+			},
+			{
+				name:    "EgressFirewallPasses",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "egress-fw",
+					"network":       "default",
+					"direction":     "EGRESS",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "all"}},
+					"log_config":    logged,
+				},
+				wantRules: nil,
+			},
+			{
+				name:    "DeleteOnlyPasses",
+				actions: []string{"delete"},
+				after: map[string]any{
+					"name":          "deleted-fw",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"22", "3389"}}},
+					"log_config":    logged,
+				},
+				wantRules: nil,
+			},
+			{
+				name:    "UDPAndNonAdminPortsPass",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "udp-and-web",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow": []any{
+						map[string]any{"protocol": "udp", "ports": []any{"22", "3389"}},
+						map[string]any{"protocol": "tcp", "ports": []any{"80", "443", "8000-8080"}},
+					},
+					"log_config": logged,
+				},
+				wantRules: nil,
+			},
+			{
+				name:    "AfterUnknownSourceRangesPasses",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":       "unknown-src",
+					"network":    "default",
+					"allow":      []any{map[string]any{"protocol": "tcp", "ports": []any{"22", "3389"}}},
+					"log_config": logged,
+				},
+				afterUnknown: map[string]any{"source_ranges": true},
+				wantRules:    nil,
+			},
+			{
+				name:    "AfterUnknownAllowPasses",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "unknown-allow",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"log_config":    logged,
+				},
+				afterUnknown: map[string]any{"allow": true},
+				wantRules:    nil,
+			},
+			{
+				name:    "AfterUnknownDirectionPasses",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "unknown-dir",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"22"}}},
+					"log_config":    logged,
+				},
+				afterUnknown: map[string]any{"direction": true},
+				wantRules:    nil,
+			},
+			{
+				name:    "AfterUnknownDisabledPasses",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "unknown-disabled",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow":         []any{map[string]any{"protocol": "tcp", "ports": []any{"3389"}}},
+					"log_config":    logged,
+				},
+				afterUnknown: map[string]any{"disabled": true},
+				wantRules:    nil,
+			},
+			{
+				name:    "AfterUnknownAllowEntryPortsStillFlagsKnownBlock",
+				actions: []string{"create"},
+				after: map[string]any{
+					"name":          "mixed-unknown-allow",
+					"network":       "default",
+					"source_ranges": []any{"0.0.0.0/0"},
+					"allow": []any{
+						map[string]any{"protocol": "tcp", "ports": nil},
+						map[string]any{"protocol": "tcp", "ports": []any{"22"}},
+					},
+					"log_config": logged,
+				},
+				afterUnknown: map[string]any{
+					"allow": []any{
+						map[string]any{"ports": true},
+						map[string]any{},
+					},
+				},
+				wantRules: []string{"gcp-firewall-ssh"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				snap := &model.PlanSnapshot{
+					SnapshotID: "snap-" + tc.name,
+					RepoName:   "gcp-fw-test",
+					ResourceChanges: []model.ResourceChange{
+						{
+							Address:      "google_compute_firewall.test",
+							Type:         "google_compute_firewall",
+							Name:         "test",
+							ProviderName: "registry.terraform.io/hashicorp/google",
+							Actions:      tc.actions,
+							After:        tc.after,
+							AfterUnknown: tc.afterUnknown,
+						},
+					},
+				}
+				res, err := eval.EvaluatePlanContents(ctx, gcpPolicies, snap)
+				if err != nil {
+					t.Fatalf("EvaluatePlanContents(%s) failed: %v", tc.name, err)
+				}
+				var got []string
+				for _, v := range res.Violations {
+					if v.Remediation != nil {
+						t.Errorf("advisory rule %q unexpectedly included remediation: %+v", v.RuleID, v.Remediation)
+					}
+					if v.Severity != "HIGH" {
+						t.Errorf("rule %q severity = %q, want HIGH", v.RuleID, v.Severity)
+					}
+					got = append(got, v.RuleID)
+				}
+				if !reflect.DeepEqual(got, tc.wantRules) {
+					t.Errorf("%s: got violations %v, want %v", tc.name, got, tc.wantRules)
+				}
+			})
+		}
+	})
+
+	// 4. Verify replace actions (["delete", "create"] and ["create", "delete"]) and update actions DO trigger violations.
 	t.Run("ReplaceAndUpdateActionsStillTriggerStarterPack", func(t *testing.T) {
 		t.Parallel()
 		replaceSnap := &model.PlanSnapshot{

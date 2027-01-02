@@ -1,5 +1,5 @@
 # Starter Policy Pack - GCP Non-Compliant Infrastructure Fixture
-# Covers all 6 patchable GCP rules + 2 non-patchable Cloud SQL rules
+# Covers all 6 patchable GCP rules + 4 advisory rules (2 Cloud SQL + 2 Firewall SSH/RDP)
 
 resource "google_storage_bucket" "explicit_bad" {
   name                        = "bad-gcs-bucket"
@@ -71,8 +71,16 @@ resource "google_kms_crypto_key" "missing_attrs" {
 }
 
 resource "google_compute_firewall" "explicit_bad" {
-  name    = "bad-firewall"
-  network = "default"
+  name          = "bad-firewall"
+  network       = "default"
+  direction     = "INGRESS"
+  disabled      = false
+  source_ranges = ["0.0.0.0/0"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22", "3389"]
+  }
 
   log_config {
     metadata = "EXCLUDE_ALL_METADATA"
@@ -80,6 +88,11 @@ resource "google_compute_firewall" "explicit_bad" {
 }
 
 resource "google_compute_firewall" "missing_attrs" {
-  name    = "missing-firewall"
-  network = "default"
+  name          = "missing-firewall"
+  network       = "default"
+  source_ranges = ["::/0"]
+
+  allow {
+    protocol = "tcp"
+  }
 }

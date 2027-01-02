@@ -49,6 +49,8 @@ var (
 		"gcp-compute-ip-fwd",
 		"gcp-kms-rotation",
 		"gcp-firewall-log",
+		"gcp-firewall-ssh",
+		"gcp-firewall-rdp",
 	}
 )
 
@@ -65,7 +67,7 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 			t.Errorf("expected empty stderr, got: %s", stderr.String())
 		}
 		out := stdout.String()
-		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "28"} {
+		for _, want := range []string{"aws", "azure", "gcp", "all", "12", "8", "10", "30"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected table output to contain %q, got:\n%s", want, out)
 			}
@@ -111,8 +113,8 @@ func TestCLI_Packs_FormatsAndErrors(t *testing.T) {
 		}{
 			{"aws", 5, 12},
 			{"azure", 3, 8},
-			{"gcp", 5, 8},
-			{"all", 13, 28},
+			{"gcp", 5, 10},
+			{"all", 13, 30},
 		}
 		for i, w := range wantOrder {
 			if packs[i].Name != w.name {
@@ -374,12 +376,12 @@ func TestCLI_Eval_StarterPacks_All28Rules(t *testing.T) {
 		})
 	}
 
-	// Confirm every single one of the 28 Rule IDs was detected under `--pack all`.
-	all28 := make([]string, 0, 28)
-	all28 = append(all28, allAWSRuleIDs...)
-	all28 = append(all28, allAzureRuleIDs...)
-	all28 = append(all28, allGCPRuleIDs...)
-	for _, ruleID := range all28 {
+	// Confirm every single one of the 30 Rule IDs was detected under `--pack all`.
+	all30 := make([]string, 0, 30)
+	all30 = append(all30, allAWSRuleIDs...)
+	all30 = append(all30, allAzureRuleIDs...)
+	all30 = append(all30, allGCPRuleIDs...)
+	for _, ruleID := range all30 {
 		if !seenAcrossAllPack[ruleID] {
 			t.Errorf("--pack all failed to detect rule %q across starter pack fail fixtures", ruleID)
 		}
@@ -484,11 +486,11 @@ func TestCLI_Backtest_StarterPackAll(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("failed to unmarshal BlastRadiusReport JSON: %v\nOutput: %s", err, stdout.String())
 		}
-		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 56 {
+		if rep.TotalReposAnalyzed != 3 || rep.BlockedPlansCount != 3 || rep.TotalViolations != 60 {
 			t.Errorf("unexpected summary counts: repos=%d blocked=%d violations=%d",
 				rep.TotalReposAnalyzed, rep.BlockedPlansCount, rep.TotalViolations)
 		}
-		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 16} {
+		for prov, want := range map[string]int{"aws": 24, "azurerm": 16, "google": 20} {
 			if rep.BreakdownByProvider[prov] != want {
 				t.Errorf("BreakdownByProvider[%q] = %d, want %d", prov, rep.BreakdownByProvider[prov], want)
 			}
@@ -585,10 +587,10 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 			},
 		},
 		{
-			name:           "GCP_6PatchableRulesAnd2NonPatchableSkipped",
+			name:           "GCP_6PatchableRulesAnd4AdvisorySkipped",
 			cloud:          "gcp",
 			planFile:       filepath.Join(failDir, "gcp_fail.json"),
-			wantPatchCount: 12, // 6 patchable rules x (explicit_bad + missing_attrs); 2 SQL rules cleanly skipped
+			wantPatchCount: 12, // 6 patchable rules x (explicit_bad + missing_attrs); 2 SQL + 2 firewall SSH/RDP advisory rules cleanly skipped
 			wantPatchedSubstrs: []string{
 				"uniform_bucket_level_access = true",
 				`public_access_prevention    = "enforced"`,
@@ -601,6 +603,8 @@ func TestCLI_Remediate_StarterPack_All26PatchableRules(t *testing.T) {
 				"# Starter Policy Pack - GCP Non-Compliant Infrastructure Fixture",
 				`ssl_mode = "ALLOW_UNENCRYPTED_AND_ENCRYPTED"`,
 				"enabled = false",
+				`source_ranges = ["0.0.0.0/0"]`,
+				`source_ranges = ["::/0"]`,
 			},
 		},
 	}
@@ -861,8 +865,8 @@ func TestCLI_Packs_ListAndFilter(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &rules); err != nil {
 			t.Fatalf("failed to unmarshal rules JSON: %v\nOutput:\n%s", err, stdout.String())
 		}
-		if len(rules) != 28 {
-			t.Fatalf("expected 28 rules, got %d", len(rules))
+		if len(rules) != 30 {
+			t.Fatalf("expected 30 rules, got %d", len(rules))
 		}
 		for i, r := range rules {
 			if r.Pack == "" || r.RuleID == "" || r.Severity == "" || r.ResourceType == "" || r.Description == "" {
@@ -1033,6 +1037,38 @@ func TestCLI_RuleFilters_EvalBacktestRemediate(t *testing.T) {
 			if !strings.HasPrefix(p.ResourceAddress, "aws_s3_bucket_versioning.") {
 				t.Errorf("unexpected patch resource %q", p.ResourceAddress)
 			}
+		}
+	})
+
+	t.Run("Eval_GCPFirewall_SkipSSHStillFlagsRDP", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{
+			"eval",
+			"--pack", "gcp",
+			"--rule", "gcp-firewall-*",
+			"--skip-rule", "gcp-firewall-ssh",
+			"--plan", filepath.Join(failDir, "gcp_fail.json"),
+			"--format", "json",
+		}, &stdout, &stderr)
+		if code != ExitViolation {
+			t.Fatalf("expected ExitViolation (%d), got %d; stderr: %s", ExitViolation, code, stderr.String())
+		}
+		var res model.EvalResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal EvalResult: %v", err)
+		}
+		seen := map[string]int{}
+		for _, v := range res.Violations {
+			seen[v.RuleID]++
+		}
+		if seen["gcp-firewall-ssh"] != 0 {
+			t.Errorf("expected gcp-firewall-ssh to be suppressed, got %d", seen["gcp-firewall-ssh"])
+		}
+		if seen["gcp-firewall-rdp"] != 2 {
+			t.Errorf("expected 2 gcp-firewall-rdp violations, got %d", seen["gcp-firewall-rdp"])
+		}
+		if seen["gcp-firewall-log"] != 2 {
+			t.Errorf("expected 2 gcp-firewall-log violations, got %d", seen["gcp-firewall-log"])
 		}
 	})
 
