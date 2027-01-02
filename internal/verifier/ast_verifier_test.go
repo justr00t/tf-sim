@@ -2739,3 +2739,51 @@ deny contains msg if {
 	}
 }
 
+func TestVerifyPoliciesContents_NegatedBindingNotPropagated(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "neg_binding.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+check_custom(x) if {
+	x.custom_field == true
+}
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	other := {"custom_field": true}
+	not other == rc.change.after
+	check_custom(other)
+	msg := {
+		"rule_id": "AWS-NEG-001",
+		"severity": "HIGH",
+		"message": "negated equality must not bind",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true and 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+	}
+}

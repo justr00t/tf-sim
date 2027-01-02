@@ -408,13 +408,20 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 			if len(elems) == 0 {
 				continue
 			}
-			nextBases := make([]map[string]varBinding, 0, len(bases)*len(elems))
+			capHint := min(len(bases)*len(elems), maxBindingSetsPerRule)
+			nextBases := make([]map[string]varBinding, 0, capHint)
 			for _, base := range bases {
+				if len(nextBases) >= maxBindingSetsPerRule {
+					break
+				}
 				if _, alreadyBound := base[cs.varName]; alreadyBound {
 					nextBases = append(nextBases, base)
 					continue
 				}
 				for _, elem := range elems {
+					if len(nextBases) >= maxBindingSetsPerRule {
+						break
+					}
 					if elem.isSubPath && len(elem.path) > maxBindingPathDepth {
 						continue
 					}
@@ -1023,12 +1030,18 @@ func resolveTermBinding(
 }
 
 func extractSomeInTargets(expr *ast.Expr) []someInBinding {
+	if expr == nil || expr.Negated {
+		return nil
+	}
 	someDecl, isSome := expr.Terms.(*ast.SomeDecl)
 	if !isSome {
 		return nil
 	}
 	var results []someInBinding
 	for _, sym := range someDecl.Symbols {
+		if sym == nil || sym.Value == nil {
+			continue
+		}
 		call, isCall := sym.Value.(ast.Call)
 		if !isCall || len(call) < 3 {
 			continue
@@ -1399,19 +1412,25 @@ func extractArraySegments(arr *ast.Array, localTerms map[string]*ast.Term, fallb
 
 // extractBinding discovers variable assignments from some ... in ... or := / =.
 func extractBinding(expr *ast.Expr) (string, ast.Ref) {
+	if expr == nil || expr.Negated {
+		return "", nil
+	}
 	if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
 		for _, sym := range someDecl.Symbols {
+			if sym == nil || sym.Value == nil {
+				continue
+			}
 			if call, isCall := sym.Value.(ast.Call); isCall {
 				if len(call) >= 3 {
 					fn := call[0].String()
 					if fn == "internal.member_2" {
-						if v, isVar := call[1].Value.(ast.Var); isVar {
+						if v, isVar := call[1].Value.(ast.Var); isVar && !v.IsWildcard() {
 							if ref, isRef := call[2].Value.(ast.Ref); isRef {
 								return string(v), ref
 							}
 						}
 					} else if fn == "internal.member_3" && len(call) >= 4 {
-						if v, isVar := call[2].Value.(ast.Var); isVar {
+						if v, isVar := call[2].Value.(ast.Var); isVar && !v.IsWildcard() {
 							if ref, isRef := call[3].Value.(ast.Ref); isRef {
 								return string(v), ref
 							}
@@ -1423,11 +1442,11 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	} else if terms, isTerms := expr.Terms.([]*ast.Term); isTerms && len(terms) == 3 {
 		op := expr.Operator().String()
 		if op == "assign" || op == "equal" || op == "eq" || op == "=" {
-			if v, isVar := terms[1].Value.(ast.Var); isVar {
+			if v, isVar := terms[1].Value.(ast.Var); isVar && !v.IsWildcard() {
 				if ref, isRef := terms[2].Value.(ast.Ref); isRef {
 					return string(v), ref
 				}
-			} else if v, isVar := terms[2].Value.(ast.Var); isVar {
+			} else if v, isVar := terms[2].Value.(ast.Var); isVar && !v.IsWildcard() {
 				if ref, isRef := terms[1].Value.(ast.Ref); isRef {
 					return string(v), ref
 				}
