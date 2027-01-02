@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/justr00t/tf-sim/internal/safeio"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -193,47 +194,9 @@ func pathExistsLstat(path string) (bool, error) {
 // Enforces regular non-symlink file checks, os.SameFile verification, and a 2 MiB size limit.
 func LoadFile(filePath string) (*Config, error) {
 	cleaned := strings.TrimSpace(filePath)
-	if cleaned == "" {
-		return nil, fmt.Errorf("config file path cannot be empty")
-	}
-
-	lfi, err := os.Lstat(cleaned)
+	data, err := safeio.ReadRegularFileCapped(cleaned, "config", MaxConfigFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("stat config path %q: %w", cleaned, err)
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("config path %q is a symlink", cleaned)
-	}
-	if lfi.IsDir() {
-		return nil, fmt.Errorf("config path %q is a directory", cleaned)
-	}
-	if !lfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("config path %q is not a regular file", cleaned)
-	}
-
-	f, err := os.Open(cleaned)
-	if err != nil {
-		return nil, fmt.Errorf("open config file %q: %w", cleaned, err)
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat opened config file %q: %w", cleaned, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("config path %q is not a regular file", cleaned)
-	}
-	if !os.SameFile(lfi, fi) {
-		return nil, fmt.Errorf("config path %q changed during open", cleaned)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, MaxConfigFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read config file %q: %w", cleaned, err)
-	}
-	if len(data) > MaxConfigFileBytes {
-		return nil, fmt.Errorf("config file %q exceeds maximum allowed size of %d bytes", cleaned, MaxConfigFileBytes)
+		return nil, err
 	}
 
 	cfg, err := ParseBytes(data)
