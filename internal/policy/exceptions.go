@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/gobwas/glob"
 	"github.com/justr00t/tf-sim/internal/model"
+	"github.com/justr00t/tf-sim/internal/safeio"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -115,47 +115,9 @@ func MeetsSeverityThreshold(violationSeverity, threshold string) bool {
 // required rule_id + resource_address, valid YYYY-MM-DD expires, and bounded glob compilation.
 func LoadExceptionsFile(filePath string) (*ExceptionSet, error) {
 	cleaned := strings.TrimSpace(filePath)
-	if cleaned == "" {
-		return nil, fmt.Errorf("exceptions file path cannot be empty")
-	}
-
-	lfi, err := os.Lstat(cleaned)
+	data, err := safeio.ReadRegularFileCapped(cleaned, "exceptions", maxExceptionsFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("stat exceptions path %q: %w", cleaned, err)
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("exceptions path %q is a symlink", cleaned)
-	}
-	if lfi.IsDir() {
-		return nil, fmt.Errorf("exceptions path %q is a directory", cleaned)
-	}
-	if !lfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("exceptions path %q is not a regular file", cleaned)
-	}
-
-	f, err := os.Open(cleaned)
-	if err != nil {
-		return nil, fmt.Errorf("open exceptions file %q: %w", cleaned, err)
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat opened exceptions file %q: %w", cleaned, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("exceptions path %q is not a regular file", cleaned)
-	}
-	if !os.SameFile(lfi, fi) {
-		return nil, fmt.Errorf("exceptions path %q changed during open", cleaned)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxExceptionsFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read exceptions file %q: %w", cleaned, err)
-	}
-	if len(data) > maxExceptionsFileBytes {
-		return nil, fmt.Errorf("exceptions file %q exceeds maximum allowed size of %d bytes", cleaned, maxExceptionsFileBytes)
+		return nil, err
 	}
 
 	return ParseExceptionsBytes(data, cleaned)

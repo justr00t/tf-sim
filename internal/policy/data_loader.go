@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/justr00t/tf-sim/internal/safeio"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -73,7 +74,7 @@ func loadDataWithLimits(paths []string, maxFileBytes, maxTotalBytes int64) (map[
 	var totalBytes int64
 
 	for _, filePath := range orderedFiles {
-		raw, err := readDataFileCapped(filePath, maxFileBytes)
+		raw, err := safeio.ReadRegularFileCapped(filePath, "data", maxFileBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -146,45 +147,6 @@ func discoverDataFiles(rawPath string) ([]string, error) {
 
 	slices.Sort(dataFiles)
 	return dataFiles, nil
-}
-
-func readDataFileCapped(filePath string, maxFileBytes int64) ([]byte, error) {
-	lfi, err := os.Lstat(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("stat data file %q: %w", filePath, err)
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("data path %q is a symlink", filePath)
-	}
-	if !lfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("data path %q is not a regular file", filePath)
-	}
-
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("open data file %q: %w", filePath, err)
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat opened data file %q: %w", filePath, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("data path %q is not a regular file", filePath)
-	}
-	if !os.SameFile(lfi, fi) {
-		return nil, fmt.Errorf("data path %q changed during open", filePath)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read data file %q: %w", filePath, err)
-	}
-	if int64(len(data)) > maxFileBytes {
-		return nil, fmt.Errorf("data file %q exceeds maximum allowed size of %d bytes", filePath, maxFileBytes)
-	}
-	return data, nil
 }
 
 func parseDataDocument(raw []byte, filePath string) (map[string]any, error) {
