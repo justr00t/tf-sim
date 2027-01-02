@@ -5127,3 +5127,87 @@ deny contains v if {
 		t.Errorf("missing expected remediation diagnostics (block=%v blockKey=%v objTypo=%v): %+v", foundBlock, foundBlockKey, foundObjTypo, res.Diagnostics)
 	}
 }
+
+func TestVerifyPolicy_RootIterationShortSuggestionAndNegatedBinding(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schemas := model.ProviderSchemaMap{
+		"example_short": {
+			ResourceType: "example_short",
+			Attributes: map[string]model.AttributeDef{
+				"bc": {Name: "bc", Type: "string"},
+			},
+		},
+	}
+	v := verifier.NewVerifier()
+
+	t.Run("iterating rc.change.after does not bind element to root resource schema", func(t *testing.T) {
+		t.Parallel()
+		policy := `package tfsim
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "example_short"
+	some val in rc.change.after
+	val.nested_dynamic_key == true
+	msg := {"rule_id": "R1", "severity": "HIGH", "message": "x", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "root_iter.rego", Content: []byte(policy)}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Valid || len(res.Diagnostics) != 0 {
+			t.Fatalf("expected Valid=true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+	})
+
+	t.Run("short unrelated attribute does not suggest distant candidate", func(t *testing.T) {
+		t.Parallel()
+		policy := `package tfsim
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "example_short"
+	rc.change.after.a == "x"
+	msg := {"rule_id": "R2", "severity": "HIGH", "message": "x", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "short_suggest.rego", Content: []byte(policy)}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Valid || len(res.Diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic for 'a', got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+		if strings.Contains(res.Diagnostics[0].Message, "did you mean") {
+			t.Errorf("expected no suggestion for short unrelated name 'a' vs 'bc', got %q", res.Diagnostics[0].Message)
+		}
+	})
+
+	t.Run("negated equality does not bind variable", func(t *testing.T) {
+		t.Parallel()
+		policy := `package tfsim
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "example_short"
+	other := {"custom_field": true}
+	not other == rc.change.after
+	other.custom_field == true
+	msg := {"rule_id": "R3", "severity": "HIGH", "message": "x", "resource_address": rc.address, "resource_type": rc.type, "resource_name": rc.name}
+}
+`
+		res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{Path: "neg_bind.rego", Content: []byte(policy)}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Valid || len(res.Diagnostics) != 0 {
+			t.Fatalf("expected Valid=true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+	})
+}
