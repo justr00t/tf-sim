@@ -105,6 +105,15 @@ resource "aws_kms_key" "root_kms" {
   enable_key_rotation = false
 }
 
+resource "aws_dynamodb_table" "root_dynamodb" {
+  name         = "root-pitr-table"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "id"
+  point_in_time_recovery {
+    enabled = false
+  }
+}
+
 resource "google_sql_database_instance" "advisory_sql" {
   name             = "advisory-cloudsql"
   database_version = "POSTGRES_15"
@@ -309,6 +318,19 @@ resource "google_compute_firewall" "bad" {
 				"change": map[string]any{
 					"actions": []string{"create"},
 					"after":   map[string]any{"enable_key_rotation": false},
+				},
+			},
+			{
+				"address": "aws_dynamodb_table.root_dynamodb",
+				"mode":    "managed",
+				"type":    "aws_dynamodb_table",
+				"name":    "root_dynamodb",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"name":                   "root-pitr-table",
+						"point_in_time_recovery": []any{map[string]any{"enabled": false}},
+					},
 				},
 			},
 			{

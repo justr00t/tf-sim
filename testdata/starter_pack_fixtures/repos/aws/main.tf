@@ -1,5 +1,5 @@
 # Starter Policy Pack - AWS Non-Compliant Infrastructure Fixture
-# Covers all 12 AWS starter policy rules (explicit non-compliant + missing attributes)
+# Covers all 13 AWS starter policy rules (explicit non-compliant + missing attributes)
 
 resource "aws_s3_bucket_public_access_block" "explicit_bad" {
   bucket                  = "bad-pab-bucket"
@@ -79,4 +79,20 @@ resource "aws_kms_key" "explicit_bad" {
 
 resource "aws_kms_key" "missing_attrs" {
   description = "missing rotation key"
+}
+
+resource "aws_dynamodb_table" "explicit_bad" {
+  name         = "bad-pitr-table"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "id"
+
+  point_in_time_recovery {
+    enabled = false
+  }
+}
+
+resource "aws_dynamodb_table" "missing_attrs" {
+  name         = "missing-pitr-table"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "id"
 }
