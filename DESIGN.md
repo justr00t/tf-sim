@@ -630,3 +630,10 @@ func (s *Server) ResolveWorkspaceRel(userPath string) (absPath string, relSlash 
 2. **Workspace Path Containment (`ResolveWorkspacePath`):** Rejects any relative (`..`) or symlink path escape outside `WorkspaceDir` with HTTP `400`/`403`.
 3. **Bounded Request Payloads:** Wraps all `POST` bodies with `http.MaxBytesReader(w, r.Body, 2<<20)` (2 MiB limit).
 4. **Graceful Signal Shutdown:** `tf-sim serve` traps `os.Interrupt` (`SIGINT`) and `syscall.SIGTERM` via `signal.NotifyContext` and drains active HTTP connections via `http.Server.Shutdown`.
+
+---
+
+## 9. Repository Guardrails, Architectural Invariants & Non-Goals
+
+Canonical scope boundaries, non-negotiable architectural invariants (`CGO_ENABLED=0`, offline determinism, AST-only `hclwrite` remediation, zero-build embedded UI), explicit non-goals, starter policy pack rules, and PR verification gates for all human and automated contributors are defined in [`AGENTS.md`](./AGENTS.md).
+

@@ -974,6 +974,7 @@ func TestActionFiles_NoScriptInjectionAndLFEndings(t *testing.T) {
 
 	lfFiles := []string{
 		filepath.Join(root, ".gitattributes"),
+		filepath.Join(root, ".github", "action", "common.sh"),
 		filepath.Join(root, ".github", "action", "install.sh"),
 		filepath.Join(root, ".github", "action", "run.sh"),
 		filepath.Join(root, ".github", "action", "comment.cjs"),
@@ -2173,4 +2174,94 @@ const hasExisting = process.argv[3] === "existing";
 			t.Errorf("expected 1 create and 0 update, got created=%d updated=%d", len(got.Calls.Created), len(got.Calls.Updated))
 		}
 	})
+}
+
+func TestActionRun_ExternalDataInput(t *testing.T) {
+	bash := resolveBash(t)
+	_ = resolveNode(t)
+	root := repoRoot(t)
+
+	actionYML, err := os.ReadFile(filepath.Join(root, "action.yml"))
+	if err != nil {
+		t.Fatalf("read action.yml: %v", err)
+	}
+	ay := strings.ReplaceAll(string(actionYML), "\r\n", "\n")
+	if !strings.Contains(ay, "\n  data:\n") || !strings.Contains(ay, "INPUT_DATA: ${{ inputs.data }}") {
+		t.Fatalf("action.yml missing 'data' input or INPUT_DATA wiring")
+	}
+
+	buildDir := t.TempDir()
+	buildTestBinary(t, buildDir)
+
+	workDir := t.TempDir()
+	policyPath := filepath.Join(workDir, "regions.rego")
+	if err := os.WriteFile(policyPath, []byte(testDataPolicyRego), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	data1 := filepath.Join(workDir, "regions.yaml")
+	data2 := filepath.Join(workDir, "org.json")
+	if err := os.WriteFile(data1, []byte("approved_regions:\n  - us-east-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(data2, []byte(`{"org": {"name": "acme", "default_region": "us-east-1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	passPlan := filepath.Join(workDir, "pass.json")
+	failPlan := filepath.Join(workDir, "fail.json")
+	writeTestPlan(t, passPlan, "aws_s3_bucket.logs", "us-east-1")
+	writeTestPlan(t, failPlan, "aws_s3_bucket.logs", "eu-north-1")
+
+	tfDir := filepath.Join(workDir, "tf")
+	if err := os.MkdirAll(tfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte("resource \"aws_s3_bucket\" \"logs\" {\n  bucket = \"logs-bucket\"\n  region = \"eu-north-1\"\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpOut := t.TempDir()
+	ghOutput := filepath.Join(tmpOut, "github_output.txt")
+	if err := os.WriteFile(ghOutput, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runScript := filepath.ToSlash(filepath.Join(root, ".github", "action", "run.sh"))
+
+	cmd := exec.Command(bash, runScript)
+	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(),
+		"PATH="+buildDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"INPUT_MODE=enforce",
+		"INPUT_POLICY="+filepath.ToSlash(policyPath),
+		"INPUT_DATA="+filepath.ToSlash(data1)+",\n"+filepath.ToSlash(data2),
+		"INPUT_PLAN="+filepath.ToSlash(failPlan),
+		"INPUT_RUN_VERIFY=true",
+		"INPUT_PASS_FIXTURES="+filepath.ToSlash(passPlan),
+		"INPUT_FAIL_FIXTURES="+filepath.ToSlash(failPlan),
+		"INPUT_REMEDIATE=true",
+		"INPUT_TF_DIR="+filepath.ToSlash(tfDir),
+		"INPUT_WORKING_DIRECTORY="+filepath.ToSlash(workDir),
+		"RUNNER_TEMP="+filepath.ToSlash(tmpOut),
+		"GITHUB_OUTPUT="+filepath.ToSlash(ghOutput),
+		"TFSIM_DEFER_VIOLATION_EXIT=true",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run.sh failed: %v\n%s", err, string(out))
+	}
+
+	outputs := parseGitHubOutput(t, ghOutput)
+	if outputs["verify-exit-code"] != "0" {
+		t.Errorf("verify-exit-code = %q, want 0 (outputs=%+v)", outputs["verify-exit-code"], outputs)
+	}
+	if outputs["eval-exit-code"] != "1" {
+		t.Errorf("eval-exit-code = %q, want 1 (outputs=%+v)", outputs["eval-exit-code"], outputs)
+	}
+	if outputs["violations-count"] != "1" {
+		t.Errorf("violations-count = %q, want 1", outputs["violations-count"])
+	}
+	if outputs["patches-count"] != "1" {
+		t.Errorf("patches-count = %q, want 1", outputs["patches-count"])
+	}
 }

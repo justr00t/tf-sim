@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/gobwas/glob"
 	"github.com/justr00t/tf-sim/internal/model"
+	"github.com/justr00t/tf-sim/internal/safeio"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -115,47 +115,9 @@ func MeetsSeverityThreshold(violationSeverity, threshold string) bool {
 // required rule_id + resource_address, valid YYYY-MM-DD expires, and bounded glob compilation.
 func LoadExceptionsFile(filePath string) (*ExceptionSet, error) {
 	cleaned := strings.TrimSpace(filePath)
-	if cleaned == "" {
-		return nil, fmt.Errorf("exceptions file path cannot be empty")
-	}
-
-	lfi, err := os.Lstat(cleaned)
+	data, err := safeio.ReadRegularFileCapped(cleaned, "exceptions", maxExceptionsFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("stat exceptions path %q: %w", cleaned, err)
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("exceptions path %q is a symlink", cleaned)
-	}
-	if lfi.IsDir() {
-		return nil, fmt.Errorf("exceptions path %q is a directory", cleaned)
-	}
-	if !lfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("exceptions path %q is not a regular file", cleaned)
-	}
-
-	f, err := os.Open(cleaned)
-	if err != nil {
-		return nil, fmt.Errorf("open exceptions file %q: %w", cleaned, err)
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat opened exceptions file %q: %w", cleaned, err)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("exceptions path %q is not a regular file", cleaned)
-	}
-	if !os.SameFile(lfi, fi) {
-		return nil, fmt.Errorf("exceptions path %q changed during open", cleaned)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxExceptionsFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read exceptions file %q: %w", cleaned, err)
-	}
-	if len(data) > maxExceptionsFileBytes {
-		return nil, fmt.Errorf("exceptions file %q exceeds maximum allowed size of %d bytes", cleaned, maxExceptionsFileBytes)
+		return nil, err
 	}
 
 	return ParseExceptionsBytes(data, cleaned)
@@ -420,10 +382,22 @@ func (s *ExceptionSet) matchViolationWithDate(repoName string, v model.PolicyVio
 }
 
 // ApplyEvalGovernance partitions active-waived violations into EvalResult.WaivedViolations,
-// annotates expired-waiver violations in EvalResult.Violations, sets FailOnSeverity (only when
-// canonical threshold != "LOW"), and sets Passed = (count of unwaived violations meeting threshold == 0).
+// partitions active-waived warnings into EvalResult.WaivedWarnings, annotates expired-waiver
+// findings, sets FailOnSeverity (only when canonical threshold != "LOW"), and computes Passed.
+// By default warnings do not fail evaluation unless res.FailOnWarn is true.
 // Idempotent across repeated calls. If threshold == "", defaults to "LOW"; invalid non-empty threshold returns error.
 func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *ExceptionSet, now time.Time) (*model.EvalResult, error) {
+	failOnWarn := false
+	if res != nil {
+		failOnWarn = res.FailOnWarn
+	}
+	return ApplyEvalGovernanceWithOptions(res, threshold, failOnWarn, exceptions, now)
+}
+
+// ApplyEvalGovernanceWithOptions applies severity threshold, fail-on-warn gating, and scoped waivers
+// to an EvalResult's blocking violations and advisory warnings.
+// Idempotent across repeated calls. If threshold == "", defaults to "LOW"; invalid non-empty threshold returns error.
+func ApplyEvalGovernanceWithOptions(res *model.EvalResult, threshold string, failOnWarn bool, exceptions *ExceptionSet, now time.Time) (*model.EvalResult, error) {
 	if res == nil {
 		return nil, fmt.Errorf("eval result cannot be nil")
 	}
@@ -468,26 +442,61 @@ func ApplyEvalGovernance(res *model.EvalResult, threshold string, exceptions *Ex
 		}
 	}
 
+	unwaivedWarnings := make([]model.PolicyViolation, 0, len(res.Warnings))
+	waivedWarnings := make([]model.PolicyViolation, 0, len(res.WaivedWarnings))
+	waivedWarnings = append(waivedWarnings, res.WaivedWarnings...)
+
+	for _, w := range res.Warnings {
+		if waiver := exceptions.matchViolationWithDate(res.RepoName, w, todayUTC); waiver != nil {
+			w.Waiver = waiver
+			if waiver.Status == model.WaiverStatusActive {
+				waivedWarnings = append(waivedWarnings, w)
+				continue
+			}
+		} else if w.Waiver != nil && w.Waiver.Status == model.WaiverStatusActive {
+			waivedWarnings = append(waivedWarnings, w)
+			continue
+		}
+
+		unwaivedWarnings = append(unwaivedWarnings, w)
+	}
+
 	if len(waived) == 0 {
 		waived = nil
 	} else {
-		slices.SortFunc(waived, func(a, b model.PolicyViolation) int {
-			return cmp.Or(
-				cmp.Compare(a.ResourceAddress, b.ResourceAddress),
-				cmp.Compare(a.RuleID, b.RuleID),
-				cmp.Compare(a.Message, b.Message),
-			)
-		})
+		sortPolicyFindings(waived)
+	}
+
+	if len(unwaivedWarnings) == 0 {
+		unwaivedWarnings = nil
+	}
+	if len(waivedWarnings) == 0 {
+		waivedWarnings = nil
+	} else {
+		sortPolicyFindings(waivedWarnings)
 	}
 
 	out := *res
 	out.Violations = unwaived
+	out.Warnings = unwaivedWarnings
 	out.WaivedViolations = waived
-	out.Passed = failingUnwaivedCount == 0
+	out.WaivedWarnings = waivedWarnings
+	out.FailOnWarn = failOnWarn
+	out.Passed = failingUnwaivedCount == 0 && (!failOnWarn || len(unwaivedWarnings) == 0)
 	if canonicalThreshold != model.SeverityLow {
 		out.FailOnSeverity = canonicalThreshold
 	} else {
 		out.FailOnSeverity = ""
 	}
 	return &out, nil
+}
+
+func sortPolicyFindings(items []model.PolicyViolation) {
+	slices.SortFunc(items, func(a, b model.PolicyViolation) int {
+		return cmp.Or(
+			cmp.Compare(a.ResourceAddress, b.ResourceAddress),
+			cmp.Compare(a.RuleID, b.RuleID),
+			cmp.Compare(a.Message, b.Message),
+		)
+	})
 }

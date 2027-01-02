@@ -17,11 +17,29 @@ import (
 )
 
 // Verifier implements static Rego AST schema verification.
-type Verifier struct{}
+type Verifier struct {
+	data map[string]any
+}
 
-// NewVerifier creates a new ASTVerifier instance.
-func NewVerifier() *Verifier {
-	return &Verifier{}
+// Option configures Verifier instances.
+type Option func(*Verifier)
+
+// WithData configures an external OPA data document tree (data.*) used when evaluating pass/fail fixtures.
+func WithData(data map[string]any) Option {
+	return func(v *Verifier) {
+		v.data = data
+	}
+}
+
+// NewVerifier creates a new ASTVerifier instance with optional configuration.
+func NewVerifier(opts ...Option) *Verifier {
+	v := &Verifier{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(v)
+		}
+	}
+	return v
 }
 
 var _ model.ASTVerifier = (*Verifier)(nil)
@@ -212,7 +230,7 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 	for _, pm := range orderedModules {
 		for _, r := range pm.mod.Rules {
 			headName := r.Head.Name.String()
-			if headName == "deny" || headName == "violation" {
+			if isPolicyEntrypoint(headName) {
 				hasEntrypoint = true
 				break
 			}
@@ -230,7 +248,7 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 		diagnostics = append(diagnostics, model.SchemaDiagnostic{
 			PolicyFile: orderedModules[0].path,
 			Line:       row,
-			Message:    "policy must define at least one 'deny' or 'violation' rule",
+			Message:    "policy must define at least one 'deny', 'violation', or 'warn' rule",
 			Severity:   "ERROR",
 		})
 	}
@@ -271,7 +289,7 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 	// Step 1: Scan entrypoint and top-level rules for resource types and helper calls.
 	for _, r := range allRules {
 		headName := r.Head.Name.String()
-		isEntrypoint := (headName == "deny" || headName == "violation")
+		isEntrypoint := isPolicyEntrypoint(headName)
 		isParamless := len(r.Head.Args) == 0
 
 		if !isEntrypoint && !isParamless {
@@ -317,6 +335,10 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 		Valid:       len(diagnostics) == 0,
 		Diagnostics: diagnostics,
 	}, nil
+}
+
+func isPolicyEntrypoint(headName string) bool {
+	return headName == "deny" || headName == "violation" || headName == "warn"
 }
 
 func modulePackageName(mod *ast.Module) string {
@@ -1315,13 +1337,13 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 		return nil, err
 	}
 
-	// If the policy failed Rego syntax parsing, AST compilation, or lacks a deny/violation entrypoint,
+	// If the policy failed Rego syntax parsing, AST compilation, or lacks a deny/violation/warn entrypoint,
 	// return the static diagnostics directly rather than failing with a runtime evaluator compilation error.
 	if !canEvaluatePolicy(res) {
 		return res, nil
 	}
 
-	ev := engine.NewEvaluator()
+	ev := engine.NewEvaluator(engine.WithData(v.data))
 	policyFileLabel := policies[0].Path
 	if policyFileLabel == "" {
 		policyFileLabel = "policy_0.rego"
@@ -1336,7 +1358,8 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 		if err != nil {
 			return nil, fmt.Errorf("evaluating pass fixture %q: %w", fs.displayPath, err)
 		}
-		if len(evalRes.Violations) > 0 {
+		totalFindings := len(evalRes.Violations) + len(evalRes.Warnings)
+		if totalFindings > 0 {
 			ruleSet := make(map[string]bool)
 			var ruleIDs []string
 			for _, viol := range evalRes.Violations {
@@ -1349,13 +1372,32 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 					ruleIDs = append(ruleIDs, id)
 				}
 			}
+			for _, warn := range evalRes.Warnings {
+				id := strings.TrimSpace(warn.RuleID)
+				if id == "" {
+					id = "unknown"
+				}
+				if !ruleSet[id] {
+					ruleSet[id] = true
+					ruleIDs = append(ruleIDs, id)
+				}
+			}
 			slices.Sort(ruleIDs)
+			var msg string
+			switch {
+			case len(evalRes.Warnings) == 0:
+				msg = fmt.Sprintf("Pass fixture %q failed: expected 0 violations, got %d (%s)", fs.displayPath, len(evalRes.Violations), strings.Join(ruleIDs, ", "))
+			case len(evalRes.Violations) == 0:
+				msg = fmt.Sprintf("Pass fixture %q failed: expected 0 warnings, got %d (%s)", fs.displayPath, len(evalRes.Warnings), strings.Join(ruleIDs, ", "))
+			default:
+				msg = fmt.Sprintf("Pass fixture %q failed: expected 0 violations/warnings, got %d violations and %d warnings (%s)", fs.displayPath, len(evalRes.Violations), len(evalRes.Warnings), strings.Join(ruleIDs, ", "))
+			}
 			fixtureDiags = append(fixtureDiags, model.SchemaDiagnostic{
 				PolicyFile:   policyFileLabel,
 				Line:         1,
 				ResourceType: "fixture:pass",
 				InvalidPath:  fs.displayPath,
-				Message:      fmt.Sprintf("Pass fixture %q failed: expected 0 violations, got %d (%s)", fs.displayPath, len(evalRes.Violations), strings.Join(ruleIDs, ", ")),
+				Message:      msg,
 				Severity:     "ERROR",
 			})
 		}
@@ -1369,7 +1411,7 @@ func (v *Verifier) VerifyPoliciesContentsWithFixtures(
 		if err != nil {
 			return nil, fmt.Errorf("evaluating fail fixture %q: %w", fs.displayPath, err)
 		}
-		if len(evalRes.Violations) == 0 {
+		if len(evalRes.Violations) == 0 && len(evalRes.Warnings) == 0 {
 			fixtureDiags = append(fixtureDiags, model.SchemaDiagnostic{
 				PolicyFile:   policyFileLabel,
 				Line:         1,
