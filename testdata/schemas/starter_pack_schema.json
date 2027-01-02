@@ -402,6 +402,109 @@
               }
             }
           }
+        },
+        "aws_cloudtrail": {
+          "version": 1,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "arn": {
+                "type": "string",
+                "computed": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "s3_bucket_name": {
+                "type": "string",
+                "required": true
+              },
+              "s3_key_prefix": {
+                "type": "string",
+                "optional": true
+              },
+              "enable_logging": {
+                "type": "bool",
+                "optional": true
+              },
+              "enable_log_file_validation": {
+                "type": "bool",
+                "optional": true
+              },
+              "include_global_service_events": {
+                "type": "bool",
+                "optional": true
+              },
+              "is_multi_region_trail": {
+                "type": "bool",
+                "optional": true
+              },
+              "kms_key_id": {
+                "type": "string",
+                "optional": true
+              },
+              "tags": {
+                "type": [
+                  "map",
+                  "string"
+                ],
+                "optional": true
+              }
+            }
+          }
+        },
+        "aws_cloudwatch_log_group": {
+          "version": 0,
+          "block": {
+            "attributes": {
+              "id": {
+                "type": "string",
+                "computed": true
+              },
+              "arn": {
+                "type": "string",
+                "computed": true
+              },
+              "name": {
+                "type": "string",
+                "optional": true,
+                "computed": true
+              },
+              "name_prefix": {
+                "type": "string",
+                "optional": true,
+                "computed": true
+              },
+              "retention_in_days": {
+                "type": "number",
+                "optional": true
+              },
+              "kms_key_id": {
+                "type": "string",
+                "optional": true
+              },
+              "log_group_class": {
+                "type": "string",
+                "optional": true,
+                "computed": true
+              },
+              "skip_destroy": {
+                "type": "bool",
+                "optional": true
+              },
+              "tags": {
+                "type": [
+                  "map",
+                  "string"
+                ],
+                "optional": true
+              }
+            }
+          }
         }
       }
     },

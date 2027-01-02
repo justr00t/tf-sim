@@ -48,13 +48,13 @@ func TestRunBacktestContents_StarterPackMultiCloudDeterministic(t *testing.T) {
 		if report.BlockedPlansCount != 3 {
 			t.Errorf("BlockedPlansCount = %d, want 3", report.BlockedPlansCount)
 		}
-		// 12 AWS rules * 2 + 8 Azure rules * 2 + 8 GCP rules * 2 = 56 total violations.
-		if report.TotalViolations != 56 {
-			t.Errorf("TotalViolations = %d, want 56", report.TotalViolations)
+		// 14 AWS rules * 2 + 8 Azure rules * 2 + 8 GCP rules * 2 = 60 total violations.
+		if report.TotalViolations != 60 {
+			t.Errorf("TotalViolations = %d, want 60", report.TotalViolations)
 		}
 
 		wantBreakdown := map[string]int{
-			"aws":     24,
+			"aws":     28,
 			"azurerm": 16,
 			"google":  16,
 		}

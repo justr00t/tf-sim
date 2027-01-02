@@ -305,6 +305,8 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 			{"aws-ebs-encrypt", "aws_ebs_volume", true, []string{"encrypted"}, true},
 			{"aws-ec2-ebs-opt", "aws_instance", true, []string{"ebs_optimized"}, true},
 			{"aws-kms-rotation", "aws_kms_key", true, []string{"enable_key_rotation"}, true},
+			{"aws-cloudtrail-log-validation", "aws_cloudtrail", true, []string{"enable_log_file_validation"}, true},
+			{"aws-cloudwatch-log-retention", "aws_cloudwatch_log_group", true, []string{"retention_in_days"}, 90},
 		},
 		"azure_fail.json": {
 			{"azure-storage-https", "azurerm_storage_account", true, []string{"https_traffic_only_enabled"}, true},
@@ -479,24 +481,156 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 						"enable_rbac_authorization":  true,
 					},
 				},
+				{
+					Address:      "aws_cloudwatch_log_group.below_min_30",
+					Type:         "aws_cloudwatch_log_group",
+					Name:         "below_min_30",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name":              "/aws/app/retention-30",
+						"retention_in_days": 30,
+					},
+				},
+				{
+					Address:      "aws_cloudwatch_log_group.below_min_89",
+					Type:         "aws_cloudwatch_log_group",
+					Name:         "below_min_89",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name":              "/aws/app/retention-89",
+						"retention_in_days": 89,
+					},
+				},
+				{
+					Address:      "aws_cloudwatch_log_group.at_min_90",
+					Type:         "aws_cloudwatch_log_group",
+					Name:         "at_min_90",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name":              "/aws/app/retention-90",
+						"retention_in_days": 90,
+					},
+				},
+				{
+					Address:      "aws_cloudwatch_log_group.above_min_365",
+					Type:         "aws_cloudwatch_log_group",
+					Name:         "above_min_365",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name":              "/aws/app/retention-365",
+						"retention_in_days": 365,
+					},
+				},
 			},
 		}
 		res, err := eval.EvaluatePlanContents(ctx, allPolicies, boundarySnap)
 		if err != nil {
 			t.Fatalf("EvaluatePlanContents(boundaries) failed: %v", err)
 		}
-		if len(res.Violations) != 2 {
-			t.Fatalf("expected exactly 2 boundary violations (backup=6 and soft_delete=89), got %d: %+v", len(res.Violations), res.Violations)
+		if len(res.Violations) != 4 {
+			t.Fatalf("expected exactly 4 boundary violations (backup=6, soft_delete=89, retention=30, retention=89), got %d: %+v", len(res.Violations), res.Violations)
 		}
-		got := map[string]string{}
+		got := map[string]bool{}
 		for _, v := range res.Violations {
-			got[v.RuleID] = v.ResourceAddress
+			got[v.RuleID+"|"+v.ResourceAddress] = true
 		}
-		if got["azure-psql-flex-backup"] != "azurerm_postgresql_flexible_server.below_min" {
-			t.Errorf("expected azure-psql-flex-backup on below_min, got %+v", got)
+		for _, want := range []string{
+			"azure-psql-flex-backup|azurerm_postgresql_flexible_server.below_min",
+			"azure-kv-softdel|azurerm_key_vault.below_min",
+			"aws-cloudwatch-log-retention|aws_cloudwatch_log_group.below_min_30",
+			"aws-cloudwatch-log-retention|aws_cloudwatch_log_group.below_min_89",
+		} {
+			if !got[want] {
+				t.Errorf("expected boundary violation %q, got %+v", want, got)
+			}
 		}
-		if got["azure-kv-softdel"] != "azurerm_key_vault.below_min" {
-			t.Errorf("expected azure-kv-softdel on below_min, got %+v", got)
+	})
+
+	// 5. Verify after_unknown suppression for AWS CloudTrail and CloudWatch logging rules.
+	t.Run("AfterUnknownSuppression_AWSLogging", func(t *testing.T) {
+		t.Parallel()
+		unknownSnap := &model.PlanSnapshot{
+			SnapshotID: "snap-after-unknown-logging",
+			RepoName:   "unknown-logging-repo",
+			ResourceChanges: []model.ResourceChange{
+				{
+					Address:      "aws_cloudtrail.unknown_validation",
+					Type:         "aws_cloudtrail",
+					Name:         "unknown_validation",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name":           "computed-trail",
+						"s3_bucket_name": "computed-trail-logs",
+					},
+					AfterUnknown: map[string]any{
+						"enable_log_file_validation": true,
+					},
+				},
+				{
+					Address:      "aws_cloudwatch_log_group.unknown_retention",
+					Type:         "aws_cloudwatch_log_group",
+					Name:         "unknown_retention",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name": "/aws/app/computed-retention",
+					},
+					AfterUnknown: map[string]any{
+						"retention_in_days": true,
+					},
+				},
+				{
+					Address:      "aws_cloudtrail.known_missing_validation",
+					Type:         "aws_cloudtrail",
+					Name:         "known_missing_validation",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name":           "known-trail",
+						"s3_bucket_name": "known-trail-logs",
+					},
+					AfterUnknown: map[string]any{
+						"enable_log_file_validation": false,
+					},
+				},
+				{
+					Address:      "aws_cloudwatch_log_group.known_missing_retention",
+					Type:         "aws_cloudwatch_log_group",
+					Name:         "known_missing_retention",
+					ProviderName: "registry.terraform.io/hashicorp/aws",
+					Actions:      []string{"create"},
+					After: map[string]any{
+						"name": "/aws/app/known-retention",
+					},
+					AfterUnknown: map[string]any{
+						"retention_in_days": false,
+					},
+				},
+			},
+		}
+		res, err := eval.EvaluatePlanContents(ctx, allPolicies, unknownSnap)
+		if err != nil {
+			t.Fatalf("EvaluatePlanContents(after_unknown) failed: %v", err)
+		}
+		if len(res.Violations) != 2 {
+			t.Fatalf("expected exactly 2 violations (only after_unknown=false resources), got %d: %+v", len(res.Violations), res.Violations)
+		}
+		got := map[string]bool{}
+		for _, v := range res.Violations {
+			got[v.RuleID+"|"+v.ResourceAddress] = true
+		}
+		for _, want := range []string{
+			"aws-cloudtrail-log-validation|aws_cloudtrail.known_missing_validation",
+			"aws-cloudwatch-log-retention|aws_cloudwatch_log_group.known_missing_retention",
+		} {
+			if !got[want] {
+				t.Errorf("expected violation %q, got %+v", want, got)
+			}
 		}
 	})
 }

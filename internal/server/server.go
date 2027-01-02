@@ -3206,6 +3206,27 @@ const builtinFallbackProviderSchema = `{
               "enable_key_rotation": { "type": "bool", "optional": true }
             }
           }
+        },
+        "aws_cloudtrail": {
+          "version": 1,
+          "block": {
+            "attributes": {
+              "id": { "type": "string", "computed": true },
+              "name": { "type": "string", "required": true },
+              "s3_bucket_name": { "type": "string", "required": true },
+              "enable_log_file_validation": { "type": "bool", "optional": true }
+            }
+          }
+        },
+        "aws_cloudwatch_log_group": {
+          "version": 0,
+          "block": {
+            "attributes": {
+              "id": { "type": "string", "computed": true },
+              "name": { "type": "string", "optional": true, "computed": true },
+              "retention_in_days": { "type": "number", "optional": true }
+            }
+          }
         }
       }
     },

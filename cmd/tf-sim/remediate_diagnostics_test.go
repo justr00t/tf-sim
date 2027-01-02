@@ -105,6 +105,17 @@ resource "aws_kms_key" "root_kms" {
   enable_key_rotation = false
 }
 
+resource "aws_cloudtrail" "root_trail" {
+  name                       = "root-audit-trail"
+  s3_bucket_name             = "root-trail-logs"
+  enable_log_file_validation = false
+}
+
+resource "aws_cloudwatch_log_group" "root_log_group" {
+  name              = "/aws/app/root"
+  retention_in_days = 30
+}
+
 resource "google_sql_database_instance" "advisory_sql" {
   name             = "advisory-cloudsql"
   database_version = "POSTGRES_15"
@@ -309,6 +320,33 @@ resource "google_compute_firewall" "bad" {
 				"change": map[string]any{
 					"actions": []string{"create"},
 					"after":   map[string]any{"enable_key_rotation": false},
+				},
+			},
+			{
+				"address": "aws_cloudtrail.root_trail",
+				"mode":    "managed",
+				"type":    "aws_cloudtrail",
+				"name":    "root_trail",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"name":                       "root-audit-trail",
+						"s3_bucket_name":             "root-trail-logs",
+						"enable_log_file_validation": false,
+					},
+				},
+			},
+			{
+				"address": "aws_cloudwatch_log_group.root_log_group",
+				"mode":    "managed",
+				"type":    "aws_cloudwatch_log_group",
+				"name":    "root_log_group",
+				"change": map[string]any{
+					"actions": []string{"create"},
+					"after": map[string]any{
+						"name":              "/aws/app/root",
+						"retention_in_days": 30,
+					},
 				},
 			},
 			{

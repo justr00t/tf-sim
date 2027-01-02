@@ -35,6 +35,7 @@ func TestPackFS_EmbeddedCorpusIntegrity(t *testing.T) {
 		"aws/ebs.rego",
 		"aws/ec2.rego",
 		"aws/kms.rego",
+		"aws/logging.rego",
 		"aws/rds.rego",
 		"aws/s3.rego",
 		"azure/database.rego",
@@ -60,10 +61,10 @@ func TestListPacks_MetadataAndDeterministicOrder(t *testing.T) {
 		files int
 		rules int
 	}{
-		"aws":   {files: 5, rules: 12},
+		"aws":   {files: 6, rules: 14},
 		"azure": {files: 3, rules: 8},
 		"gcp":   {files: 5, rules: 8},
-		"all":   {files: 13, rules: 28},
+		"all":   {files: 14, rules: 30},
 	}
 
 	if len(packs) != len(wantNames) {
@@ -111,7 +112,7 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:           "AWS",
 			packs:          []string{"aws"},
-			wantCount:      5,
+			wantCount:      6,
 			wantPrefixes:   []string{"pack://aws/"},
 			forbidPrefixes: []string{"pack://azure/", "pack://gcp/"},
 		},
@@ -132,19 +133,19 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:         "All",
 			packs:        []string{"all"},
-			wantCount:    13,
+			wantCount:    14,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/", "pack://gcp/"},
 		},
 		{
 			name:         "CaseInsensitiveAndTrimmed",
 			packs:        []string{"  AWS ", "\tAzure\n"},
-			wantCount:    8,
+			wantCount:    9,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/"},
 		},
 		{
 			name:         "CommaSeparated",
 			packs:        []string{"aws,gcp"},
-			wantCount:    10,
+			wantCount:    11,
 			wantPrefixes: []string{"pack://aws/", "pack://gcp/"},
 		},
 		{
@@ -156,13 +157,13 @@ func TestLoadPolicies_EmbeddedPacks(t *testing.T) {
 		{
 			name:         "DuplicateDeduplication_AWSPlusAll",
 			packs:        []string{"aws", "all"},
-			wantCount:    13,
+			wantCount:    14,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/", "pack://gcp/"},
 		},
 		{
 			name:         "DuplicateDeduplication_RepeatedPacks",
 			packs:        []string{"aws,azure", "AWS", "azure"},
-			wantCount:    8,
+			wantCount:    9,
 			wantPrefixes: []string{"pack://aws/", "pack://azure/"},
 		},
 	}
@@ -325,9 +326,9 @@ func TestLoadPolicies_FilesystemAndMixed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadPolicies mixed dir + pack failed: %v", err)
 		}
-		// 5 AWS files from disk + 5 GCP files from embedded PackFS = 10 total.
-		if len(loaded) != 10 {
-			t.Fatalf("expected 10 policies (5 AWS disk + 5 GCP pack), got %d", len(loaded))
+		// 6 AWS files from disk + 5 GCP files from embedded PackFS = 11 total.
+		if len(loaded) != 11 {
+			t.Fatalf("expected 11 policies (6 AWS disk + 5 GCP pack), got %d", len(loaded))
 		}
 
 		var diskCount, packCount int
@@ -338,8 +339,8 @@ func TestLoadPolicies_FilesystemAndMixed(t *testing.T) {
 				diskCount++
 			}
 		}
-		if diskCount != 5 || packCount != 5 {
-			t.Errorf("expected 5 disk and 5 pack://gcp/ policies, got disk=%d pack=%d", diskCount, packCount)
+		if diskCount != 6 || packCount != 5 {
+			t.Errorf("expected 6 disk and 5 pack://gcp/ policies, got disk=%d pack=%d", diskCount, packCount)
 		}
 	})
 
@@ -490,8 +491,8 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPackRules(nil) unexpected error: %v", err)
 	}
-	if len(allRules) != 28 {
-		t.Fatalf("expected 28 total bundled rules, got %d", len(allRules))
+	if len(allRules) != 30 {
+		t.Fatalf("expected 30 total bundled rules, got %d", len(allRules))
 	}
 
 	// Verify deterministic sorting by Pack ASC, RuleID ASC and non-empty extracted metadata.
@@ -531,17 +532,33 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 		t.Errorf("unexpected description for gcp-sql-ssl: %q", gcpSQL.Description)
 	}
 
+	ctLogVal := byID["aws-cloudtrail-log-validation"]
+	if ctLogVal.Pack != "aws" || ctLogVal.Severity != "HIGH" || ctLogVal.ResourceType != "aws_cloudtrail" {
+		t.Errorf("unexpected metadata for aws-cloudtrail-log-validation: %+v", ctLogVal)
+	}
+	if !strings.Contains(ctLogVal.Description, "enable_log_file_validation = true") {
+		t.Errorf("unexpected description for aws-cloudtrail-log-validation: %q", ctLogVal.Description)
+	}
+
+	cwRetention := byID["aws-cloudwatch-log-retention"]
+	if cwRetention.Pack != "aws" || cwRetention.Severity != "HIGH" || cwRetention.ResourceType != "aws_cloudwatch_log_group" {
+		t.Errorf("unexpected metadata for aws-cloudwatch-log-retention: %+v", cwRetention)
+	}
+	if !strings.Contains(cwRetention.Description, "retention_in_days = 90") {
+		t.Errorf("unexpected description for aws-cloudwatch-log-retention: %q", cwRetention.Description)
+	}
+
 	// Filter by single and multiple packs.
 	for _, tc := range []struct {
 		name      string
 		packs     []string
 		wantCount int
 	}{
-		{name: "AWS", packs: []string{"aws"}, wantCount: 12},
+		{name: "AWS", packs: []string{"aws"}, wantCount: 14},
 		{name: "Azure", packs: []string{"azure"}, wantCount: 8},
 		{name: "GCP", packs: []string{"gcp"}, wantCount: 8},
-		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 20},
-		{name: "All", packs: []string{"all"}, wantCount: 28},
+		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 22},
+		{name: "All", packs: []string{"all"}, wantCount: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
