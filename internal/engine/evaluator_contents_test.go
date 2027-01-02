@@ -309,6 +309,7 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 		"azure_fail.json": {
 			{"azure-storage-https", "azurerm_storage_account", true, []string{"https_traffic_only_enabled"}, true},
 			{"azure-storage-tls", "azurerm_storage_account", true, []string{"min_tls_version"}, "TLS1_2"},
+			{"azure-storage-public-access", "azurerm_storage_account", true, []string{"allow_nested_items_to_be_public"}, false},
 			{"azure-mssql-tls", "azurerm_mssql_server", true, []string{"minimum_tls_version"}, "1.2"},
 			{"azure-psql-flex-public", "azurerm_postgresql_flexible_server", true, []string{"public_network_access_enabled"}, false},
 			{"azure-psql-flex-backup", "azurerm_postgresql_flexible_server", true, []string{"backup_retention_days"}, 7},
@@ -1256,6 +1257,121 @@ deny contains v if {
 	}
 	if compileCount.Load() != 5 {
 		t.Fatalf("expected evicted p2 to recompile (compileCount=5), got %d", compileCount.Load())
+	}
+}
+
+func TestEvaluatePlanContents_AzureStoragePublicAccess_EdgeCases(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	azurePolicies, err := policy.LoadPolicies(nil, []string{"azure"})
+	if err != nil {
+		t.Fatalf("LoadPolicies(azure) failed: %v", err)
+	}
+
+	snapshot := &model.PlanSnapshot{
+		SnapshotID: "snap-azure-public-access-edge",
+		RepoName:   "azure-edge-repo",
+		ResourceChanges: []model.ResourceChange{
+			{
+				Address:      "azurerm_storage_account.compliant",
+				Type:         "azurerm_storage_account",
+				Name:         "compliant",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"https_traffic_only_enabled":      true,
+					"min_tls_version":                 "TLS1_2",
+					"allow_nested_items_to_be_public": false,
+				},
+			},
+			{
+				Address:      "azurerm_storage_account.computed_unknown",
+				Type:         "azurerm_storage_account",
+				Name:         "computed_unknown",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"https_traffic_only_enabled": true,
+					"min_tls_version":            "TLS1_2",
+				},
+				AfterUnknown: map[string]any{
+					"allow_nested_items_to_be_public": true,
+				},
+			},
+			{
+				Address:      "azurerm_storage_account.deleted",
+				Type:         "azurerm_storage_account",
+				Name:         "deleted",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"delete"},
+				After: map[string]any{
+					"https_traffic_only_enabled":      false,
+					"min_tls_version":                 "TLS1_0",
+					"allow_nested_items_to_be_public": true,
+				},
+			},
+			{
+				Address:      "azurerm_storage_account.explicit_true",
+				Type:         "azurerm_storage_account",
+				Name:         "explicit_true",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"https_traffic_only_enabled":      true,
+					"min_tls_version":                 "TLS1_2",
+					"allow_nested_items_to_be_public": true,
+				},
+			},
+			{
+				Address:      "azurerm_storage_account.omitted_attr",
+				Type:         "azurerm_storage_account",
+				Name:         "omitted_attr",
+				ProviderName: "registry.terraform.io/hashicorp/azurerm",
+				Actions:      []string{"create"},
+				After: map[string]any{
+					"https_traffic_only_enabled": true,
+					"min_tls_version":            "TLS1_2",
+				},
+			},
+		},
+	}
+
+	eval := engine.NewEvaluator()
+	res, err := eval.EvaluatePlanContents(ctx, azurePolicies, snapshot)
+	if err != nil {
+		t.Fatalf("EvaluatePlanContents failed: %v", err)
+	}
+
+	if len(res.Violations) != 2 {
+		t.Fatalf("expected 2 azure-storage-public-access violations, got %d: %+v", len(res.Violations), res.Violations)
+	}
+
+	gotAddrs := map[string]model.PolicyViolation{}
+	for _, v := range res.Violations {
+		if v.RuleID != "azure-storage-public-access" {
+			t.Errorf("unexpected rule_id %q on %s", v.RuleID, v.ResourceAddress)
+		}
+		if v.Severity != "HIGH" {
+			t.Errorf("expected HIGH severity for %s, got %q", v.ResourceAddress, v.Severity)
+		}
+		if v.Remediation == nil {
+			t.Errorf("expected non-nil remediation for %s", v.ResourceAddress)
+		} else {
+			if len(v.Remediation.AttributePath) != 1 || v.Remediation.AttributePath[0] != "allow_nested_items_to_be_public" {
+				t.Errorf("unexpected remediation attribute_path %v for %s", v.Remediation.AttributePath, v.ResourceAddress)
+			}
+			if v.Remediation.SuggestedVal != false {
+				t.Errorf("unexpected remediation suggested_value %#v for %s", v.Remediation.SuggestedVal, v.ResourceAddress)
+			}
+		}
+		gotAddrs[v.ResourceAddress] = v
+	}
+
+	for _, wantAddr := range []string{"azurerm_storage_account.explicit_true", "azurerm_storage_account.omitted_attr"} {
+		if _, ok := gotAddrs[wantAddr]; !ok {
+			t.Errorf("missing expected violation on %s", wantAddr)
+		}
 	}
 }
 
