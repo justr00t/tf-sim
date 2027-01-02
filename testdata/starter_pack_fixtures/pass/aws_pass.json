@@ -140,6 +140,74 @@
       }
     },
     {
+      "address": "aws_cloudtrail.compliant",
+      "mode": "managed",
+      "type": "aws_cloudtrail",
+      "name": "compliant",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "compliant-audit-trail",
+          "s3_bucket_name": "compliant-cloudtrail-logs",
+          "enable_log_file_validation": true
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudtrail.computed_validation",
+      "mode": "managed",
+      "type": "aws_cloudtrail",
+      "name": "computed_validation",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-audit-trail",
+          "s3_bucket_name": "computed-cloudtrail-logs"
+        },
+        "after_unknown": {
+          "enable_log_file_validation": true
+        }
+      }
+    },
+    {
+      "address": "aws_cloudwatch_log_group.compliant",
+      "mode": "managed",
+      "type": "aws_cloudwatch_log_group",
+      "name": "compliant",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "/aws/app/compliant",
+          "retention_in_days": 90
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudwatch_log_group.computed_retention",
+      "mode": "managed",
+      "type": "aws_cloudwatch_log_group",
+      "name": "computed_retention",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "/aws/app/computed"
+        },
+        "after_unknown": {
+          "retention_in_days": true
+        }
+      }
+    },
+    {
       "address": "aws_s3_bucket_public_access_block.deleted_noncompliant",
       "mode": "managed",
       "type": "aws_s3_bucket_public_access_block",
@@ -273,6 +341,39 @@
         "before": {
           "description": "legacy key",
           "enable_key_rotation": false
+        },
+        "after": null,
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudtrail.deleted_noncompliant",
+      "mode": "managed",
+      "type": "aws_cloudtrail",
+      "name": "deleted_noncompliant",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "legacy-trail",
+          "s3_bucket_name": "legacy-trail-logs",
+          "enable_log_file_validation": false
+        },
+        "after": null,
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudwatch_log_group.deleted_noncompliant",
+      "mode": "managed",
+      "type": "aws_cloudwatch_log_group",
+      "name": "deleted_noncompliant",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "/aws/app/legacy",
+          "retention_in_days": 14
         },
         "after": null,
         "after_unknown": {}

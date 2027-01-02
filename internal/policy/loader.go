@@ -46,7 +46,7 @@ var bundledCloudPacks = []packSpec{
 	{
 		name:        "aws",
 		provider:    "aws",
-		description: "AWS v5 security guardrails (S3, RDS, EBS, EC2, KMS)",
+		description: "AWS v5 security guardrails (S3, RDS, EBS, EC2, KMS, CloudTrail, CloudWatch)",
 	},
 	{
 		name:        "azure",

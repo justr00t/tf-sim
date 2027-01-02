@@ -246,6 +246,70 @@
       }
     },
     {
+      "address": "aws_cloudtrail.explicit_bad",
+      "mode": "managed",
+      "type": "aws_cloudtrail",
+      "name": "explicit_bad",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "bad-audit-trail",
+          "s3_bucket_name": "bad-trail-logs",
+          "enable_log_file_validation": false
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudtrail.missing_attrs",
+      "mode": "managed",
+      "type": "aws_cloudtrail",
+      "name": "missing_attrs",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "missing-audit-trail",
+          "s3_bucket_name": "missing-trail-logs"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudwatch_log_group.explicit_bad",
+      "mode": "managed",
+      "type": "aws_cloudwatch_log_group",
+      "name": "explicit_bad",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "/aws/app/bad-retention",
+          "retention_in_days": 30
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudwatch_log_group.missing_attrs",
+      "mode": "managed",
+      "type": "aws_cloudwatch_log_group",
+      "name": "missing_attrs",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "/aws/app/missing-retention"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
       "address": "aws_ebs_volume.deleted_bad",
       "mode": "managed",
       "type": "aws_ebs_volume",
@@ -262,6 +326,46 @@
           "availability_zone": "us-east-1a",
           "size": 10,
           "encrypted": false
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudtrail.deleted_bad",
+      "mode": "managed",
+      "type": "aws_cloudtrail",
+      "name": "deleted_bad",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "deleted-trail",
+          "s3_bucket_name": "deleted-trail-logs",
+          "enable_log_file_validation": false
+        },
+        "after": {
+          "name": "deleted-trail",
+          "s3_bucket_name": "deleted-trail-logs",
+          "enable_log_file_validation": false
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_cloudwatch_log_group.deleted_bad",
+      "mode": "managed",
+      "type": "aws_cloudwatch_log_group",
+      "name": "deleted_bad",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "name": "/aws/app/deleted-logs",
+          "retention_in_days": 14
+        },
+        "after": {
+          "name": "/aws/app/deleted-logs",
+          "retention_in_days": 14
         },
         "after_unknown": {}
       }

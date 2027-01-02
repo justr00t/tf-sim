@@ -1,5 +1,5 @@
 # Starter Policy Pack - AWS Non-Compliant Infrastructure Fixture
-# Covers all 12 AWS starter policy rules (explicit non-compliant + missing attributes)
+# Covers all 14 AWS starter policy rules (explicit non-compliant + missing attributes)
 
 resource "aws_s3_bucket_public_access_block" "explicit_bad" {
   bucket                  = "bad-pab-bucket"
@@ -79,4 +79,24 @@ resource "aws_kms_key" "explicit_bad" {
 
 resource "aws_kms_key" "missing_attrs" {
   description = "missing rotation key"
+}
+
+resource "aws_cloudtrail" "explicit_bad" {
+  name                       = "bad-audit-trail"
+  s3_bucket_name             = "bad-trail-logs"
+  enable_log_file_validation = false
+}
+
+resource "aws_cloudtrail" "missing_attrs" {
+  name           = "missing-audit-trail"
+  s3_bucket_name = "missing-trail-logs"
+}
+
+resource "aws_cloudwatch_log_group" "explicit_bad" {
+  name              = "/aws/app/bad-retention"
+  retention_in_days = 30
+}
+
+resource "aws_cloudwatch_log_group" "missing_attrs" {
+  name = "/aws/app/missing-retention"
 }
