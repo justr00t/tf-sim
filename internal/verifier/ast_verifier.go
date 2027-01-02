@@ -381,7 +381,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 						PolicyFile:   policyPath,
 						Line:         locRow,
 						ResourceType: resType,
-						Message:      fmt.Sprintf("Unknown resource type %q in provider schema", resType),
+						Message:      formatUnknownResourceTypeMessage(resType, schemas),
 						Severity:     "ERROR",
 					})
 				} else {
@@ -419,7 +419,7 @@ func scanRuleResourceTypes(r *ast.Rule, schemas model.ProviderSchemaMap, policyP
 								PolicyFile:   policyPath,
 								Line:         elemRow,
 								ResourceType: resType,
-								Message:      fmt.Sprintf("Unknown resource type %q in provider schema", resType),
+								Message:      formatUnknownResourceTypeMessage(resType, schemas),
 								Severity:     "ERROR",
 							})
 						} else {
@@ -1209,7 +1209,7 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 				Line:         seg.row,
 				ResourceType: resourceType,
 				InvalidPath:  seg.name,
-				Message:      fmt.Sprintf("Attribute or block %q does not exist on resource %q — potential silent fail-open bug", seg.name, resourceType),
+				Message:      formatUnknownSchemaPathMessage(seg.name, resourceType, attributeKeys(curr.Attributes)),
 				Severity:     "ERROR",
 			}
 		}
@@ -1245,7 +1245,7 @@ func validateSchemaPath(policyPath string, resourceType string, segments []segme
 			Line:         seg.row,
 			ResourceType: resourceType,
 			InvalidPath:  seg.name,
-			Message:      fmt.Sprintf("Attribute or block %q does not exist on resource %q — potential silent fail-open bug", seg.name, resourceType),
+			Message:      formatUnknownSchemaPathMessage(seg.name, resourceType, attributeAndBlockKeys(curr)),
 			Severity:     "ERROR",
 		}
 	}

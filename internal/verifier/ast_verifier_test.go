@@ -2399,3 +2399,427 @@ deny contains violation if {
 		}
 	})
 }
+
+func TestVerifyPolicy_TypoSuggestions_AttributesBlocksRemediationAndResourceTypes(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	v := verifier.NewVerifier()
+
+	t.Run("unknown_attribute_https_only_enabled_suggests_https_traffic_only_enabled", func(t *testing.T) {
+		t.Parallel()
+
+		p := parser.NewParser()
+		schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+		schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+		if err != nil {
+			t.Fatalf("LoadProviderSchemas failed: %v", err)
+		}
+
+		policy := model.PolicyContent{
+			Path: "azure_typo.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.change.after.https_only_enabled == false
+	violation := {
+		"rule_id": "AZ-TYPO-001",
+		"severity": "HIGH",
+		"message": "https required",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for unknown attribute")
+		}
+		if len(res.Diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+		}
+		want := `Attribute or block "https_only_enabled" does not exist on resource "azurerm_storage_account" — potential silent fail-open bug (did you mean "https_traffic_only_enabled"?)`
+		if res.Diagnostics[0].Message != want {
+			t.Errorf("got message %q, want %q", res.Diagnostics[0].Message, want)
+		}
+	})
+
+	t.Run("unknown_nested_block_and_nested_attribute", func(t *testing.T) {
+		t.Parallel()
+
+		schemas := model.ProviderSchemaMap{
+			"azurerm_storage_account": {
+				ResourceType: "azurerm_storage_account",
+				Attributes: map[string]model.AttributeDef{
+					"https_traffic_only_enabled": {Name: "https_traffic_only_enabled", Type: "bool"},
+				},
+				NestedBlocks: map[string]model.ResourceSchema{
+					"network_rules": {
+						ResourceType: "network_rules",
+						Attributes: map[string]model.AttributeDef{
+							"default_action": {Name: "default_action", Type: "string"},
+						},
+					},
+				},
+			},
+		}
+
+		policy := model.PolicyContent{
+			Path: "nested_block_typo.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	rc.change.after.network_rule[0].default_action == "Allow"
+	rc.change.after.network_rules[0].default_acton == "Allow"
+	violation := {
+		"rule_id": "AZ-BLOCK-001",
+		"severity": "HIGH",
+		"message": "nested block typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for unknown nested block and nested attribute")
+		}
+
+		var foundBlockSuggestion, foundNestedAttrSuggestion bool
+		for _, d := range res.Diagnostics {
+			if d.InvalidPath == "network_rule" {
+				foundBlockSuggestion = true
+				want := `(did you mean "network_rules"?)`
+				if !strings.Contains(d.Message, want) {
+					t.Errorf("expected block diagnostic to contain %q, got %q", want, d.Message)
+				}
+			}
+			if d.InvalidPath == "default_acton" {
+				foundNestedAttrSuggestion = true
+				want := `(did you mean "default_action"?)`
+				if !strings.Contains(d.Message, want) {
+					t.Errorf("expected nested attribute diagnostic to contain %q, got %q", want, d.Message)
+				}
+			}
+		}
+		if !foundBlockSuggestion || !foundNestedAttrSuggestion {
+			t.Errorf("expected both block and nested attribute suggestions, got: %+v", res.Diagnostics)
+		}
+	})
+
+	t.Run("unknown_remediation_leaf_suggests_attributes_only", func(t *testing.T) {
+		t.Parallel()
+
+		schemas := model.ProviderSchemaMap{
+			"custom_storage": {
+				ResourceType: "custom_storage",
+				Attributes: map[string]model.AttributeDef{
+					"https_traffic_only_enabled": {Name: "https_traffic_only_enabled", Type: "bool"},
+				},
+				NestedBlocks: map[string]model.ResourceSchema{
+					"network_rules": {
+						ResourceType: "network_rules",
+						Attributes: map[string]model.AttributeDef{
+							"default_action": {Name: "default_action", Type: "string"},
+						},
+					},
+				},
+			},
+		}
+
+		policy := model.PolicyContent{
+			Path: "remediation_leaf_typo.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "custom_storage"
+	violation := {
+		"rule_id": "REM-TYPO-001",
+		"severity": "HIGH",
+		"message": "remediation attr typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["https_only_enabled"],
+			"suggested_value": true,
+		},
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "custom_storage"
+	violation := {
+		"rule_id": "REM-TYPO-002",
+		"severity": "HIGH",
+		"message": "remediation leaf close to nested block only",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["network_rule"],
+			"suggested_value": "Deny",
+		},
+	}
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for unknown remediation leaves")
+		}
+
+		var foundAttrLeaf, foundBlockNearLeaf bool
+		for _, d := range res.Diagnostics {
+			if d.InvalidPath == "https_only_enabled" {
+				foundAttrLeaf = true
+				want := `(did you mean "https_traffic_only_enabled"?)`
+				if !strings.Contains(d.Message, want) {
+					t.Errorf("expected remediation leaf diagnostic to contain %q, got %q", want, d.Message)
+				}
+			}
+			if d.InvalidPath == "network_rule" {
+				foundBlockNearLeaf = true
+				if strings.Contains(d.Message, "did you mean") {
+					t.Errorf("expected remediation leaf not to suggest nested block, got %q", d.Message)
+				}
+			}
+		}
+		if !foundAttrLeaf || !foundBlockNearLeaf {
+			t.Errorf("expected diagnostics for both remediation leaves, got: %+v", res.Diagnostics)
+		}
+	})
+
+	t.Run("unknown_resource_type_equality_and_membership", func(t *testing.T) {
+		t.Parallel()
+
+		schemas := model.ProviderSchemaMap{
+			"aws_s3_bucket": {
+				ResourceType: "aws_s3_bucket",
+				Attributes:   map[string]model.AttributeDef{"acl": {Name: "acl", Type: "string"}},
+			},
+			"azurerm_storage_account": {
+				ResourceType: "azurerm_storage_account",
+				Attributes:   map[string]model.AttributeDef{"name": {Name: "name", Type: "string"}},
+			},
+		}
+
+		policy := model.PolicyContent{
+			Path: "resource_type_typo.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_buckt"
+	violation := {
+		"rule_id": "RT-EQ-001",
+		"severity": "HIGH",
+		"message": "eq typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type in ["azurerm_storage_accnt", "totally_unrelated_xyz"]
+	violation := {
+		"rule_id": "RT-IN-001",
+		"severity": "HIGH",
+		"message": "in typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		}
+
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for unknown resource types")
+		}
+
+		wantByType := map[string]string{
+			"aws_s3_buckt":          `Unknown resource type "aws_s3_buckt" in provider schema (did you mean "aws_s3_bucket"?)`,
+			"azurerm_storage_accnt": `Unknown resource type "azurerm_storage_accnt" in provider schema (did you mean "azurerm_storage_account"?)`,
+			"totally_unrelated_xyz": `Unknown resource type "totally_unrelated_xyz" in provider schema`,
+		}
+		seen := make(map[string]bool)
+		for _, d := range res.Diagnostics {
+			if want, ok := wantByType[d.ResourceType]; ok {
+				seen[d.ResourceType] = true
+				if d.Message != want {
+					t.Errorf("resource type %q: got message %q, want %q", d.ResourceType, d.Message, want)
+				}
+			}
+		}
+		if len(seen) != len(wantByType) {
+			t.Errorf("expected diagnostics for %d resource types, saw %d: %+v", len(wantByType), len(seen), res.Diagnostics)
+		}
+	})
+
+	t.Run("deterministic_tie_breaking_and_no_suggestion_for_distant_names", func(t *testing.T) {
+		t.Parallel()
+
+		schemas := model.ProviderSchemaMap{
+			"custom_resource": {
+				ResourceType: "custom_resource",
+				Attributes: map[string]model.AttributeDef{
+					"mode_c": {Name: "mode_c", Type: "string"},
+					"mode_a": {Name: "mode_a", Type: "string"},
+					"mode_b": {Name: "mode_b", Type: "string"},
+				},
+			},
+		}
+
+		policy := model.PolicyContent{
+			Path: "tie_break.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "custom_resource"
+	rc.change.after.mode_x == "on"
+	rc.change.after.completely_unrelated_field == true
+	violation := {
+		"rule_id": "TIE-001",
+		"severity": "HIGH",
+		"message": "tie break",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		}
+
+		// Run multiple iterations to ensure map iteration order cannot affect tie-breaking.
+		for range 20 {
+			res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+			}
+			if res.Valid {
+				t.Fatal("expected Valid == false")
+			}
+
+			var foundTie, foundDistant bool
+			for _, d := range res.Diagnostics {
+				if d.InvalidPath == "mode_x" {
+					foundTie = true
+					want := `Attribute or block "mode_x" does not exist on resource "custom_resource" — potential silent fail-open bug (did you mean "mode_a"?)`
+					if d.Message != want {
+						t.Fatalf("tie-breaking nondeterministic: got %q, want %q", d.Message, want)
+					}
+				}
+				if d.InvalidPath == "completely_unrelated_field" {
+					foundDistant = true
+					if strings.Contains(d.Message, "did you mean") {
+						t.Fatalf("expected no suggestion for distant name, got %q", d.Message)
+					}
+				}
+			}
+			if !foundTie || !foundDistant {
+				t.Fatalf("expected both tie-break and distant diagnostics, got: %+v", res.Diagnostics)
+			}
+		}
+	})
+
+	t.Run("empty_schema_map_and_empty_resource_schema_emit_no_suggestion", func(t *testing.T) {
+		t.Parallel()
+
+		policy := model.PolicyContent{
+			Path: "empty_schema.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "empty_resource"
+	rc.change.after.missing_attr == true
+	violation := {
+		"rule_id": "EMPTY-001",
+		"severity": "HIGH",
+		"message": "empty schema",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+		"remediation": {
+			"attribute_path": ["missing_leaf"],
+			"suggested_value": true,
+		},
+	}
+}
+`),
+		}
+
+		// Empty ProviderSchemaMap skips schema checks without panicking.
+		resEmptyMap, err := v.VerifyPolicyContents(ctx, policy, model.ProviderSchemaMap{})
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents with empty schema map returned unexpected error: %v", err)
+		}
+		if !resEmptyMap.Valid || len(resEmptyMap.Diagnostics) != 0 {
+			t.Errorf("expected Valid == true with 0 diagnostics for empty schema map, got Valid=%v diags=%+v", resEmptyMap.Valid, resEmptyMap.Diagnostics)
+		}
+
+		// Resource schema with empty Attributes and NestedBlocks emits base messages without suggestions.
+		schemas := model.ProviderSchemaMap{
+			"empty_resource": {
+				ResourceType: "empty_resource",
+			},
+		}
+		res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+		if err != nil {
+			t.Fatalf("VerifyPolicyContents returned unexpected error: %v", err)
+		}
+		if res.Valid {
+			t.Fatal("expected Valid == false for unknown attributes on empty resource schema")
+		}
+		if len(res.Diagnostics) != 2 {
+			t.Fatalf("expected 2 diagnostics, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+		}
+		for _, d := range res.Diagnostics {
+			if strings.Contains(d.Message, "did you mean") {
+				t.Errorf("expected no suggestion for empty resource schema, got %q", d.Message)
+			}
+		}
+	})
+}
