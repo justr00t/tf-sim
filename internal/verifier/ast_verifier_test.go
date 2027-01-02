@@ -3959,3 +3959,436 @@ deny contains msg if {
 		t.Fatalf("expected Valid == true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
 	}
 }
+
+func TestVerifyPolicy_ScopedComprehensionsAndEvery(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	type expectedDiag struct {
+		line         int
+		resourceType string
+		invalidPath  string
+	}
+
+	tests := []struct {
+		name      string
+		policy    string
+		wantValid bool
+		wantDiags []expectedDiag
+	}{
+		{
+			name: "array_comprehension_term_and_body_typos",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	bad := [r.bad_term_attr |
+		some r in rc.change.after.logging
+		r.bad_body_attr == "x"
+	]
+	count(bad) > 0
+	msg := {
+		"rule_id": "TEST-ARR-001",
+		"severity": "HIGH",
+		"message": "array comp typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 8, resourceType: "aws_s3_bucket", invalidPath: "bad_term_attr"},
+				{line: 10, resourceType: "aws_s3_bucket", invalidPath: "bad_body_attr"},
+			},
+		},
+		{
+			name: "array_comprehension_valid_chained_out_of_order",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	algs := [d.sse_algorithm |
+		d = rule.apply_server_side_encryption_by_default[0]
+		rule = ssec.rule[0]
+		ssec = rc.change.after.server_side_encryption_configuration[0]
+	]
+	count(algs) == 0
+	msg := {
+		"rule_id": "TEST-ARR-002",
+		"severity": "HIGH",
+		"message": "valid chained array comp",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: true,
+		},
+		{
+			name: "set_comprehension_term_and_body_typos",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	bad := {v.bad_set_term |
+		some v in rc.change.after.versioning
+		v.bad_set_body == true
+	}
+	count(bad) > 0
+	msg := {
+		"rule_id": "TEST-SET-001",
+		"severity": "HIGH",
+		"message": "set comp typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 8, resourceType: "aws_s3_bucket", invalidPath: "bad_set_term"},
+				{line: 10, resourceType: "aws_s3_bucket", invalidPath: "bad_set_body"},
+			},
+		},
+		{
+			name: "set_comprehension_valid",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	enabled_vals := {v.enabled |
+		some v in rc.change.after.versioning
+		v.mfa_delete == false
+	}
+	count(enabled_vals) > 0
+	msg := {
+		"rule_id": "TEST-SET-002",
+		"severity": "HIGH",
+		"message": "valid set comp",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: true,
+		},
+		{
+			name: "object_comprehension_key_value_and_body_typos",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	bad := {l.bad_obj_key: l.bad_obj_val |
+		some l in rc.change.after.logging
+		l.bad_obj_body == "logs/"
+	}
+	count(bad) > 0
+	msg := {
+		"rule_id": "TEST-OBJ-001",
+		"severity": "HIGH",
+		"message": "obj comp typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 8, resourceType: "aws_s3_bucket", invalidPath: "bad_obj_key"},
+				{line: 8, resourceType: "aws_s3_bucket", invalidPath: "bad_obj_val"},
+				{line: 10, resourceType: "aws_s3_bucket", invalidPath: "bad_obj_body"},
+			},
+		},
+		{
+			name: "object_comprehension_valid",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	mapping := {l.target_bucket: l.target_prefix |
+		some l in rc.change.after.logging
+		l.target_bucket != ""
+	}
+	count(mapping) == 0
+	msg := {
+		"rule_id": "TEST-OBJ-002",
+		"severity": "HIGH",
+		"message": "valid obj comp",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: true,
+		},
+		{
+			name: "rule_head_comprehension_typo",
+			policy: `package tfsim
+
+import rego.v1
+
+bad_targets(rc) := [l.bad_head_attr | some l in rc.change.after.logging]
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	targets := bad_targets(rc)
+	count(targets) > 0
+	msg := {
+		"rule_id": "TEST-HEAD-001",
+		"severity": "HIGH",
+		"message": "head comp typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 5, resourceType: "aws_s3_bucket", invalidPath: "bad_head_attr"},
+			},
+		},
+		{
+			name: "every_single_var_kv_wildcard_and_var_domain_typos",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	every l in rc.change.after.logging {
+		l.bad_single_every == "x"
+	}
+	every idx, v in rc.change.after.versioning {
+		idx >= 0
+		v.bad_kv_every == true
+	}
+	every _, v2 in rc.change.after.versioning {
+		v2.bad_wild_every == true
+	}
+	logs := rc.change.after.logging
+	every l2 in logs {
+		l2.bad_var_domain == "y"
+	}
+	msg := {
+		"rule_id": "TEST-EVERY-001",
+		"severity": "HIGH",
+		"message": "every typos",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 9, resourceType: "aws_s3_bucket", invalidPath: "bad_single_every"},
+				{line: 13, resourceType: "aws_s3_bucket", invalidPath: "bad_kv_every"},
+				{line: 16, resourceType: "aws_s3_bucket", invalidPath: "bad_wild_every"},
+				{line: 20, resourceType: "aws_s3_bucket", invalidPath: "bad_var_domain"},
+			},
+		},
+		{
+			name: "every_domain_typo",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	every r in rc.change.after.bad_domain_block {
+		r != null
+	}
+	msg := {
+		"rule_id": "TEST-EVERY-002",
+		"severity": "HIGH",
+		"message": "every domain typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 8, resourceType: "aws_s3_bucket", invalidPath: "bad_domain_block"},
+			},
+		},
+		{
+			name: "every_valid_nested",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	every ssec in rc.change.after.server_side_encryption_configuration {
+		every rule in ssec.rule {
+			rule.bucket_key_enabled == true
+			every def in rule.apply_server_side_encryption_by_default {
+				def.sse_algorithm == "aws:kms"
+			}
+		}
+	}
+	msg := {
+		"rule_id": "TEST-EVERY-003",
+		"severity": "HIGH",
+		"message": "valid nested every",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: true,
+		},
+		{
+			name: "nested_comprehension_in_every_and_every_in_comprehension",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	every ssec in rc.change.after.server_side_encryption_configuration {
+		bad_algs := [d.bad_nested_comp |
+			some r in ssec.rule
+			some d in r.apply_server_side_encryption_by_default
+		]
+		count(bad_algs) > 0
+	}
+	bad_ssecs := [ssec |
+		some ssec in rc.change.after.server_side_encryption_configuration
+		every r in ssec.rule {
+			r.bad_nested_every == true
+		}
+	]
+	count(bad_ssecs) > 0
+	msg := {
+		"rule_id": "TEST-NESTED-001",
+		"severity": "HIGH",
+		"message": "nested comp and every",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 9, resourceType: "aws_s3_bucket", invalidPath: "bad_nested_comp"},
+				{line: 18, resourceType: "aws_s3_bucket", invalidPath: "bad_nested_every"},
+			},
+		},
+		{
+			name: "shadowing_no_leak_and_no_false_positives",
+			policy: `package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	some r in rc.change.after.logging
+	r.target_bucket != ""
+	every r in [{"non_schema_every_val": "x"}] {
+		r.non_schema_every_val == "x"
+	}
+	every r, v in rc.change.after.versioning {
+		r.non_schema_every_key == "y"
+		v.enabled == true
+	}
+	non_schema := [r.non_schema_comp_val |
+		some r in [{"non_schema_comp_val": "c"}]
+	]
+	count(non_schema) >= 0
+	leaked := [x.target_bucket | some x in rc.change.after.logging]
+	count(leaked) >= 0
+	x := {"custom_key": "ok"}
+	x.custom_key == "ok"
+	r.bad_after_shadow == "z"
+	msg := {
+		"rule_id": "TEST-SHADOW-001",
+		"severity": "HIGH",
+		"message": "shadowing test",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`,
+			wantValid: false,
+			wantDiags: []expectedDiag{
+				{line: 25, resourceType: "aws_s3_bucket", invalidPath: "bad_after_shadow"},
+			},
+		},
+	}
+
+	v := verifier.NewVerifier()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			res, err := v.VerifyPolicyContents(ctx, model.PolicyContent{
+				Path:    tc.name + ".rego",
+				Content: []byte(tc.policy),
+			}, schemas)
+			if err != nil {
+				t.Fatalf("VerifyPolicyContents failed: %v", err)
+			}
+			if res.Valid != tc.wantValid {
+				t.Fatalf("Valid = %v, want %v; diagnostics: %+v", res.Valid, tc.wantValid, res.Diagnostics)
+			}
+			if len(res.Diagnostics) != len(tc.wantDiags) {
+				t.Fatalf("got %d diagnostics, want %d: %+v", len(res.Diagnostics), len(tc.wantDiags), res.Diagnostics)
+			}
+			for i, want := range tc.wantDiags {
+				got := res.Diagnostics[i]
+				if got.Line != want.line || got.ResourceType != want.resourceType || got.InvalidPath != want.invalidPath {
+					t.Errorf("diag[%d] = {Line:%d, ResourceType:%q, InvalidPath:%q}, want {Line:%d, ResourceType:%q, InvalidPath:%q} (msg: %q)",
+						i, got.Line, got.ResourceType, got.InvalidPath, want.line, want.resourceType, want.invalidPath, got.Message)
+				}
+				if got.Severity != "ERROR" {
+					t.Errorf("diag[%d].Severity = %q, want ERROR", i, got.Severity)
+				}
+			}
+		})
+	}
+}
