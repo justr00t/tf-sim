@@ -1143,20 +1143,19 @@
       }).join('');
     } else {
       code.innerHTML = [
-        ['1', 'package tfsim', ''],
-        ['3', 'import rego.v1', ''],
-        ['42', '# Azure Storage Account: Require HTTPS traffic only enabled', ''],
-        ['43', 'deny contains violation if {', ''],
-        ['44', '  some rc in input.resource_changes', ''],
-        ['45', '  rc.type == "azurerm_storage_account"', ''],
-        ['47', '  rc.change.after.https_traffic_only_enabled == false', ''],
-        ['48', '  violation := {"rule_id": "AZURE-STORAGE-HTTPS-001", "severity": "HIGH"}', ''],
-        ['61', '}', '']
+        ['1', 'package tfsim'],
+        ['3', 'import rego.v1'],
+        ['42', '# Azure Storage Account: Require HTTPS traffic only enabled'],
+        ['43', 'deny contains violation if {'],
+        ['44', '  some rc in input.resource_changes'],
+        ['45', '  rc.type == "azurerm_storage_account"'],
+        ['47', '  rc.change.after.https_traffic_only_enabled == false'],
+        ['48', '  violation := {"rule_id": "AZURE-STORAGE-HTTPS-001", "severity": "HIGH"}'],
+        ['61', '}']
       ].map(function (l) {
         return renderCodeLine({
           id: 'rego-line-' + l[0],
           dataLine: l[0],
-          extraClass: l[2],
           lineNumber: l[0],
           text: l[1]
         });
@@ -1887,8 +1886,6 @@
     const mode = trigger.getAttribute('data-open-loader');
     if (mode === 'open') {
       setLoaderDrawerOpen(true, trigger);
-    } else if (mode === 'close') {
-      setLoaderDrawerOpen(false);
     } else {
       setLoaderDrawerOpen(undefined, trigger);
     }
