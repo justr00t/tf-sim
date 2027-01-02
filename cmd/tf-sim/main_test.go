@@ -1500,6 +1500,45 @@ func TestCLI_InvalidSeverityAndExceptionsFlags_ReturnExitError2(t *testing.T) {
 	}
 }
 
+func TestCLI_SeverityValidatedBeforeExceptions(t *testing.T) {
+	ctx := context.Background()
+	policyPath := filepath.Join("..", "..", "testdata", "policies", "storage_encryption.rego")
+	planPath := filepath.Join("..", "..", "testdata", "plans", "aws_s3_unencrypted.json")
+	plansDir := filepath.Join("..", "..", "testdata", "plans")
+	missingYAML := filepath.Join(t.TempDir(), "nonexistent.yaml")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "Eval_InvalidSeverityBeforeMissingExceptions",
+			args: []string{"eval", "--policy", policyPath, "--plan", planPath, "--fail-on-severity", "INVALID", "--exceptions", missingYAML},
+		},
+		{
+			name: "Backtest_InvalidSeverityBeforeMissingExceptions",
+			args: []string{"backtest", "--policy", policyPath, "--plans-dir", plansDir, "--fail-on-severity", "INVALID", "--exceptions", missingYAML},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, tc.args, &stdout, &stderr)
+			if code != ExitError {
+				t.Fatalf("%s: expected ExitError (%d), got %d; stderr: %s", tc.name, ExitError, code, stderr.String())
+			}
+			errMsg := stderr.String()
+			if !strings.Contains(errMsg, "severity") {
+				t.Errorf("%s: expected severity threshold error first, got: %s", tc.name, errMsg)
+			}
+			if strings.Contains(errMsg, "loading exceptions") {
+				t.Errorf("%s: expected severity error before exceptions error, got: %s", tc.name, errMsg)
+			}
+		})
+	}
+}
+
 func TestCLI_WarnEntrypointAndFailOnWarn(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()

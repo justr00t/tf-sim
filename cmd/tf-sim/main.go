@@ -110,16 +110,84 @@ func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	return rootCmd
 }
 
+type policyOutputOptions struct {
+	policyPaths []string
+	packNames   []string
+	dataPaths   []string
+	format      string
+	outputs     []string
+}
+
+func (o *policyOutputOptions) bindFlags(cmd *cobra.Command, defaultFormat string) {
+	cmd.Flags().StringSliceVar(&o.policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
+	cmd.Flags().StringSliceVar(&o.packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
+	cmd.Flags().StringSliceVarP(&o.dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
+	cmd.Flags().StringVar(&o.format, "format", defaultFormat, "Output format (table|json|markdown|sarif|junit)")
+	cmd.Flags().StringArrayVar(&o.outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
+}
+
+func (o *policyOutputOptions) load(cmd *cobra.Command) ([]outputTarget, []model.PolicyContent, map[string]any, error) {
+	targets, err := resolveOutputTargets(cmd, o.format, o.outputs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	loadedPolicies, err := policy.LoadPolicies(o.policyPaths, o.packNames)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("loading policies: %w", err)
+	}
+	extData, err := loadOptionalData(cmd, o.dataPaths)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return targets, loadedPolicies, extData, nil
+}
+
+type evalFilterOptions struct {
+	rulePatterns     []string
+	skipRulePatterns []string
+	exceptionsPath   string
+	includeNoOp      bool
+}
+
+func (o *evalFilterOptions) bindFlags(cmd *cobra.Command, includeNoOpHelp, exceptionsHelp string) {
+	cmd.Flags().StringSliceVar(&o.rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
+	cmd.Flags().StringSliceVar(&o.skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
+	cmd.Flags().BoolVar(&o.includeNoOp, "include-no-op", false, includeNoOpHelp)
+	cmd.Flags().StringVar(&o.exceptionsPath, "exceptions", "", exceptionsHelp)
+}
+
+func (o *evalFilterOptions) load(cmd *cobra.Command) (*policy.ExceptionSet, *policy.RuleFilter, error) {
+	excSet, err := loadOptionalExceptions(cmd, o.exceptionsPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	ruleFilter, err := loadOptionalRuleFilter(cmd, o.rulePatterns, o.skipRulePatterns)
+	if err != nil {
+		return nil, nil, err
+	}
+	return excSet, ruleFilter, nil
+}
+
+type severityThresholdOptions struct {
+	failOnSeverity string
+	failOnWarn     bool
+}
+
+func (o *severityThresholdOptions) bindFlags(cmd *cobra.Command, severityHelp, warnHelp string) {
+	cmd.Flags().StringVar(&o.failOnSeverity, "fail-on-severity", model.SeverityLow, severityHelp)
+	cmd.Flags().BoolVar(&o.failOnWarn, "fail-on-warn", false, warnHelp)
+}
+
+func (o *severityThresholdOptions) parse() (string, error) {
+	return policy.ParseSeverityThreshold(o.failOnSeverity)
+}
+
 func newVerifyCmd(stdout io.Writer) *cobra.Command {
 	var (
-		policyPaths  []string
-		packNames    []string
-		dataPaths    []string
+		policyOpts   policyOutputOptions
 		schemaPath   string
 		passFixtures []string
 		failFixtures []string
-		format       string
-		outputs      []string
 	)
 
 	cmd := &cobra.Command{
@@ -128,15 +196,7 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			targets, err := resolveOutputTargets(cmd, format, outputs)
-			if err != nil {
-				return err
-			}
-			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
-			if err != nil {
-				return fmt.Errorf("loading policies: %w", err)
-			}
-			extData, err := loadOptionalData(cmd, dataPaths)
+			targets, loadedPolicies, extData, err := policyOpts.load(cmd)
 			if err != nil {
 				return err
 			}
@@ -170,33 +230,21 @@ func newVerifyCmd(stdout io.Writer) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
-	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
-	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
+	policyOpts.bindFlags(cmd, report.FormatTable)
 	cmd.Flags().StringVar(&schemaPath, "schema", "", "Path to the Terraform provider schema JSON file")
 	cmd.Flags().StringSliceVar(&passFixtures, "pass-fixtures", nil, "Path(s) to compliant Terraform plan JSON file(s) or directory that must pass policy evaluation (0 violations)")
 	cmd.Flags().StringSliceVar(&failFixtures, "fail-fixtures", nil, "Path(s) to non-compliant Terraform plan JSON file(s) or directory that must trigger policy violations (>= 1 violation)")
-	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
-	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
 
 	return cmd
 }
 
 func newEvalCmd(stdout io.Writer) *cobra.Command {
 	var (
-		policyPaths      []string
-		packNames        []string
-		dataPaths        []string
-		rulePatterns     []string
-		skipRulePatterns []string
-		planPath         string
-		repoName         string
-		format           string
-		outputs          []string
-		includeNoOp      bool
-		failOnSeverity   string
-		failOnWarn       bool
-		exceptionsPath   string
+		policyOpts   policyOutputOptions
+		severityOpts severityThresholdOptions
+		filterOpts   evalFilterOptions
+		planPath     string
+		repoName     string
 	)
 
 	cmd := &cobra.Command{
@@ -205,27 +253,15 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			targets, err := resolveOutputTargets(cmd, format, outputs)
+			targets, loadedPolicies, extData, err := policyOpts.load(cmd)
 			if err != nil {
 				return err
 			}
-			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
-			if err != nil {
-				return fmt.Errorf("loading policies: %w", err)
-			}
-			extData, err := loadOptionalData(cmd, dataPaths)
+			threshold, err := severityOpts.parse()
 			if err != nil {
 				return err
 			}
-			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
-			if err != nil {
-				return err
-			}
-			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
-			if err != nil {
-				return err
-			}
-			ruleFilter, err := loadOptionalRuleFilter(cmd, rulePatterns, skipRulePatterns)
+			excSet, ruleFilter, err := filterOpts.load(cmd)
 			if err != nil {
 				return err
 			}
@@ -233,7 +269,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("--plan is required")
 			}
 
-			p := parser.NewParser(parser.WithIncludeNoOp(includeNoOp))
+			p := parser.NewParser(parser.WithIncludeNoOp(filterOpts.includeNoOp))
 			snapshot, err := loadPlanSnapshot(ctx, cmd, p, planPath, repoName)
 			if err != nil {
 				return err
@@ -241,7 +277,7 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 			ev := engine.NewEvaluator(
 				engine.WithFailOnSeverity(threshold),
-				engine.WithFailOnWarn(failOnWarn),
+				engine.WithFailOnWarn(severityOpts.failOnWarn),
 				engine.WithExceptions(excSet),
 				engine.WithData(extData),
 				engine.WithRuleFilter(ruleFilter),
@@ -264,19 +300,11 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
-	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
-	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
-	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
-	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
+	policyOpts.bindFlags(cmd, report.FormatTable)
+	severityOpts.bindFlags(cmd, "Minimum violation severity to fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)", "Treat unwaived warnings from Rego warn rules as evaluation failures (exit code 1)")
+	filterOpts.bindFlags(cmd, "Include no-op resource changes when evaluating plans", "Optional path to YAML or JSON policy exceptions/waivers file")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem, or 'stdin' when reading from stdin)")
-	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
-	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
-	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans")
-	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
-	cmd.Flags().BoolVar(&failOnWarn, "fail-on-warn", false, "Treat unwaived warnings from Rego warn rules as evaluation failures (exit code 1)")
-	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
 	_ = cmd.MarkFlagRequired("plan")
 
 	return cmd
@@ -284,19 +312,11 @@ func newEvalCmd(stdout io.Writer) *cobra.Command {
 
 func newBacktestCmd(stdout io.Writer) *cobra.Command {
 	var (
-		policyPaths      []string
-		packNames        []string
-		dataPaths        []string
-		rulePatterns     []string
-		skipRulePatterns []string
-		plansDir         string
-		concurrency      int
-		format           string
-		outputs          []string
-		includeNoOp      bool
-		failOnSeverity   string
-		failOnWarn       bool
-		exceptionsPath   string
+		policyOpts   policyOutputOptions
+		severityOpts severityThresholdOptions
+		filterOpts   evalFilterOptions
+		plansDir     string
+		concurrency  int
 	)
 
 	cmd := &cobra.Command{
@@ -305,27 +325,15 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			targets, err := resolveOutputTargets(cmd, format, outputs)
+			targets, loadedPolicies, extData, err := policyOpts.load(cmd)
 			if err != nil {
 				return err
 			}
-			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
-			if err != nil {
-				return fmt.Errorf("loading policies: %w", err)
-			}
-			extData, err := loadOptionalData(cmd, dataPaths)
+			threshold, err := severityOpts.parse()
 			if err != nil {
 				return err
 			}
-			threshold, err := policy.ParseSeverityThreshold(failOnSeverity)
-			if err != nil {
-				return err
-			}
-			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
-			if err != nil {
-				return err
-			}
-			ruleFilter, err := loadOptionalRuleFilter(cmd, rulePatterns, skipRulePatterns)
+			excSet, ruleFilter, err := filterOpts.load(cmd)
 			if err != nil {
 				return err
 			}
@@ -334,9 +342,9 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 			}
 
 			opts := []backtest.Option{
-				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(includeNoOp))),
+				backtest.WithParser(parser.NewParser(parser.WithIncludeNoOp(filterOpts.includeNoOp))),
 				backtest.WithFailOnSeverity(threshold),
-				backtest.WithFailOnWarn(failOnWarn),
+				backtest.WithFailOnWarn(severityOpts.failOnWarn),
 				backtest.WithExceptions(excSet),
 				backtest.WithData(extData),
 				backtest.WithRuleFilter(ruleFilter),
@@ -369,19 +377,11 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
-	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
-	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
-	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
-	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
+	policyOpts.bindFlags(cmd, report.FormatTable)
+	severityOpts.bindFlags(cmd, "Minimum violation severity to count a plan as blocked and fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)", "Count plans with unwaived warnings as blocked and fail with exit code 1")
+	filterOpts.bindFlags(cmd, "Include no-op resource changes when loading historical plans", "Optional path to YAML or JSON policy exceptions/waivers file")
 	cmd.Flags().StringVar(&plansDir, "plans-dir", "", "Directory containing historical Terraform plan JSON files")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Worker pool concurrency (defaults to runtime.NumCPU())")
-	cmd.Flags().StringVar(&format, "format", report.FormatTable, "Output format (table|json|markdown|sarif|junit)")
-	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
-	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when loading historical plans")
-	cmd.Flags().StringVar(&failOnSeverity, "fail-on-severity", model.SeverityLow, "Minimum violation severity to count a plan as blocked and fail with exit code 1 (LOW|MEDIUM|HIGH|CRITICAL)")
-	cmd.Flags().BoolVar(&failOnWarn, "fail-on-warn", false, "Count plans with unwaived warnings as blocked and fail with exit code 1")
-	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file")
 	_ = cmd.MarkFlagRequired("plans-dir")
 
 	return cmd
@@ -389,21 +389,14 @@ func newBacktestCmd(stdout io.Writer) *cobra.Command {
 
 func newRemediateCmd(stdout io.Writer) *cobra.Command {
 	var (
-		policyPaths      []string
-		packNames        []string
-		dataPaths        []string
-		rulePatterns     []string
-		skipRulePatterns []string
-		planPath         string
-		tfDir            string
-		repoRoot         string
-		repoName         string
-		writeFlag        bool
-		includeSkipped   bool
-		includeNoOp      bool
-		exceptionsPath   string
-		format           string
-		outputs          []string
+		policyOpts     policyOutputOptions
+		filterOpts     evalFilterOptions
+		planPath       string
+		tfDir          string
+		repoRoot       string
+		repoName       string
+		writeFlag      bool
+		includeSkipped bool
 	)
 
 	cmd := &cobra.Command{
@@ -412,23 +405,11 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			targets, err := resolveOutputTargets(cmd, format, outputs)
+			targets, loadedPolicies, extData, err := policyOpts.load(cmd)
 			if err != nil {
 				return err
 			}
-			loadedPolicies, err := policy.LoadPolicies(policyPaths, packNames)
-			if err != nil {
-				return fmt.Errorf("loading policies: %w", err)
-			}
-			extData, err := loadOptionalData(cmd, dataPaths)
-			if err != nil {
-				return err
-			}
-			excSet, err := loadOptionalExceptions(cmd, exceptionsPath)
-			if err != nil {
-				return err
-			}
-			ruleFilter, err := loadOptionalRuleFilter(cmd, rulePatterns, skipRulePatterns)
+			excSet, ruleFilter, err := filterOpts.load(cmd)
 			if err != nil {
 				return err
 			}
@@ -439,7 +420,7 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 				return fmt.Errorf("--tf-dir is required")
 			}
 
-			p := parser.NewParser(parser.WithIncludeNoOp(includeNoOp))
+			p := parser.NewParser(parser.WithIncludeNoOp(filterOpts.includeNoOp))
 			snapshot, err := loadPlanSnapshot(ctx, cmd, p, planPath, repoName)
 			if err != nil {
 				return err
@@ -478,21 +459,14 @@ func newRemediateCmd(stdout io.Writer) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringSliceVar(&policyPaths, "policy", nil, "Path(s) to Rego policy file(s) (.rego) or directory(ies)")
-	cmd.Flags().StringSliceVar(&packNames, "pack", nil, "Bundled starter policy pack(s) to include (aws, azure, gcp, all)")
-	cmd.Flags().StringSliceVarP(&dataPaths, "data", "d", nil, "Path(s) to external JSON/YAML data file(s) or directory(ies) loaded into OPA data.*")
-	cmd.Flags().StringSliceVar(&rulePatterns, "rule", nil, "Rule ID(s) or wildcard pattern(s) to include (repeatable, comma-separated)")
-	cmd.Flags().StringSliceVar(&skipRulePatterns, "skip-rule", nil, "Rule ID(s) or wildcard pattern(s) to exclude (repeatable, comma-separated)")
+	policyOpts.bindFlags(cmd, report.FormatMarkdown)
+	filterOpts.bindFlags(cmd, "Include no-op resource changes when evaluating plans for remediation", "Optional path to YAML or JSON policy exceptions/waivers file (excludes active-waived violations from patching)")
 	cmd.Flags().StringVar(&planPath, "plan", "", "Path to Terraform plan JSON file (or '-' for stdin)")
 	cmd.Flags().StringVar(&tfDir, "tf-dir", "", "Directory containing Terraform (.tf) source files")
 	cmd.Flags().StringVar(&repoRoot, "repo-root", "", "Optional repository root boundary for resolving sibling local modules and emitting repo-relative diff paths (defaults to --tf-dir)")
 	cmd.Flags().StringVar(&repoName, "repo", "", "Repository name for reporting (defaults to plan filename stem, or 'stdin' when reading from stdin)")
 	cmd.Flags().BoolVar(&writeFlag, "write", false, "Write patched HCL changes back to .tf files in-place")
 	cmd.Flags().BoolVar(&includeSkipped, "include-skipped", false, "Include skipped/manual-review diagnostics and summary envelope in --format json output")
-	cmd.Flags().BoolVar(&includeNoOp, "include-no-op", false, "Include no-op resource changes when evaluating plans for remediation")
-	cmd.Flags().StringVar(&exceptionsPath, "exceptions", "", "Optional path to YAML or JSON policy exceptions/waivers file (excludes active-waived violations from patching)")
-	cmd.Flags().StringVar(&format, "format", report.FormatMarkdown, "Output format (table|json|markdown|sarif|junit)")
-	cmd.Flags().StringArrayVar(&outputs, "output", nil, "Repeatable output target in <format>[=<path>] syntax (omit path or use '-' for stdout; formats: table|json|markdown|sarif|junit)")
 	_ = cmd.MarkFlagRequired("plan")
 	_ = cmd.MarkFlagRequired("tf-dir")
 

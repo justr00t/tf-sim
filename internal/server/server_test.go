@@ -396,7 +396,7 @@ func TestServer_CLIPreviewFlagsMatchCobraDefinitions(t *testing.T) {
 	// Verify Cobra flag definitions exist in cmd/tf-sim/main.go for all three stages.
 	for _, flagDef := range []string{
 		`StringVar(&plansDir, "plans-dir"`,
-		`StringSliceVar(&policyPaths, "policy"`,
+		`StringSliceVar(&o.policyPaths, "policy"`,
 		`StringVar(&schemaPath, "schema"`,
 		`StringVar(&planPath, "plan"`,
 		`StringVar(&tfDir, "tf-dir"`,
