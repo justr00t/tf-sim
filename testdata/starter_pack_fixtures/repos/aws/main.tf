@@ -1,5 +1,5 @@
 # Starter Policy Pack - AWS Non-Compliant Infrastructure Fixture
-# Covers all 12 AWS starter policy rules (explicit non-compliant + missing attributes)
+# Covers all 13 AWS starter policy rules (explicit non-compliant + missing attributes)
 
 resource "aws_s3_bucket_public_access_block" "explicit_bad" {
   bucket                  = "bad-pab-bucket"
@@ -65,6 +65,10 @@ resource "aws_instance" "explicit_bad" {
   ami           = "ami-0123456789abcdef0"
   instance_type = "t3.micro"
   ebs_optimized = false
+
+  metadata_options {
+    http_tokens = "optional"
+  }
 }
 
 resource "aws_instance" "missing_attrs" {
