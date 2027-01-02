@@ -2216,3 +2216,526 @@ warn contains msg if {
 		t.Errorf("expected both fixture:pass and fixture:fail diagnostics, got: %+v", resSwap.Diagnostics)
 	}
 }
+
+func TestVerifyPoliciesContents_MultiHopTypeNarrowingHelpers_Probe4a(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policies := []model.PolicyContent{
+		{
+			Path: "helpers.rego",
+			Content: []byte(`package tfsim.helpers
+
+import rego.v1
+
+check_s3(rc) if {
+	rc.type == "aws_s3_bucket"
+	has_bad_kms(rc)
+}
+
+has_bad_kms(rc) if {
+	rc.change.after.kms_master_key_idd == "bad"
+}
+`),
+		},
+		{
+			Path: "policy.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+import data.tfsim.helpers as h
+
+deny contains msg if {
+	some rc in input.resource_changes
+	h.check_s3(rc)
+	msg := {
+		"rule_id": "AWS-S3-4A-001",
+		"severity": "HIGH",
+		"message": "S3 bucket bad kms",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		},
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPoliciesContents(ctx, policies, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPoliciesContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for multi-hop type-narrowing helper typo (probe 4a)")
+	}
+
+	found := false
+	for _, d := range res.Diagnostics {
+		if d.PolicyFile == "helpers.rego" &&
+			d.Line == 11 &&
+			d.Severity == "ERROR" &&
+			d.ResourceType == "aws_s3_bucket" &&
+			d.InvalidPath == "kms_master_key_idd" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected ERROR diagnostic at helpers.rego:11 for aws_s3_bucket.kms_master_key_idd, got: %+v", res.Diagnostics)
+	}
+}
+
+func TestVerifyPoliciesContents_SubPathAndAfterHelperArgs_Probe4b(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "subpath_helpers.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+has_bad_after(after) if {
+	after.nonexistent_after_attr == true
+}
+
+has_bad_before(before) if {
+	before.nonexistent_before_attr == true
+}
+
+has_bad_unknown(unk) if {
+	unk.nonexistent_unknown_attr == true
+}
+
+has_bad_ssec(ssec) if {
+	some r in ssec.rule
+	r.bad_nested_rule_attr == true
+}
+
+has_bad_local_after(a) if {
+	a.bad_local_after_attr == true
+}
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	has_bad_after(rc.change.after)
+	has_bad_before(rc.change.before)
+	has_bad_unknown(rc.change.after_unknown)
+	after := rc.change.after
+	has_bad_local_after(after)
+	some ssec in rc.change.after.server_side_encryption_configuration
+	has_bad_ssec(ssec)
+	msg := {
+		"rule_id": "AWS-S3-4B-001",
+		"severity": "HIGH",
+		"message": "S3 bucket subpath helper typos",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for sub-path helper typos (probe 4b)")
+	}
+
+	expected := map[string]int{
+		"nonexistent_after_attr":   6,
+		"nonexistent_before_attr":  10,
+		"nonexistent_unknown_attr": 14,
+		"bad_nested_rule_attr":     19,
+		"bad_local_after_attr":     23,
+	}
+	seen := make(map[string]bool)
+	for _, d := range res.Diagnostics {
+		if wantLine, ok := expected[d.InvalidPath]; ok {
+			if d.PolicyFile == "subpath_helpers.rego" &&
+				d.Line == wantLine &&
+				d.Severity == "ERROR" &&
+				d.ResourceType == "aws_s3_bucket" {
+				seen[d.InvalidPath] = true
+			}
+		}
+	}
+	for attr, line := range expected {
+		if !seen[attr] {
+			t.Errorf("expected ERROR diagnostic at subpath_helpers.rego:%d for aws_s3_bucket.%s; got: %+v", line, attr, res.Diagnostics)
+		}
+	}
+}
+
+func TestVerifyPoliciesContents_PartialSetSummaries_Probe4c(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policies := []model.PolicyContent{
+		{
+			Path: "filters.rego",
+			Content: []byte(`package tfsim.filters
+
+import rego.v1
+
+s3_buckets contains rc if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+}
+
+s3_afters contains rc.change.after if {
+	some rc in s3_buckets
+}
+`),
+		},
+		{
+			Path: "policy.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+import data.tfsim.filters as f
+
+local_azure_storage contains rc if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+}
+
+check_after(after) if {
+	after.bad_chained_helper_attr == true
+}
+
+deny contains msg if {
+	some rc in f.s3_buckets
+	rc.change.after.bad_imported_set_attr == true
+	check_after(rc.change.after)
+	msg := {
+		"rule_id": "AWS-S3-4C-001",
+		"severity": "HIGH",
+		"message": "Imported partial-set consumer typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains msg if {
+	some rc in local_azure_storage
+	rc.change.after.bad_local_set_attr == true
+	msg := {
+		"rule_id": "AZURE-4C-002",
+		"severity": "HIGH",
+		"message": "Local partial-set consumer typo",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+
+deny contains msg if {
+	some after in f.s3_afters
+	after.bad_after_set_attr == true
+	msg := {
+		"rule_id": "AWS-S3-4C-003",
+		"severity": "HIGH",
+		"message": "Sub-path partial-set consumer typo",
+		"resource_address": "aws_s3_bucket.example",
+		"resource_type": "aws_s3_bucket",
+		"resource_name": "example",
+	}
+}
+`),
+		},
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPoliciesContents(ctx, policies, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPoliciesContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for partial-set consumer typos (probe 4c)")
+	}
+
+	type wantDiag struct {
+		resType string
+		line    int
+	}
+	expected := map[string]wantDiag{
+		"bad_chained_helper_attr": {resType: "aws_s3_bucket", line: 12},
+		"bad_imported_set_attr":   {resType: "aws_s3_bucket", line: 17},
+		"bad_local_set_attr":      {resType: "azurerm_storage_account", line: 31},
+		"bad_after_set_attr":      {resType: "aws_s3_bucket", line: 44},
+	}
+	seen := make(map[string]bool)
+	for _, d := range res.Diagnostics {
+		if want, ok := expected[d.InvalidPath]; ok {
+			if d.PolicyFile == "policy.rego" &&
+				d.Line == want.line &&
+				d.Severity == "ERROR" &&
+				d.ResourceType == want.resType {
+				seen[d.InvalidPath] = true
+			}
+		}
+	}
+	for attr, want := range expected {
+		if !seen[attr] {
+			t.Errorf("expected ERROR diagnostic at policy.rego:%d for %s.%s; got: %+v", want.line, want.resType, attr, res.Diagnostics)
+		}
+	}
+}
+
+func TestVerifyPoliciesContents_CyclicAndMutuallyRecursiveHelpersTerminate(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "recursive_helpers.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+ping(rc) if {
+	rc.type == "aws_s3_bucket"
+	pong(rc)
+}
+
+pong(rc) if {
+	rc.change.after.bad_recursive_attr == true
+	ping(rc)
+}
+
+grow(x) if {
+	grow(x.rule)
+}
+
+deny contains msg if {
+	some rc in input.resource_changes
+	ping(rc)
+	rc.type == "aws_s3_bucket"
+	some ssec in rc.change.after.server_side_encryption_configuration
+	grow(ssec)
+	msg := {
+		"rule_id": "AWS-REC-001",
+		"severity": "HIGH",
+		"message": "recursive helper test",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for cyclic/mutually recursive helpers")
+	}
+
+	foundRecursion := false
+	for _, d := range res.Diagnostics {
+		if d.PolicyFile == "recursive_helpers.rego" &&
+			d.Severity == "ERROR" &&
+			strings.Contains(strings.ToLower(d.Message), "recursive") {
+			foundRecursion = true
+		}
+	}
+	if !foundRecursion {
+		t.Fatalf("expected ERROR recursion diagnostic, got: %+v", res.Diagnostics)
+	}
+}
+
+func TestVerifyPoliciesContents_DiamondHelperAndMultiClausePartialSetConvergence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "diamond.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+storage_resources contains rc if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+}
+
+storage_resources contains rc if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+}
+
+branch_a(rc) if {
+	leaf_check(rc.change.after)
+}
+
+branch_b(rc) if {
+	leaf_check(rc.change.after)
+}
+
+leaf_check(after) if {
+	after.shared_typo_attr == true
+}
+
+deny contains msg if {
+	some rc in storage_resources
+	branch_a(rc)
+	branch_b(rc)
+	msg := {
+		"rule_id": "MULTI-DIAMOND-001",
+		"severity": "HIGH",
+		"message": "diamond helper check",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for diamond helper typo")
+	}
+
+	// Expect exactly 2 deduplicated diagnostics in deterministic ResourceType order:
+	// aws_s3_bucket then azurerm_storage_account, both at line 24.
+	if len(res.Diagnostics) != 2 {
+		t.Fatalf("expected 2 deduplicated diagnostics, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
+	}
+	if res.Diagnostics[0].ResourceType != "aws_s3_bucket" || res.Diagnostics[0].InvalidPath != "shared_typo_attr" || res.Diagnostics[0].Line != 24 {
+		t.Errorf("unexpected first diagnostic: %+v", res.Diagnostics[0])
+	}
+	if res.Diagnostics[1].ResourceType != "azurerm_storage_account" || res.Diagnostics[1].InvalidPath != "shared_typo_attr" || res.Diagnostics[1].Line != 24 {
+		t.Errorf("unexpected second diagnostic: %+v", res.Diagnostics[1])
+	}
+}
+
+func TestVerifyPoliciesContents_ValidModularPatternsAndUntypedArgs(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policies := []model.PolicyContent{
+		{
+			Path: "helpers.rego",
+			Content: []byte(`package tfsim.helpers
+
+import rego.v1
+
+s3_buckets contains rc if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+}
+
+check_s3_narrowed(rc) if {
+	rc.type == "aws_s3_bucket"
+	has_valid_sse(rc.change.after)
+}
+
+has_valid_sse(after) if {
+	some ssec in after.server_side_encryption_configuration
+	has_valid_rule(ssec)
+}
+
+has_valid_rule(ssec) if {
+	some r in ssec.rule
+	some d in r.apply_server_side_encryption_by_default
+	d.sse_algorithm in ["aws:kms", "AES256"]
+}
+
+# Helper called with non-resource / untyped values must not produce false positives.
+is_prod_label(val) if {
+	val.env == "prod"
+}
+`),
+		},
+		{
+			Path: "policy.rego",
+			Content: []byte(`package tfsim
+
+import rego.v1
+import data.tfsim.helpers as h
+
+deny contains msg if {
+	some rc in h.s3_buckets
+	not h.check_s3_narrowed(rc)
+	meta := {"env": "prod"}
+	h.is_prod_label(meta)
+	rc.change.after.bucket != ""
+	msg := {
+		"rule_id": "AWS-S3-VALID-MODULAR-001",
+		"severity": "HIGH",
+		"message": "S3 bucket missing SSE",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+		},
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPoliciesContents(ctx, policies, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPoliciesContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true and 0 diagnostics for valid modular policy, got Valid=%v, diags=%+v", res.Valid, res.Diagnostics)
+	}
+}
+
