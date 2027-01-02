@@ -321,6 +321,7 @@ func TestEvaluatePlanContents_StarterPackAll28RulesAndRemediationSpecs(t *testin
 			{"gcp-storage-public", "google_storage_bucket", true, []string{"public_access_prevention"}, "enforced"},
 			{"gcp-sql-ssl", "google_sql_database_instance", false, nil, nil},
 			{"gcp-sql-backup", "google_sql_database_instance", false, nil, nil},
+			{"gcp-sql-public-ip", "google_sql_database_instance", false, nil, nil},
 			{"gcp-compute-shielded", "google_compute_instance", true, []string{"shielded_instance_config", "enable_secure_boot"}, true},
 			{"gcp-compute-ip-fwd", "google_compute_instance", true, []string{"can_ip_forward"}, false},
 			{"gcp-kms-rotation", "google_kms_crypto_key", true, []string{"rotation_period"}, "7776000s"},
@@ -1256,6 +1257,213 @@ deny contains v if {
 	}
 	if compileCount.Load() != 5 {
 		t.Fatalf("expected evicted p2 to recompile (compileCount=5), got %d", compileCount.Load())
+	}
+}
+
+func TestEvaluatePlanContents_GCPSQLPublicIP_EdgeCases(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	gcpPolicies, err := policy.LoadPolicies(nil, []string{"gcp"})
+	if err != nil {
+		t.Fatalf("LoadPolicies(gcp) failed: %v", err)
+	}
+	eval := engine.NewEvaluator()
+
+	tests := []struct {
+		name          string
+		rc            model.ResourceChange
+		wantViolation bool
+	}{
+		{
+			name: "ExplicitFalse_Passes",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.private",
+				Type:    "google_sql_database_instance",
+				Name:    "private",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration":     []any{map[string]any{"ipv4_enabled": false, "ssl_mode": "ENCRYPTED_ONLY"}},
+						"backup_configuration": []any{map[string]any{"enabled": true}},
+					}},
+				},
+			},
+			wantViolation: false,
+		},
+		{
+			name: "ExplicitTrue_FailsCriticalAdvisory",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.public",
+				Type:    "google_sql_database_instance",
+				Name:    "public",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration":     []any{map[string]any{"ipv4_enabled": true, "ssl_mode": "ENCRYPTED_ONLY"}},
+						"backup_configuration": []any{map[string]any{"enabled": true}},
+					}},
+				},
+			},
+			wantViolation: true,
+		},
+		{
+			name: "OmittedIPv4Enabled_FailsClosed",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.omitted_ipv4",
+				Type:    "google_sql_database_instance",
+				Name:    "omitted_ipv4",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration":     []any{map[string]any{"ssl_mode": "ENCRYPTED_ONLY"}},
+						"backup_configuration": []any{map[string]any{"enabled": true}},
+					}},
+				},
+			},
+			wantViolation: true,
+		},
+		{
+			name: "MissingIPConfiguration_FailsClosed",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.missing_ip_cfg",
+				Type:    "google_sql_database_instance",
+				Name:    "missing_ip_cfg",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"tier": "db-f1-micro",
+					}},
+				},
+			},
+			wantViolation: true,
+		},
+		{
+			name: "MissingSettings_FailsClosed",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.missing_settings",
+				Type:    "google_sql_database_instance",
+				Name:    "missing_settings",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"name": "missing-settings",
+				},
+			},
+			wantViolation: true,
+		},
+		{
+			name: "DeleteOnly_Passes",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.deleted",
+				Type:    "google_sql_database_instance",
+				Name:    "deleted",
+				Actions: []string{"delete"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration": []any{map[string]any{"ipv4_enabled": true}},
+					}},
+				},
+			},
+			wantViolation: false,
+		},
+		{
+			name: "AfterUnknown_SettingsTrue_Passes",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.unknown_settings",
+				Type:    "google_sql_database_instance",
+				Name:    "unknown_settings",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration":     []any{map[string]any{"ssl_mode": "ENCRYPTED_ONLY"}},
+						"backup_configuration": []any{map[string]any{"enabled": true}},
+					}},
+				},
+				AfterUnknown: map[string]any{
+					"settings": true,
+				},
+			},
+			wantViolation: false,
+		},
+		{
+			name: "AfterUnknown_IPConfigurationTrue_Passes",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.unknown_ip_cfg",
+				Type:    "google_sql_database_instance",
+				Name:    "unknown_ip_cfg",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration":     []any{map[string]any{"ssl_mode": "ENCRYPTED_ONLY"}},
+						"backup_configuration": []any{map[string]any{"enabled": true}},
+					}},
+				},
+				AfterUnknown: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration": true,
+					}},
+				},
+			},
+			wantViolation: false,
+		},
+		{
+			name: "AfterUnknown_IPv4EnabledTrue_Passes",
+			rc: model.ResourceChange{
+				Address: "google_sql_database_instance.unknown_ipv4",
+				Type:    "google_sql_database_instance",
+				Name:    "unknown_ipv4",
+				Actions: []string{"create"},
+				After: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration":     []any{map[string]any{"ssl_mode": "ENCRYPTED_ONLY"}},
+						"backup_configuration": []any{map[string]any{"enabled": true}},
+					}},
+				},
+				AfterUnknown: map[string]any{
+					"settings": []any{map[string]any{
+						"ip_configuration": []any{map[string]any{"ipv4_enabled": true}},
+					}},
+				},
+			},
+			wantViolation: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			snap := &model.PlanSnapshot{
+				SnapshotID:      "sql-public-ip-" + tc.name,
+				RepoName:        "gcp-sql-test",
+				ResourceChanges: []model.ResourceChange{tc.rc},
+			}
+			res, err := eval.EvaluatePlanContents(ctx, gcpPolicies, snap)
+			if err != nil {
+				t.Fatalf("EvaluatePlanContents failed: %v", err)
+			}
+
+			var found *model.PolicyViolation
+			for i := range res.Violations {
+				if res.Violations[i].RuleID == "gcp-sql-public-ip" {
+					found = &res.Violations[i]
+					break
+				}
+			}
+
+			if tc.wantViolation {
+				if found == nil {
+					t.Fatalf("expected gcp-sql-public-ip violation, got none (all violations: %+v)", res.Violations)
+				}
+				if found.Severity != "CRITICAL" {
+					t.Errorf("expected severity CRITICAL, got %q", found.Severity)
+				}
+				if found.Remediation != nil {
+					t.Errorf("expected nil Remediation for advisory rule, got %+v", found.Remediation)
+				}
+			} else if found != nil {
+				t.Errorf("expected no gcp-sql-public-ip violation, got %+v", found)
+			}
+		})
 	}
 }
 

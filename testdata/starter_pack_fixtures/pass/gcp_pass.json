@@ -43,6 +43,7 @@
               "tier": "db-f1-micro",
               "ip_configuration": [
                 {
+                  "ipv4_enabled": false,
                   "ssl_mode": "ENCRYPTED_ONLY"
                 }
               ],
@@ -55,6 +56,48 @@
           ]
         },
         "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_sql_database_instance.computed_ip_config",
+      "mode": "managed",
+      "type": "google_sql_database_instance",
+      "name": "computed_ip_config",
+      "provider_name": "registry.terraform.io/hashicorp/google",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "computed-cloudsql",
+          "database_version": "POSTGRES_15",
+          "region": "us-central1",
+          "settings": [
+            {
+              "tier": "db-f1-micro",
+              "ip_configuration": [
+                {
+                  "ssl_mode": "ENCRYPTED_ONLY"
+                }
+              ],
+              "backup_configuration": [
+                {
+                  "enabled": true
+                }
+              ]
+            }
+          ]
+        },
+        "after_unknown": {
+          "settings": [
+            {
+              "ip_configuration": [
+                {
+                  "ipv4_enabled": true
+                }
+              ]
+            }
+          ]
+        }
       }
     },
     {

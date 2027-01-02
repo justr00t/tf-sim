@@ -481,7 +481,7 @@ resource "google_compute_firewall" "bad" {
 	}
 
 	// Verify 26 auto-patchable rules (12 AWS + 8 Azure + 6 GCP) were patched.
-	advisoryRules := map[string]bool{"gcp-sql-ssl": true, "gcp-sql-backup": true}
+	advisoryRules := map[string]bool{"gcp-sql-ssl": true, "gcp-sql-backup": true, "gcp-sql-public-ip": true}
 	var expected26 []string
 	expected26 = append(expected26, allAWSRuleIDs...)
 	expected26 = append(expected26, allAzureRuleIDs...)
@@ -496,7 +496,7 @@ resource "google_compute_firewall" "bad" {
 		}
 	}
 
-	// Verify skipped diagnostics cover the 2 advisory Cloud SQL rules, external module, and var.* expression.
+	// Verify skipped diagnostics cover the 3 advisory Cloud SQL rules, external module, and var.* expression.
 	skippedByRuleAndAddr := map[string]model.RemediationDiagnostic{}
 	for _, d := range rep.Skipped {
 		skippedByRuleAndAddr[d.RuleID+"|"+d.ResourceAddress] = d
@@ -506,6 +506,9 @@ resource "google_compute_firewall" "bad" {
 	}
 	if d, ok := skippedByRuleAndAddr["gcp-sql-backup|google_sql_database_instance.advisory_sql"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
 		t.Errorf("expected missing_remediation_metadata for gcp-sql-backup, got %+v", d)
+	}
+	if d, ok := skippedByRuleAndAddr["gcp-sql-public-ip|google_sql_database_instance.advisory_sql"]; !ok || d.Reason != model.SkipReasonMissingRemediationMetadata {
+		t.Errorf("expected missing_remediation_metadata for gcp-sql-public-ip, got %+v", d)
 	}
 	if d, ok := skippedByRuleAndAddr["aws-ebs-encrypt|module.ext_s3.aws_ebs_volume.ext_vol"]; !ok || d.Reason != model.SkipReasonExternalModuleSource {
 		t.Errorf("expected external_module_source for module.ext_s3, got %+v", d)

@@ -59,6 +59,7 @@
               "tier": "db-f1-micro",
               "ip_configuration": [
                 {
+                  "ipv4_enabled": true,
                   "ssl_mode": "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
                 }
               ],

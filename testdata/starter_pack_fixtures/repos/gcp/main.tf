@@ -1,5 +1,5 @@
 # Starter Policy Pack - GCP Non-Compliant Infrastructure Fixture
-# Covers all 6 patchable GCP rules + 2 non-patchable Cloud SQL rules
+# Covers all 6 patchable GCP rules + 3 non-patchable Cloud SQL rules
 
 resource "google_storage_bucket" "explicit_bad" {
   name                        = "bad-gcs-bucket"
@@ -13,7 +13,7 @@ resource "google_storage_bucket" "missing_attrs" {
   location = "US"
 }
 
-# Non-patchable Cloud SQL resources (remediate must cleanly skip gcp-sql-ssl and gcp-sql-backup)
+# Non-patchable Cloud SQL resources (remediate must cleanly skip gcp-sql-ssl, gcp-sql-backup, and gcp-sql-public-ip)
 resource "google_sql_database_instance" "explicit_bad" {
   name             = "bad-cloudsql"
   database_version = "POSTGRES_15"
@@ -23,7 +23,8 @@ resource "google_sql_database_instance" "explicit_bad" {
     tier = "db-f1-micro"
 
     ip_configuration {
-      ssl_mode = "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
+      ipv4_enabled = true
+      ssl_mode     = "ALLOW_UNENCRYPTED_AND_ENCRYPTED"
     }
 
     backup_configuration {

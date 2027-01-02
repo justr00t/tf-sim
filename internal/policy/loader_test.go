@@ -62,8 +62,8 @@ func TestListPacks_MetadataAndDeterministicOrder(t *testing.T) {
 	}{
 		"aws":   {files: 5, rules: 12},
 		"azure": {files: 3, rules: 8},
-		"gcp":   {files: 5, rules: 8},
-		"all":   {files: 13, rules: 28},
+		"gcp":   {files: 5, rules: 9},
+		"all":   {files: 13, rules: 29},
 	}
 
 	if len(packs) != len(wantNames) {
@@ -490,8 +490,8 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPackRules(nil) unexpected error: %v", err)
 	}
-	if len(allRules) != 28 {
-		t.Fatalf("expected 28 total bundled rules, got %d", len(allRules))
+	if len(allRules) != 29 {
+		t.Fatalf("expected 29 total bundled rules, got %d", len(allRules))
 	}
 
 	// Verify deterministic sorting by Pack ASC, RuleID ASC and non-empty extracted metadata.
@@ -539,9 +539,9 @@ func TestListPackRules_AllAndFiltered(t *testing.T) {
 	}{
 		{name: "AWS", packs: []string{"aws"}, wantCount: 12},
 		{name: "Azure", packs: []string{"azure"}, wantCount: 8},
-		{name: "GCP", packs: []string{"gcp"}, wantCount: 8},
-		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 20},
-		{name: "All", packs: []string{"all"}, wantCount: 28},
+		{name: "GCP", packs: []string{"gcp"}, wantCount: 9},
+		{name: "AWSAndGCP", packs: []string{"aws,gcp"}, wantCount: 21},
+		{name: "All", packs: []string{"all"}, wantCount: 29},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
