@@ -122,9 +122,7 @@ body {
   background-color: var(--error-3);
 }
 
-.status-msg.status-msg-error,
-#upload-status-msg.status-msg-error,
-#cfg-paths-status-msg.status-msg-error {
+.status-msg.status-msg-error {
   background-color: var(--error-3);
   border-color: var(--error-9);
   color: var(--error-11);
@@ -179,7 +177,7 @@ main#main-content:focus:not(:focus-visible) {
   outline: none;
 }
 
-.tabular, table, td, th, .metric-val, .code-ln, .badge-stamp, .mono-val {
+.tabular, table, td, th, .code-ln, .badge-stamp, .mono-val {
   font-variant-numeric: tabular-nums;
 }
 
@@ -308,8 +306,7 @@ span.kv-val {
 button.tactile-btn,
 button.state-pill,
 button.stage-tab,
-button.deep-link-btn,
-select.tactile-select {
+button.deep-link-btn {
   font-family: var(--font-sans);
   font-size: var(--text-xs);
   font-weight: 600;
@@ -582,10 +579,6 @@ nav.stage-nav-bar #cli-cmd-preview {
   max-width: 100%;
 }
 
-.cli-preview-group {
-  align-items: center;
-}
-
 button.tactile-btn.cli-copy-btn {
   padding: 0.25rem 0.6rem;
   font-family: var(--font-mono);
@@ -759,8 +752,7 @@ table.swiss-matrix td.verdict-cell {
   gap: 0.35rem;
 }
 
-.cell-actions,
-.row-actions {
+.cell-actions {
   display: flex;
   align-items: center;
   gap: 0.55rem;
@@ -778,8 +770,7 @@ table.swiss-matrix tbody tr:focus-within th {
   background-color: var(--accent-bg-subtle);
 }
 
-table.swiss-matrix .cell-actions button:focus-visible,
-table.swiss-matrix .row-actions button:focus-visible {
+table.swiss-matrix .cell-actions button:focus-visible {
   outline: 2px solid var(--text);
   outline-offset: 3px;
 }
@@ -1230,7 +1221,6 @@ textarea.rego-live-textarea::placeholder {
 
   span.kv-val,
   .context-strip span.kv-val,
-  #cli-cmd-preview,
   nav.stage-nav-bar #cli-cmd-preview,
   button.tactile-btn,
   button.state-pill,
