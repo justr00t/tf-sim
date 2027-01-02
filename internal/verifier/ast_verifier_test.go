@@ -2788,6 +2788,390 @@ deny contains msg if {
 	}
 }
 
+func TestVerifyPolicy_VariableAliases(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "var_aliases.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+check_aliased_helper(res) if {
+	res.change.after.bad_helper_alias_attr == true
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	r := rc
+	r2 := r
+	r.change.after.https_only_enabled == false
+	check_aliased_helper(r2)
+	violation := {
+		"rule_id": "AZ-ALIAS-001",
+		"severity": "HIGH",
+		"message": "HTTPS only required",
+		"resource_address": r.address,
+		"resource_type": r.type,
+		"resource_name": r.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for aliased resource typos, got true")
+	}
+
+	type wantDiag struct {
+		line         int
+		resourceType string
+		invalidPath  string
+	}
+	want := []wantDiag{
+		{line: 6, resourceType: "azurerm_storage_account", invalidPath: "bad_helper_alias_attr"},
+		{line: 14, resourceType: "azurerm_storage_account", invalidPath: "https_only_enabled"},
+	}
+
+	if len(res.Diagnostics) != len(want) {
+		t.Fatalf("expected %d diagnostics, got %d: %+v", len(want), len(res.Diagnostics), res.Diagnostics)
+	}
+	for i, w := range want {
+		d := res.Diagnostics[i]
+		if d.Line != w.line || d.ResourceType != w.resourceType || d.InvalidPath != w.invalidPath {
+			t.Errorf("diag[%d] = {Line:%d ResourceType:%q InvalidPath:%q}, want {Line:%d ResourceType:%q InvalidPath:%q}",
+				i, d.Line, d.ResourceType, d.InvalidPath, w.line, w.resourceType, w.invalidPath)
+		}
+	}
+}
+
+func TestVerifyPolicy_PreStatePathBindings(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	v := verifier.NewVerifier()
+
+	// 1. Valid pre-state binding with plan metadata (ch.actions) and valid schema attribute produces zero diagnostics.
+	validPolicy := model.PolicyContent{
+		Path: "pre_state_valid.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	ch := rc.change
+	"create" in ch.actions
+	ch.actions[0] == "create"
+	ch.after.https_traffic_only_enabled == false
+	violation := {
+		"rule_id": "AZ-PRESTATE-OK",
+		"severity": "HIGH",
+		"message": "HTTPS only required",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+	resValid, err := v.VerifyPolicyContents(ctx, validPolicy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents(validPolicy) failed: %v", err)
+	}
+	if !resValid.Valid || len(resValid.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true and 0 diagnostics for valid ch.actions and ch.after usage, got Valid=%v, diags=%+v", resValid.Valid, resValid.Diagnostics)
+	}
+
+	// 2. Typos accessed via ch := rc.change across after, before, after_unknown, aliased ch2, and a := ch.after are caught with exact lines.
+	invalidPolicy := model.PolicyContent{
+		Path: "pre_state_invalid.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	ch := rc.change
+	ch2 := ch
+	"create" in ch.actions
+	ch.after.https_only_enabled == false
+	ch.before.bad_before_attr == true
+	ch.after_unknown.bad_unknown_attr == true
+	ch2.after.bad_ch2_attr == true
+	a := ch.after
+	a.bad_after_alias_attr == true
+	violation := {
+		"rule_id": "AZ-PRESTATE-BAD",
+		"severity": "HIGH",
+		"message": "HTTPS only required",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+	resInvalid, err := v.VerifyPolicyContents(ctx, invalidPolicy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents(invalidPolicy) failed: %v", err)
+	}
+	if resInvalid.Valid {
+		t.Fatal("expected Valid == false for pre-state binding typos, got true")
+	}
+
+	type wantDiag struct {
+		line         int
+		resourceType string
+		invalidPath  string
+	}
+	want := []wantDiag{
+		{line: 11, resourceType: "azurerm_storage_account", invalidPath: "https_only_enabled"},
+		{line: 12, resourceType: "azurerm_storage_account", invalidPath: "bad_before_attr"},
+		{line: 13, resourceType: "azurerm_storage_account", invalidPath: "bad_unknown_attr"},
+		{line: 14, resourceType: "azurerm_storage_account", invalidPath: "bad_ch2_attr"},
+		{line: 16, resourceType: "azurerm_storage_account", invalidPath: "bad_after_alias_attr"},
+	}
+
+	if len(resInvalid.Diagnostics) != len(want) {
+		t.Fatalf("expected %d diagnostics, got %d: %+v", len(want), len(resInvalid.Diagnostics), resInvalid.Diagnostics)
+	}
+	for i, w := range want {
+		d := resInvalid.Diagnostics[i]
+		if d.Line != w.line || d.ResourceType != w.resourceType || d.InvalidPath != w.invalidPath {
+			t.Errorf("diag[%d] = {Line:%d ResourceType:%q InvalidPath:%q}, want {Line:%d ResourceType:%q InvalidPath:%q}",
+				i, d.Line, d.ResourceType, d.InvalidPath, w.line, w.resourceType, w.invalidPath)
+		}
+	}
+}
+
+func TestVerifyPolicy_RuleHeadKeyAndValueValidation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "rule_heads.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+get_https(rc) := rc.change.after.https_only_enabled
+
+attr_map[rc.change.after.bad_map_key] := rc.change.after.bad_map_val if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+}
+
+deny contains {
+	"rule_id": "AZ-HEAD-001",
+	"severity": "HIGH",
+	"message": a.bad_head_key_attr,
+	"resource_address": rc.address,
+	"resource_type": rc.type,
+	"resource_name": rc.name,
+} if {
+	some rc in input.resource_changes
+	rc.type == "azurerm_storage_account"
+	a := rc.change.after
+	get_https(rc) == false
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for typos in rule head key and value, got true")
+	}
+
+	type wantDiag struct {
+		line         int
+		resourceType string
+		invalidPath  string
+	}
+	want := []wantDiag{
+		{line: 5, resourceType: "azurerm_storage_account", invalidPath: "https_only_enabled"},
+		{line: 7, resourceType: "aws_s3_bucket", invalidPath: "bad_map_key"},
+		{line: 7, resourceType: "aws_s3_bucket", invalidPath: "bad_map_val"},
+		{line: 15, resourceType: "azurerm_storage_account", invalidPath: "bad_head_key_attr"},
+	}
+
+	if len(res.Diagnostics) != len(want) {
+		t.Fatalf("expected %d diagnostics, got %d: %+v", len(want), len(res.Diagnostics), res.Diagnostics)
+	}
+	for i, w := range want {
+		d := res.Diagnostics[i]
+		if d.Line != w.line || d.ResourceType != w.resourceType || d.InvalidPath != w.invalidPath {
+			t.Errorf("diag[%d] = {Line:%d ResourceType:%q InvalidPath:%q}, want {Line:%d ResourceType:%q InvalidPath:%q}",
+				i, d.Line, d.ResourceType, d.InvalidPath, w.line, w.resourceType, w.invalidPath)
+		}
+	}
+}
+
+func TestVerifyPolicy_ElseIfChainsAndBranchIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "else_chains.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+else_branch_helper(res) if {
+	res.change.after.bad_else_helper_attr == true
+}
+
+classify(rc) := "aws" if {
+	rc.type == "aws_s3_bucket"
+	a := rc.change.after
+	a.bucket == "my-bucket"
+} else := "azure" if {
+	rc.type == "azurerm_storage_account"
+	rc.change.after.https_only_enabled == false
+	else_branch_helper(rc)
+} else := "fallback" if {
+	a := {"custom_key": "ok"}
+	a.custom_key == "ok"
+	rc.change.after.bad_fallback_s3_attr == true
+}
+
+deny contains violation if {
+	some rc in input.resource_changes
+	rc.type == "aws_s3_bucket"
+	classify(rc) == "fallback"
+	violation := {
+		"rule_id": "ELSE-001",
+		"severity": "HIGH",
+		"message": "else chain test",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if res.Valid {
+		t.Fatal("expected Valid == false for typos in else-if chain and helper, got true")
+	}
+
+	type wantDiag struct {
+		line         int
+		resourceType string
+		invalidPath  string
+	}
+	want := []wantDiag{
+		{line: 6, resourceType: "azurerm_storage_account", invalidPath: "bad_else_helper_attr"},
+		{line: 15, resourceType: "azurerm_storage_account", invalidPath: "https_only_enabled"},
+		{line: 20, resourceType: "aws_s3_bucket", invalidPath: "bad_fallback_s3_attr"},
+	}
+
+	if len(res.Diagnostics) != len(want) {
+		t.Fatalf("expected %d diagnostics (and no false positive for branch-local custom_key), got %d: %+v", len(want), len(res.Diagnostics), res.Diagnostics)
+	}
+	for i, w := range want {
+		d := res.Diagnostics[i]
+		if d.Line != w.line || d.ResourceType != w.resourceType || d.InvalidPath != w.invalidPath {
+			t.Errorf("diag[%d] = {Line:%d ResourceType:%q InvalidPath:%q}, want {Line:%d ResourceType:%q InvalidPath:%q}",
+				i, d.Line, d.ResourceType, d.InvalidPath, w.line, w.resourceType, w.invalidPath)
+		}
+	}
+}
+
+func TestVerifyPolicy_NegatedAliasAndBindingSkipped(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "negated_alias.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_s3_bucket"
+	other := {"change": {"after": {"custom_field": true}}}
+	not other == rc
+	other.change.after.custom_field == true
+	sub := {"custom_sub": true}
+	not sub == rc.change.after
+	sub.custom_sub == true
+	msg := {
+		"rule_id": "AWS-NEG-ALIAS-001",
+		"severity": "HIGH",
+		"message": "negated equality must not alias or bind",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+	}
+}
+
 func TestVerifyPolicyContents_DataSourceSchemas(t *testing.T) {
 	t.Parallel()
 
