@@ -244,6 +244,9 @@ func formatVerificationSARIF(res *model.VerificationResult) (string, error) {
 		case strings.HasPrefix(d.ResourceType, "fixture:"):
 			ruleID = "TFSIM-VERIFY-FIXTURE"
 			desc = "Policy test fixture assertion failure"
+		case d.ResourceType == "data":
+			ruleID = "TFSIM-VERIFY-DATA"
+			desc = "External OPA data document reference validation error"
 		case d.ResourceType == "":
 			ruleID = "TFSIM-VERIFY-AST"
 			desc = "Rego AST syntax, compilation, or entrypoint error"

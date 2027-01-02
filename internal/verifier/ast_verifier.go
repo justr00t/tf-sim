@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/justr00t/tf-sim/internal/engine"
 	"github.com/justr00t/tf-sim/internal/model"
@@ -24,7 +25,8 @@ type Verifier struct {
 // Option configures Verifier instances.
 type Option func(*Verifier)
 
-// WithData configures an external OPA data document tree (data.*) used when evaluating pass/fail fixtures.
+// WithData configures an external OPA data document tree (data.*) used for static
+// external data reference verification and when evaluating pass/fail fixtures.
 func WithData(data map[string]any) Option {
 	return func(v *Verifier) {
 		v.data = data
@@ -301,7 +303,14 @@ func (v *Verifier) VerifyPoliciesContents(ctx context.Context, policies []model.
 		})
 	}
 
+	if v.data != nil {
+		dataDiags := validateExternalDataRefs(orderedModules, v.data)
+		diagnostics = append(diagnostics, dataDiags...)
+	}
+
 	if len(schemas) == 0 {
+		diagnostics = deduplicateDiagnostics(diagnostics)
+		sortDiagnostics(diagnostics)
 		return &model.VerificationResult{
 			PolicyPath:  joinedPolicyPath,
 			PackageName: pkgName,
@@ -2823,6 +2832,424 @@ func deduplicateDiagnostics(diags []model.SchemaDiagnostic) []model.SchemaDiagno
 		}
 	}
 	return result
+}
+
+// validateExternalDataRefs validates static data.* references and import data.* aliases
+// against the loaded external OPA data tree while skipping loaded Rego package namespaces
+// and dynamic lookup segments.
+func validateExternalDataRefs(orderedModules []parsedModule, data map[string]any) []model.SchemaDiagnostic {
+	loadedPkgs := make(map[string]bool, len(orderedModules))
+	loadedPkgAncestors := make(map[string]bool, len(orderedModules))
+	for _, pm := range orderedModules {
+		if pm.mod == nil || pm.mod.Package == nil || len(pm.mod.Package.Path) < 2 {
+			continue
+		}
+		pkgSegs := extractRefStringSegments(pm.mod.Package.Path[1:])
+		if len(pkgSegs) == 0 {
+			continue
+		}
+		fullPkg := strings.Join(pkgSegs, ".")
+		loadedPkgs[fullPkg] = true
+		for i := 1; i <= len(pkgSegs); i++ {
+			loadedPkgAncestors[strings.Join(pkgSegs[:i], ".")] = true
+		}
+	}
+
+	isLoadedPkgPath := func(segments []segmentInfo) bool {
+		if len(segments) == 0 {
+			return false
+		}
+		var b strings.Builder
+		for i, seg := range segments {
+			if i > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(seg.name)
+			if loadedPkgs[b.String()] {
+				return true
+			}
+		}
+		return loadedPkgAncestors[b.String()]
+	}
+
+	var diags []model.SchemaDiagnostic
+
+	for _, pm := range orderedModules {
+		if pm.mod == nil {
+			continue
+		}
+
+		// Collect import data.* aliases and validate imported data.* paths.
+		importAliases := make(map[string][]string)
+		for _, imp := range pm.mod.Imports {
+			if imp == nil || imp.Path == nil {
+				continue
+			}
+			impFallbackRow := 1
+			if imp.Location != nil && imp.Location.Row > 0 {
+				impFallbackRow = imp.Location.Row
+			}
+			ast.WalkRefs(imp.Path, func(ref ast.Ref) bool {
+				if len(ref) < 2 || getRootVar(ref) != "data" {
+					return false
+				}
+				segs := extractLeadingStaticSegments(ref[1:], termLine(ref[0], impFallbackRow))
+				if len(segs) == 0 {
+					return false
+				}
+				if !isLoadedPkgPath(segs) {
+					if d := validateDataSegments(pm.path, segs, data); d != nil {
+						diags = append(diags, *d)
+					}
+				}
+				return false
+			})
+
+			impRef, ok := imp.Path.Value.(ast.Ref)
+			if !ok || len(impRef) < 2 || getRootVar(impRef) != "data" {
+				continue
+			}
+			impSegs := extractRefStringSegments(impRef[1:])
+			if len(impSegs) == 0 {
+				continue
+			}
+			alias := string(imp.Alias)
+			if alias == "" {
+				alias = impSegs[len(impSegs)-1]
+			}
+			importAliases[alias] = impSegs
+		}
+
+		// Walk all rules to validate direct data.* references and import data.* alias references.
+		for _, r := range pm.mod.Rules {
+			if r == nil {
+				continue
+			}
+			shadowed := make(map[string]bool)
+			if r.Head != nil {
+				for _, arg := range r.Head.Args {
+					if arg != nil {
+						if v, ok := arg.Value.(ast.Var); ok && !v.IsWildcard() {
+							shadowed[string(v)] = true
+						}
+					}
+				}
+			}
+
+			validateRef := func(ref ast.Ref, scope map[string]bool) {
+				if len(ref) < 2 {
+					return
+				}
+				root := getRootVar(ref)
+				if root == "" {
+					return
+				}
+				rootRow := termLine(ref[0], 1)
+
+				var segments []segmentInfo
+				if root == "data" {
+					segments = extractLeadingStaticSegments(ref[1:], rootRow)
+				} else if !scope[root] {
+					if prefix, ok := importAliases[root]; ok {
+						trailing := extractLeadingStaticSegments(ref[1:], rootRow)
+						segments = make([]segmentInfo, 0, len(prefix)+len(trailing))
+						for _, p := range prefix {
+							segments = append(segments, segmentInfo{name: p, row: rootRow})
+						}
+						segments = append(segments, trailing...)
+					}
+				}
+
+				if len(segments) == 0 || isLoadedPkgPath(segments) {
+					return
+				}
+				if d := validateDataSegments(pm.path, segments, data); d != nil {
+					diags = append(diags, *d)
+				}
+			}
+
+			collectShadowedDataAliases(r.Body, shadowed)
+			walkDataRefsInBody(r.Body, shadowed, validateRef)
+			if r.Head != nil {
+				walkDataRefsInTerm(r.Head.Key, shadowed, validateRef)
+				walkDataRefsInTerm(r.Head.Value, shadowed, validateRef)
+			}
+		}
+	}
+
+	return diags
+}
+
+func collectShadowedDataAliases(body ast.Body, shadowed map[string]bool) {
+	for _, expr := range body {
+		if expr == nil {
+			continue
+		}
+		switch t := expr.Terms.(type) {
+		case *ast.SomeDecl:
+			for _, sym := range t.Symbols {
+				if sym == nil || sym.Value == nil {
+					continue
+				}
+				switch sv := sym.Value.(type) {
+				case ast.Var:
+					if !sv.IsWildcard() {
+						shadowed[string(sv)] = true
+					}
+				case ast.Call:
+					if len(sv) >= 3 {
+						fn := sv[0].String()
+						if fn == "internal.member_2" {
+							if v, ok := sv[1].Value.(ast.Var); ok && !v.IsWildcard() {
+								shadowed[string(v)] = true
+							}
+						} else if fn == "internal.member_3" && len(sv) >= 4 {
+							if k, ok := sv[1].Value.(ast.Var); ok && !k.IsWildcard() {
+								shadowed[string(k)] = true
+							}
+							if v, ok := sv[2].Value.(ast.Var); ok && !v.IsWildcard() {
+								shadowed[string(v)] = true
+							}
+						}
+					}
+				}
+			}
+		case []*ast.Term:
+			if len(t) == 3 && expr.Operator().String() == "assign" && t[1] != nil {
+				if v, ok := t[1].Value.(ast.Var); ok && !v.IsWildcard() {
+					shadowed[string(v)] = true
+				}
+			}
+		}
+	}
+}
+
+func walkDataRefsInBody(body ast.Body, shadowed map[string]bool, visit func(ast.Ref, map[string]bool)) {
+	for _, expr := range body {
+		if expr == nil {
+			continue
+		}
+		switch t := expr.Terms.(type) {
+		case *ast.Term:
+			walkDataRefsInTerm(t, shadowed, visit)
+		case []*ast.Term:
+			for _, term := range t {
+				walkDataRefsInTerm(term, shadowed, visit)
+			}
+		case *ast.SomeDecl:
+			for _, sym := range t.Symbols {
+				walkDataRefsInTerm(sym, shadowed, visit)
+			}
+		case *ast.Every:
+			if t == nil {
+				continue
+			}
+			walkDataRefsInTerm(t.Domain, shadowed, visit)
+			child := maps.Clone(shadowed)
+			if t.Key != nil {
+				if kv, ok := t.Key.Value.(ast.Var); ok && !kv.IsWildcard() {
+					child[string(kv)] = true
+				}
+			}
+			if t.Value != nil {
+				if vv, ok := t.Value.Value.(ast.Var); ok && !vv.IsWildcard() {
+					child[string(vv)] = true
+				}
+			}
+			collectShadowedDataAliases(t.Body, child)
+			walkDataRefsInBody(t.Body, child, visit)
+		}
+		for _, w := range expr.With {
+			if w != nil {
+				walkDataRefsInTerm(w.Target, shadowed, visit)
+				walkDataRefsInTerm(w.Value, shadowed, visit)
+			}
+		}
+	}
+}
+
+func walkDataRefsInTerm(term *ast.Term, shadowed map[string]bool, visit func(ast.Ref, map[string]bool)) {
+	if term == nil || term.Value == nil {
+		return
+	}
+	switch val := term.Value.(type) {
+	case ast.Ref:
+		visit(val, shadowed)
+		for _, elem := range val {
+			walkDataRefsInTerm(elem, shadowed, visit)
+		}
+	case ast.Object:
+		val.Foreach(func(k, v *ast.Term) {
+			walkDataRefsInTerm(k, shadowed, visit)
+			walkDataRefsInTerm(v, shadowed, visit)
+		})
+	case *ast.Array:
+		for i := 0; i < val.Len(); i++ {
+			walkDataRefsInTerm(val.Elem(i), shadowed, visit)
+		}
+	case ast.Set:
+		for _, elem := range val.Slice() {
+			walkDataRefsInTerm(elem, shadowed, visit)
+		}
+	case ast.Call:
+		for _, elem := range val {
+			walkDataRefsInTerm(elem, shadowed, visit)
+		}
+	case *ast.ArrayComprehension:
+		child := maps.Clone(shadowed)
+		collectShadowedDataAliases(val.Body, child)
+		walkDataRefsInBody(val.Body, child, visit)
+		walkDataRefsInTerm(val.Term, child, visit)
+	case *ast.SetComprehension:
+		child := maps.Clone(shadowed)
+		collectShadowedDataAliases(val.Body, child)
+		walkDataRefsInBody(val.Body, child, visit)
+		walkDataRefsInTerm(val.Term, child, visit)
+	case *ast.ObjectComprehension:
+		child := maps.Clone(shadowed)
+		collectShadowedDataAliases(val.Body, child)
+		walkDataRefsInBody(val.Body, child, visit)
+		walkDataRefsInTerm(val.Key, child, visit)
+		walkDataRefsInTerm(val.Value, child, visit)
+	case *ast.TemplateString:
+		for _, part := range val.Parts {
+			switch p := part.(type) {
+			case *ast.Expr:
+				walkDataRefsInBody(ast.Body{p}, shadowed, visit)
+			case *ast.Term:
+				walkDataRefsInTerm(p, shadowed, visit)
+			}
+		}
+	}
+}
+
+// extractLeadingStaticSegments extracts consecutive leading ast.String segments from ref terms,
+// stopping at the first dynamic or non-string segment.
+func extractLeadingStaticSegments(terms []*ast.Term, fallbackRow int) []segmentInfo {
+	segs := make([]segmentInfo, 0, len(terms))
+	for _, t := range terms {
+		if t == nil {
+			break
+		}
+		str, ok := t.Value.(ast.String)
+		if !ok {
+			break
+		}
+		segs = append(segs, segmentInfo{
+			name: string(str),
+			row:  termLine(t, fallbackRow),
+		})
+	}
+	return segs
+}
+
+func validateDataSegments(policyPath string, segments []segmentInfo, data map[string]any) *model.SchemaDiagnostic {
+	var curr any = data
+	pathParts := make([]string, 0, len(segments))
+
+	for _, seg := range segments {
+		parentPath := strings.Join(pathParts, ".")
+		pathParts = append(pathParts, seg.name)
+		fullPath := strings.Join(pathParts, ".")
+
+		currMap, ok := curr.(map[string]any)
+		if !ok {
+			return &model.SchemaDiagnostic{
+				PolicyFile:   policyPath,
+				Line:         seg.row,
+				ResourceType: "data",
+				InvalidPath:  fullPath,
+				Message:      fmt.Sprintf("External data path \"data.%s\" traverses non-object value at \"data.%s\" — potential silent fail-open bug", fullPath, parentPath),
+				Severity:     "ERROR",
+			}
+		}
+
+		next, exists := currMap[seg.name]
+		if !exists {
+			msg := fmt.Sprintf("External data key %q does not exist at \"data.%s\"", seg.name, fullPath)
+			if suggestion := closestDataKey(seg.name, currMap); suggestion != "" {
+				msg = fmt.Sprintf("%s (did you mean %q?)", msg, suggestion)
+			}
+			msg += " — potential silent fail-open bug"
+			return &model.SchemaDiagnostic{
+				PolicyFile:   policyPath,
+				Line:         seg.row,
+				ResourceType: "data",
+				InvalidPath:  fullPath,
+				Message:      msg,
+				Severity:     "ERROR",
+			}
+		}
+		curr = next
+	}
+
+	return nil
+}
+
+func closestDataKey(target string, m map[string]any) string {
+	if len(m) == 0 || target == "" {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	targetLower := strings.ToLower(target)
+	targetLen := utf8.RuneCountInString(targetLower)
+	maxDist := min(3, max(2, targetLen/3))
+	if targetLen <= 2 {
+		maxDist = 1
+	}
+
+	bestKey := ""
+	bestDist := maxDist + 1
+	for _, k := range keys {
+		candLower := strings.ToLower(k)
+		candLen := utf8.RuneCountInString(candLower)
+		d := dataKeyEditDistance(targetLower, candLower)
+		if d < bestDist && d < max(targetLen, candLen) {
+			bestDist = d
+			bestKey = k
+		}
+	}
+	return bestKey
+}
+
+// dataKeyEditDistance computes rune-based Levenshtein distance for external data typo suggestions.
+// Named uniquely so this PR stays standalone without colliding with PR #84's suggest.go.
+func dataKeyEditDistance(a, b string) int {
+	ra := []rune(a)
+	rb := []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(
+				prev[j]+1,
+				curr[j-1]+1,
+				prev[j-1]+cost,
+			)
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }
 
 type fixtureSnapshot struct {
