@@ -738,18 +738,32 @@ func validateRuleBody(r *ast.Rule, varTypes map[string]string, schemas model.Pro
 		}
 	}
 
-	for _, expr := range r.Body {
-		// 1. Discover intermediate variable bindings in this expression.
-		bindVar, sourceTerm := extractBinding(expr, varBindings)
-		if bindVar != "" && sourceTerm != nil {
+	// 1. Discover intermediate variable bindings across the rule body until fixed point
+	// so declarative out-of-order object.get and ref bindings resolve before validation.
+	for range len(r.Body) {
+		changed := false
+		for _, expr := range r.Body {
+			bindVar, sourceTerm := extractBinding(expr, varBindings)
+			if bindVar == "" || sourceTerm == nil || ast.Var(bindVar).IsWildcard() {
+				continue
+			}
+			if _, exists := varBindings[bindVar]; exists {
+				continue
+			}
 			if resType, prefix, ok := resolveTermPrefix(sourceTerm, localVarTypes, varBindings, localTerms); ok {
 				varBindings[bindVar] = intermediateBinding{
 					resourceType: resType,
 					path:         prefix,
 				}
+				changed = true
 			}
 		}
+		if !changed {
+			break
+		}
+	}
 
+	for _, expr := range r.Body {
 		// 2. Validate all refs in the expression.
 		ast.WalkRefs(expr, func(ref ast.Ref) bool {
 			resType, segments := resolveRefPath(ref, localVarTypes, varBindings)
@@ -1062,17 +1076,23 @@ func extractArraySegments(arr *ast.Array, localTerms map[string]*ast.Term, fallb
 
 // extractBinding discovers variable assignments from some ... in ... or := / = / ==.
 func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) (string, *ast.Term) {
+	if expr == nil || expr.Negated {
+		return "", nil
+	}
 	if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
 		for _, sym := range someDecl.Symbols {
+			if sym == nil || sym.Value == nil {
+				continue
+			}
 			if call, isCall := sym.Value.(ast.Call); isCall {
 				if len(call) >= 3 {
 					fn := call[0].String()
 					if fn == "internal.member_2" {
-						if v, isVar := call[1].Value.(ast.Var); isVar && isBindableSource(call[2]) {
+						if v, isVar := call[1].Value.(ast.Var); isVar && !v.IsWildcard() && isBindableSource(call[2]) {
 							return string(v), call[2]
 						}
 					} else if fn == "internal.member_3" && len(call) >= 4 {
-						if v, isVar := call[2].Value.(ast.Var); isVar && isBindableSource(call[3]) {
+						if v, isVar := call[2].Value.(ast.Var); isVar && !v.IsWildcard() && isBindableSource(call[3]) {
 							return string(v), call[3]
 						}
 					}
@@ -1082,7 +1102,7 @@ func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) 
 	} else if terms, isTerms := expr.Terms.([]*ast.Term); isTerms && len(terms) == 3 {
 		op := expr.Operator().String()
 		if op == "assign" {
-			if v, isVar := terms[1].Value.(ast.Var); isVar && isBindableSource(terms[2]) {
+			if v, isVar := terms[1].Value.(ast.Var); isVar && !v.IsWildcard() && isBindableSource(terms[2]) {
 				return string(v), terms[2]
 			}
 		} else if op == "equal" || op == "eq" || op == "=" {
@@ -1092,15 +1112,15 @@ func extractBinding(expr *ast.Expr, varBindings map[string]intermediateBinding) 
 			case isVar1 && isVar2:
 				_, bound1 := varBindings[string(v1)]
 				_, bound2 := varBindings[string(v2)]
-				if bound2 && !bound1 {
+				if bound2 && !bound1 && !v1.IsWildcard() {
 					return string(v1), terms[2]
 				}
-				if bound1 && !bound2 {
+				if bound1 && !bound2 && !v2.IsWildcard() {
 					return string(v2), terms[1]
 				}
-			case isVar1 && isBindableSource(terms[2]):
+			case isVar1 && !v1.IsWildcard() && isBindableSource(terms[2]):
 				return string(v1), terms[2]
-			case isVar2 && isBindableSource(terms[1]):
+			case isVar2 && !v2.IsWildcard() && isBindableSource(terms[1]):
 				return string(v2), terms[1]
 			}
 		}

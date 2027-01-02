@@ -2587,3 +2587,87 @@ deny contains violation if {
 	}
 }
 
+func TestVerifyPolicy_ObjectGetOutOfOrderAndNegatedBinding(t *testing.T) {
+	t.Parallel()
+
+	schemas := model.ProviderSchemaMap{
+		"aws_s3_bucket": {
+			ResourceType: "aws_s3_bucket",
+			NestedBlocks: map[string]model.ResourceSchema{
+				"server_side_encryption_configuration": {
+					ResourceType: "server_side_encryption_configuration",
+					NestedBlocks: map[string]model.ResourceSchema{
+						"rule": {
+							ResourceType: "rule",
+							NestedBlocks: map[string]model.ResourceSchema{
+								"apply_server_side_encryption_by_default": {
+									ResourceType: "apply_server_side_encryption_by_default",
+									Attributes: map[string]model.AttributeDef{
+										"sse_algorithm": {Name: "sse_algorithm", Type: "string"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	v := verifier.NewVerifier()
+
+	t.Run("out-of-order object.get binding catches typo", func(t *testing.T) {
+		t.Parallel()
+		policy := `package terraform.s3_ooo
+import rego.v1
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_s3_bucket"
+	alg = object.get(def, "sse_algorithmm", "")
+	def = object.get(rule, "apply_server_side_encryption_by_default", {})
+	rule = object.get(ssec, "rule", {})
+	ssec = object.get(rc.change.after, "server_side_encryption_configuration", {})
+	alg != "aws:kms"
+	msg := {"rule_id": "R1", "severity": "HIGH", "resource_address": rc.address, "message": "x"}
+}
+`
+		res, err := v.VerifyPolicyContents(context.Background(), model.PolicyContent{
+			Path: "ooo.rego", Content: []byte(policy),
+		}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Valid || len(res.Diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic for sse_algorithmm, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+		if res.Diagnostics[0].InvalidPath != "sse_algorithmm" {
+			t.Errorf("unexpected InvalidPath: %+v", res.Diagnostics[0])
+		}
+	})
+
+	t.Run("negated equality does not bind variable", func(t *testing.T) {
+		t.Parallel()
+		policy := `package terraform.s3_neg_bind
+import rego.v1
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_s3_bucket"
+	other := {"custom_field": true}
+	not other == object.get(rc.change.after, "server_side_encryption_configuration", {})
+	other.custom_field == true
+	msg := {"rule_id": "R1", "severity": "HIGH", "resource_address": rc.address, "message": "x"}
+}
+`
+		res, err := v.VerifyPolicyContents(context.Background(), model.PolicyContent{
+			Path: "neg_bind.rego", Content: []byte(policy),
+		}, schemas)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Valid || len(res.Diagnostics) != 0 {
+			t.Fatalf("expected Valid=true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+		}
+	})
+}
