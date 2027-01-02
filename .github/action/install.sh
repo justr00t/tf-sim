@@ -4,21 +4,9 @@ set -euo pipefail
 TMP_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tf-sim-install.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-trim() {
-  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
-}
-
-to_lower() {
-  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
-}
-
-to_native_path() {
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -w "$1"
-  else
-    printf '%s' "$1"
-  fi
-}
+ACTION_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=.github/action/common.sh
+source "${ACTION_DIR}/common.sh"
 
 append_github_path() {
   local dir_native
