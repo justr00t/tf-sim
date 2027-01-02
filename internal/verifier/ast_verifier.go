@@ -1318,7 +1318,7 @@ func validateRuleBody(r *ast.Rule, bindings map[string]varBinding, schemas model
 		}
 	}
 
-	validateBody(r.Body, localVarTypes, varBindings, schemas, policyPath, &diags)
+	validateBody(r.Body, localVarTypes, varBindings, schemas, policyPath, &diags, false)
 
 	if r.Head != nil {
 		validateTerm(r.Head.Key, localVarTypes, varBindings, schemas, policyPath, &diags)
@@ -1339,7 +1339,16 @@ func cloneBindings(src map[string]intermediateBinding) map[string]intermediateBi
 }
 
 // clearLocalShadowedBindings removes outer bindings shadowed by local `some` or `:=` declarations in body.
-func clearLocalShadowedBindings(body ast.Body, varBindings map[string]intermediateBinding) {
+// When clearVarTypes is true (child scopes like comprehensions and every blocks), shadowed names are also
+// removed from localVarTypes so an outer resource variable type cannot leak into an inner iteration variable.
+func clearLocalShadowedBindings(body ast.Body, localVarTypes map[string]string, varBindings map[string]intermediateBinding, clearVarTypes bool) {
+	clearVar := func(name string) {
+		delete(varBindings, name)
+		if clearVarTypes {
+			delete(localVarTypes, name)
+		}
+	}
+
 	for _, expr := range body {
 		if expr == nil {
 			continue
@@ -1353,21 +1362,21 @@ func clearLocalShadowedBindings(body ast.Body, varBindings map[string]intermedia
 				switch sv := sym.Value.(type) {
 				case ast.Var:
 					if !sv.IsWildcard() {
-						delete(varBindings, string(sv))
+						clearVar(string(sv))
 					}
 				case ast.Call:
 					if len(sv) >= 3 {
 						fn := sv[0].String()
 						if fn == "internal.member_2" {
 							if v, ok := sv[1].Value.(ast.Var); ok && !v.IsWildcard() {
-								delete(varBindings, string(v))
+								clearVar(string(v))
 							}
 						} else if fn == "internal.member_3" && len(sv) >= 4 {
 							if k, ok := sv[1].Value.(ast.Var); ok && !k.IsWildcard() {
-								delete(varBindings, string(k))
+								clearVar(string(k))
 							}
 							if v, ok := sv[2].Value.(ast.Var); ok && !v.IsWildcard() {
-								delete(varBindings, string(v))
+								clearVar(string(v))
 							}
 						}
 					}
@@ -1376,7 +1385,7 @@ func clearLocalShadowedBindings(body ast.Body, varBindings map[string]intermedia
 		case []*ast.Term:
 			if len(t) == 3 && expr.Operator().String() == "assign" && t[1] != nil {
 				if v, ok := t[1].Value.(ast.Var); ok && !v.IsWildcard() {
-					delete(varBindings, string(v))
+					clearVar(string(v))
 				}
 			}
 		}
@@ -1390,12 +1399,15 @@ func validateBody(
 	schemas model.ProviderSchemaMap,
 	policyPath string,
 	diags *[]model.SchemaDiagnostic,
+	clearVarTypes bool,
 ) {
 	if len(body) == 0 {
 		return
 	}
 
-	clearLocalShadowedBindings(body, varBindings)
+	if clearVarTypes {
+		clearLocalShadowedBindings(body, localVarTypes, varBindings, clearVarTypes)
+	}
 
 	// Collect intermediate variable bindings across the body until a fixed point
 	// so chained or out-of-order bindings resolve before validating expressions.
@@ -1479,19 +1491,22 @@ func validateEvery(
 	// Validate Domain in the parent scope so typos on the domain path report errors.
 	validateTerm(ev.Domain, localVarTypes, varBindings, schemas, policyPath, diags)
 
+	childVarTypes := maps.Clone(localVarTypes)
 	childBindings := cloneBindings(varBindings)
 
-	// Key variable is an index/key rather than a schema object; clear any shadowed outer binding.
+	// Key variable is an index/key rather than a schema object; clear any shadowed outer binding/type.
 	if ev.Key != nil {
 		if kVar, ok := ev.Key.Value.(ast.Var); ok && !kVar.IsWildcard() {
 			delete(childBindings, string(kVar))
+			delete(childVarTypes, string(kVar))
 		}
 	}
 
-	// Bind non-wildcard Value variable to the resolved domain prefix, or clear any shadowed outer binding.
+	// Bind non-wildcard Value variable to the resolved domain prefix, or clear any shadowed outer binding/type.
 	if ev.Value != nil {
 		if vVar, ok := ev.Value.Value.(ast.Var); ok && !vVar.IsWildcard() {
 			varName := string(vVar)
+			delete(childVarTypes, varName)
 			bound := false
 			if domainRef := termAsRef(ev.Domain); len(domainRef) > 0 {
 				resType, prefix := resolveRefPrefix(domainRef, localVarTypes, varBindings)
@@ -1509,7 +1524,7 @@ func validateEvery(
 		}
 	}
 
-	validateBody(ev.Body, localVarTypes, childBindings, schemas, policyPath, diags)
+	validateBody(ev.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
 }
 
 func validateTerm(
@@ -1552,18 +1567,21 @@ func validateTerm(
 			validateTerm(elem, localVarTypes, varBindings, schemas, policyPath, diags)
 		}
 	case *ast.ArrayComprehension:
+		childVarTypes := maps.Clone(localVarTypes)
 		childBindings := cloneBindings(varBindings)
-		validateBody(val.Body, localVarTypes, childBindings, schemas, policyPath, diags)
-		validateTerm(val.Term, localVarTypes, childBindings, schemas, policyPath, diags)
+		validateBody(val.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
+		validateTerm(val.Term, childVarTypes, childBindings, schemas, policyPath, diags)
 	case *ast.SetComprehension:
+		childVarTypes := maps.Clone(localVarTypes)
 		childBindings := cloneBindings(varBindings)
-		validateBody(val.Body, localVarTypes, childBindings, schemas, policyPath, diags)
-		validateTerm(val.Term, localVarTypes, childBindings, schemas, policyPath, diags)
+		validateBody(val.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
+		validateTerm(val.Term, childVarTypes, childBindings, schemas, policyPath, diags)
 	case *ast.ObjectComprehension:
+		childVarTypes := maps.Clone(localVarTypes)
 		childBindings := cloneBindings(varBindings)
-		validateBody(val.Body, localVarTypes, childBindings, schemas, policyPath, diags)
-		validateTerm(val.Key, localVarTypes, childBindings, schemas, policyPath, diags)
-		validateTerm(val.Value, localVarTypes, childBindings, schemas, policyPath, diags)
+		validateBody(val.Body, childVarTypes, childBindings, schemas, policyPath, diags, true)
+		validateTerm(val.Key, childVarTypes, childBindings, schemas, policyPath, diags)
+		validateTerm(val.Value, childVarTypes, childBindings, schemas, policyPath, diags)
 	case *ast.TemplateString:
 		for _, part := range val.Parts {
 			switch p := part.(type) {

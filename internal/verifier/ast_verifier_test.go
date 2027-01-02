@@ -4392,3 +4392,59 @@ deny contains msg if {
 		})
 	}
 }
+
+func TestVerifyPolicy_ChildScopeShadowsOuterResourceVarAndSkipsNegatedBinding(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	p := parser.NewParser()
+	schemaPath := filepath.Join("..", "..", "testdata", "schemas", "multicloud_schema.json")
+	schemas, err := p.LoadProviderSchemas(ctx, schemaPath)
+	if err != nil {
+		t.Fatalf("LoadProviderSchemas failed: %v", err)
+	}
+
+	policy := model.PolicyContent{
+		Path: "shadow_resource_var.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_s3_bucket"
+	rc.change.after.bucket != ""
+
+	items := [{"change": {"after": {"custom_field": true}}}]
+	xs := [rc.change.after.custom_field | some rc in items]
+	count(xs) > 0
+
+	every rc in items {
+		rc.change.after.custom_field == true
+	}
+
+	other := {"custom_sub": true}
+	not other == rc.change.after
+	other.custom_sub == true
+
+	msg := {
+		"rule_id": "AWS-SHADOW-001",
+		"severity": "HIGH",
+		"message": "shadowed resource var must not leak outer type",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(ctx, policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+	}
+}
