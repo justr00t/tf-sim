@@ -3341,3 +3341,50 @@ deny contains violation if {
 		}
 	})
 }
+
+func TestVerifyPolicy_NestedCallArgTypeCheckNotResource(t *testing.T) {
+	t.Parallel()
+
+	schemas := model.ProviderSchemaMap{
+		"aws_security_group_rule": {
+			ResourceType: "aws_security_group_rule",
+			Attributes: map[string]model.AttributeDef{
+				"type": {Name: "type", Type: "string"},
+			},
+		},
+	}
+
+	policy := model.PolicyContent{
+		Path: "nested_call_type.rego",
+		Content: []byte(`package tfsim
+
+import rego.v1
+
+pick_first(items) := items[0]
+
+deny contains msg if {
+	rc := input.resource_changes[_]
+	rc.type == "aws_security_group_rule"
+	entry := pick_first([rc.change.after])
+	entry.type == "ingress"
+	msg := {
+		"rule_id": "AWS-NESTED-CALL-001",
+		"severity": "HIGH",
+		"message": "nested call arg must not be treated as resource type",
+		"resource_address": rc.address,
+		"resource_type": rc.type,
+		"resource_name": rc.name,
+	}
+}
+`),
+	}
+
+	v := verifier.NewVerifier()
+	res, err := v.VerifyPolicyContents(context.Background(), policy, schemas)
+	if err != nil {
+		t.Fatalf("VerifyPolicyContents failed: %v", err)
+	}
+	if !res.Valid || len(res.Diagnostics) != 0 {
+		t.Fatalf("expected Valid == true with 0 diagnostics, got Valid=%v diags=%+v", res.Valid, res.Diagnostics)
+	}
+}

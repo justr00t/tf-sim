@@ -543,6 +543,9 @@ func collectNonResourceVars(body ast.Body) map[string]bool {
 			}
 
 			// 3. Non-ref assignments / equalities (literals, var-to-var aliases, calls).
+			if expr == nil || expr.Negated {
+				continue
+			}
 			terms, isTerms := expr.Terms.([]*ast.Term)
 			if !isTerms || len(terms) != 3 {
 				continue
@@ -634,21 +637,31 @@ func isNonResourceTerm(term *ast.Term, resourceChangeVars, nonResourceVars map[s
 	case ast.Ref:
 		return isNonResourceBindingRef(val, resourceChangeVars, nonResourceVars)
 	case ast.Call:
+		found := false
 		for _, arg := range val[1:] {
-			if arg == nil {
+			if arg == nil || found {
 				continue
 			}
-			switch argVal := arg.Value.(type) {
-			case ast.Ref:
-				if isNonResourceBindingRef(argVal, resourceChangeVars, nonResourceVars) {
+			ast.WalkTerms(arg, func(t *ast.Term) bool {
+				if found || t == nil || t.Value == nil {
+					return found
+				}
+				switch tv := t.Value.(type) {
+				case ast.Ref:
+					if isNonResourceBindingRef(tv, resourceChangeVars, nonResourceVars) {
+						found = true
+					}
+					return true
+				case ast.Var:
+					if nonResourceVars[string(tv)] {
+						found = true
+					}
 					return true
 				}
-			case ast.Var:
-				if nonResourceVars[string(argVal)] {
-					return true
-				}
-			}
+				return false
+			})
 		}
+		return found
 	}
 	return false
 }
@@ -1255,19 +1268,25 @@ func extractArraySegments(arr *ast.Array, localTerms map[string]*ast.Term, fallb
 
 // extractBinding discovers variable assignments from some ... in ... or := / =.
 func extractBinding(expr *ast.Expr) (string, ast.Ref) {
+	if expr == nil || expr.Negated {
+		return "", nil
+	}
 	if someDecl, isSome := expr.Terms.(*ast.SomeDecl); isSome {
 		for _, sym := range someDecl.Symbols {
+			if sym == nil || sym.Value == nil {
+				continue
+			}
 			if call, isCall := sym.Value.(ast.Call); isCall {
 				if len(call) >= 3 {
 					fn := call[0].String()
 					if fn == "internal.member_2" {
-						if v, isVar := call[1].Value.(ast.Var); isVar {
+						if v, isVar := call[1].Value.(ast.Var); isVar && !v.IsWildcard() {
 							if ref, isRef := call[2].Value.(ast.Ref); isRef {
 								return string(v), ref
 							}
 						}
 					} else if fn == "internal.member_3" && len(call) >= 4 {
-						if v, isVar := call[2].Value.(ast.Var); isVar {
+						if v, isVar := call[2].Value.(ast.Var); isVar && !v.IsWildcard() {
 							if ref, isRef := call[3].Value.(ast.Ref); isRef {
 								return string(v), ref
 							}
@@ -1279,11 +1298,11 @@ func extractBinding(expr *ast.Expr) (string, ast.Ref) {
 	} else if terms, isTerms := expr.Terms.([]*ast.Term); isTerms && len(terms) == 3 {
 		op := expr.Operator().String()
 		if op == "assign" || op == "equal" || op == "eq" || op == "=" {
-			if v, isVar := terms[1].Value.(ast.Var); isVar {
+			if v, isVar := terms[1].Value.(ast.Var); isVar && !v.IsWildcard() {
 				if ref, isRef := terms[2].Value.(ast.Ref); isRef {
 					return string(v), ref
 				}
-			} else if v, isVar := terms[2].Value.(ast.Var); isVar {
+			} else if v, isVar := terms[2].Value.(ast.Var); isVar && !v.IsWildcard() {
 				if ref, isRef := terms[1].Value.(ast.Ref); isRef {
 					return string(v), ref
 				}
